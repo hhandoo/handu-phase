@@ -344,6 +344,20 @@ TEST_CASE("the restricted loader refuses relative, device and missing paths", "[
     CHECK(win::load_library_restricted(L"kernel32.dll").handle == nullptr);
     CHECK(win::load_library_restricted(L"\\\\.\\C:\\x.dll").handle == nullptr);
     CHECK(win::load_library_restricted(L"\\\\?\\GLOBALROOT\\Device\\x.dll").handle == nullptr);
+    // Object names are case-insensitive and '/' works as a separator in these prefixes. Use a
+    // real file behind each spelling, so that only the prefix check can refuse it.
+    const std::wstring kernel_volume_path = win::system_directory().wstring().substr(2) + L"\\kernel32.dll";
+    wchar_t volume[MAX_PATH + 1] = {};
+    REQUIRE(QueryDosDeviceW(win::system_directory().wstring().substr(0, 2).c_str(), volume, MAX_PATH) != 0);
+    for (const std::wstring& prefix : {std::wstring(L"\\\\?\\globalroot"), std::wstring(L"\\\\?\\GlobalRoot"),
+                                       std::wstring(L"//?/GLOBALROOT")}) {
+        const fs::path spelled = prefix + volume + kernel_volume_path;
+        INFO(spelled.string());
+        const win::LoadedLibrary loaded = win::load_library_restricted(spelled);
+        CHECK(loaded.handle == nullptr);
+        CHECK(loaded.error == ERROR_BAD_PATHNAME);
+    }
+    CHECK(win::load_library_restricted(L"//./C:/x.dll").error == ERROR_BAD_PATHNAME);
     CHECK(win::load_library_restricted(win::system_directory() / L"no-such-module.dll").handle == nullptr);
     CHECK(win::load_library_restricted(win::system_directory()).handle == nullptr);
     const win::LoadedLibrary kernel = win::load_library_restricted(win::system_directory() / L"kernel32.dll");

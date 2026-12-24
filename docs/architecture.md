@@ -131,7 +131,10 @@ use the same interface.
 The scanner protocol is a stream of frames, each a 32-bit little-endian payload length, a type
 byte and the payload, at most 64 KiB. The application sends `Probe` (a path) and `Quit`; the
 scanner sends `Hello` when it starts, then for each probe `Begin`, `Heartbeat` every 250 ms while
-the module loads, one `Plugin` per plugin found and `End` with a result code. A crash or timeout
+the module loads, one `Plugin` per plugin found and `End` with a result code. Heartbeats come
+from their own thread, so they show that the process is alive and responsive; a plugin that
+hangs while loading is caught by the per-module deadline. No heartbeat of a probe follows its
+`End`, and the application ignores one from an earlier probe if it sees it. A crash or timeout
 before `Begin` is retried once in a new process; after `Begin` it is recorded against the module.
 Before each probe the module's cache entry is saved as "in progress", so a module that takes the
 whole application down is found and marked on the next scan. The cache stores path, size, time

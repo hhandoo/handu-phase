@@ -282,6 +282,23 @@ TEST_CASE("a plugin node processes the main port and applies queued parameters",
     CHECK(node.active());
 }
 
+TEST_CASE("a plugin node counts parameter changes that do not fit in the block's event list", "[plugin][node]") {
+    auto owned = std::make_unique<GainPlugin>();
+    GainPlugin* plugin = owned.get();
+    PluginNodeOptions options;
+    options.param_queue_capacity = 16;
+    options.input_event_capacity = 2;
+    PluginNode node(std::move(owned), options);
+    node.prepare(48000.0, 16, 2);
+    for (int i = 0; i < 5; ++i) {
+        REQUIRE(node.set_param(7, 1.0 + i));
+    }
+    Block block(16, 1.0f);
+    run(node, block, 16);
+    CHECK(plugin->param_times.size() == 2);
+    CHECK(node.dropped_param_changes() == 3);
+}
+
 TEST_CASE("a plugin node silences errors and non-finite output", "[plugin][node]") {
     auto owned = std::make_unique<GainPlugin>();
     GainPlugin* plugin = owned.get();

@@ -671,7 +671,13 @@ private:
             return -1;
         }
         const auto* bytes = static_cast<const std::byte*>(buffer);
-        writer->data.insert(writer->data.end(), bytes, bytes + size);
+        try {
+            writer->data.insert(writer->data.end(), bytes, bytes + size);
+        } catch (...) {
+            // No exception may cross the plugin's C frames.
+            writer->overflow = true;
+            return -1;
+        }
         return static_cast<std::int64_t>(size);
     }
     static std::int64_t CLAP_ABI stream_read(const clap_istream_t* stream, void* buffer, std::uint64_t size) {

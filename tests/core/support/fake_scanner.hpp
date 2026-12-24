@@ -14,6 +14,7 @@
 //   garbage    Begin, then a frame of an unknown type
 //   toomany    Begin, then more Plugin messages than the protocol allows
 //   exitafter  like ok, but the process exits right after End (between probes)
+//   latebeat   like ok, but a heartbeat of this probe follows its End
 //   anything else: like ok
 
 #pragma once
@@ -165,6 +166,8 @@ private:
             push_message(scan::EndMsg{seq_, scan::ProbeResult::Ok, 0, ""});
             if (starts("exitafter")) {
                 script_ = Script::ExitAfterEnd;
+            } else if (starts("latebeat")) {
+                push_message(scan::HeartbeatMsg{seq_});
             }
         }
     }

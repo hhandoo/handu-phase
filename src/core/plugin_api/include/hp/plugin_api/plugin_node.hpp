@@ -65,10 +65,13 @@ public:
     /// Counters (relaxed snapshots, any thread).
     [[nodiscard]] std::uint64_t non_finite_blocks() const noexcept { return non_finite_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t error_blocks() const noexcept { return errors_.load(std::memory_order_relaxed); }
+    /// Changes refused by set_param() plus changes that did not fit in a block's event list.
     [[nodiscard]] std::uint64_t dropped_param_changes() const noexcept {
         return dropped_params_.load(std::memory_order_relaxed);
     }
-    [[nodiscard]] std::uint64_t dropped_output_events() const noexcept { return out_events_.dropped(); }
+    [[nodiscard]] std::uint64_t dropped_output_events() const noexcept {
+        return dropped_out_events_.load(std::memory_order_relaxed);
+    }
 
 private:
     struct ParamChange {
@@ -99,6 +102,7 @@ private:
     std::atomic<std::uint64_t> non_finite_{0};
     std::atomic<std::uint64_t> errors_{0};
     std::atomic<std::uint64_t> dropped_params_{0};
+    std::atomic<std::uint64_t> dropped_out_events_{0}; // out_events_.dropped(), published per block
 };
 
 } // namespace hp::plugin

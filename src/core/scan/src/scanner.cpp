@@ -146,6 +146,11 @@ public:
                 discard();
                 return Probe::Done;
             }
+            if (const auto* beat = std::get_if<HeartbeatMsg>(&message); beat != nullptr && beat->seq < seq) {
+                // A heartbeat of an earlier probe that crossed its End: harmless, and not this
+                // module's doing. It does not count as a sign of life either.
+                continue;
+            }
             last_message = Clock::now();
             const bool seq_ok = std::visit(
                 [&](const auto& m) {

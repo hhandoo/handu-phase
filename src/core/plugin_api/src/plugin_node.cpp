@@ -130,7 +130,9 @@ void PluginNode::process(const engine::BlockContext& ctx, const float* const* in
     in_events_.clear();
     ParamChange change;
     while (params_->try_pop(change)) {
-        (void)in_events_.push(Event::param(0, change.id, change.value));
+        if (!in_events_.push(Event::param(0, change.id, change.value))) {
+            dropped_params_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     out_events_.clear();
 
@@ -143,6 +145,7 @@ void PluginNode::process(const engine::BlockContext& ctx, const float* const* in
     context.out_events = &out_events_;
     const ProcessStatus status = instance_->process(context);
     steady_time_ += frames;
+    dropped_out_events_.store(out_events_.dropped(), std::memory_order_relaxed);
 
     if (status == ProcessStatus::Error) {
         errors_.fetch_add(1, std::memory_order_relaxed);

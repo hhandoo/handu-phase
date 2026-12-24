@@ -195,6 +195,19 @@ TEST_CASE("a scanner that exits between probes is not blamed on the next module"
     CHECK(report.processes_started == 2);
 }
 
+TEST_CASE("a heartbeat that crosses its probe's End is not blamed on the next module", "[scan][driver]") {
+    const TempDir dir("latebeat");
+    dir.write("latebeat_a.clap", "1");
+    dir.write("ok_b.clap", "2");
+    FakeLauncher launcher;
+    ScanCache cache;
+    const std::vector<std::filesystem::path> roots = {dir.path()};
+    const ScanReport report = run_scan(roots, cache, launcher, fast_options());
+    CHECK(module(report, key(dir, "latebeat_a.clap")).state == EntryState::Ok);
+    CHECK(module(report, key(dir, "ok_b.clap")).state == EntryState::Ok);
+    CHECK(report.processes_started == 1);
+}
+
 TEST_CASE("a launch failure leaves no in-progress marks behind", "[scan][driver]") {
     const TempDir dir("nolaunch");
     dir.write("ok_a.clap", "a");

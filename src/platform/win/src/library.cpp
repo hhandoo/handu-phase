@@ -19,11 +19,30 @@ bool restrict_dll_search() noexcept {
     return SetDllDirectoryW(L"") != FALSE;
 }
 
+namespace {
+
+/// True for "\\.\..." (devices) and "\\?\GLOBALROOT..." (the object manager). Windows accepts
+/// '/' for '\' in these prefixes and compares object names without regard to case, so both
+/// spellings are matched.
+bool is_device_path(const std::wstring& native) {
+    std::wstring prefix = native.substr(0, 14);
+    for (wchar_t& ch : prefix) {
+        if (ch == L'/') {
+            ch = L'\\';
+        } else if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    return prefix.starts_with(L"\\\\.\\") || prefix.starts_with(L"\\\\?\\GLOBALROOT");
+}
+
+} // namespace
+
 LoadedLibrary load_library_restricted(const std::filesystem::path& file) {
     LoadedLibrary result;
     const std::wstring& native = file.native();
-    // "\\.\" names devices and "\\?\GLOBALROOT" reaches the object manager: never plugins.
-    if (!file.is_absolute() || native.starts_with(L"\\\\.\\") || native.starts_with(L"\\\\?\\GLOBALROOT")) {
+    // Device names and object-manager paths are never plugins.
+    if (!file.is_absolute() || is_device_path(native)) {
         result.error = ERROR_BAD_PATHNAME;
         return result;
     }

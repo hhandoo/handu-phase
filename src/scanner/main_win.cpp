@@ -90,19 +90,20 @@ public:
             DWORD written = 0;
             if (WriteFile(pipe_, rest.data(), static_cast<DWORD>(rest.size()), &written, nullptr) == FALSE ||
                 written == 0) {
-                failed_ = true;
+                failed_.store(true, std::memory_order_relaxed);
                 return false;
             }
             rest = rest.subspan(written);
         }
         return true;
     }
-    [[nodiscard]] bool failed() const noexcept { return failed_; }
+    /// Any thread: true once a write to the pipe failed.
+    [[nodiscard]] bool failed() const noexcept { return failed_.load(std::memory_order_relaxed); }
 
 private:
     HANDLE pipe_;
     std::mutex mutex_;
-    bool failed_ = false;
+    std::atomic<bool> failed_{false}; // written by both threads, read without the lock
 };
 
 class Heartbeat {
@@ -122,24 +123,34 @@ public:
     Heartbeat(Heartbeat&&) = delete;
     Heartbeat& operator=(Heartbeat&&) = delete;
 
-    void begin(std::uint32_t seq) noexcept {
-        seq_.store(seq, std::memory_order_relaxed);
-        active_.store(true, std::memory_order_release);
+    void begin(std::uint32_t seq) {
+        const std::lock_guard lock(mutex_);
+        seq_ = seq;
+        active_ = true;
     }
-    void end() noexcept { active_.store(false, std::memory_order_release); }
+    /// Once end() has returned, no heartbeat of the finished probe is sent any more.
+    void end() {
+        const std::lock_guard lock(mutex_);
+        active_ = false;
+    }
 
 private:
-    void run() {
+    void run() noexcept {
         std::unique_lock lock(mutex_);
         while (!stop_) {
             (void)wake_.wait_for(lock, interval_, [&] { return stop_; });
             if (stop_) {
                 break;
             }
-            if (active_.load(std::memory_order_acquire)) {
-                lock.unlock();
-                (void)output_.send(scan::HeartbeatMsg{seq_.load(std::memory_order_relaxed)});
-                lock.lock();
+            if (active_) {
+                // Sent while holding the lock: if end() could return while a heartbeat was still
+                // on its way, that heartbeat would follow End and the host would blame the next
+                // module for it.
+                try {
+                    (void)output_.send(scan::HeartbeatMsg{seq_});
+                } catch (...) {
+                    // Out of memory: skip this heartbeat; the host's timeouts still apply.
+                }
             }
         }
     }
@@ -149,8 +160,8 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     bool stop_ = false;
-    std::atomic<bool> active_{false};
-    std::atomic<std::uint32_t> seq_{0};
+    bool active_ = false;
+    std::uint32_t seq_ = 0;
     std::thread thread_; // last: starts after the other members exist
 };
 
