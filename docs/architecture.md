@@ -143,7 +143,7 @@ the project folder, refuses links that point out of it and creates files exclusi
 are untrusted input: size, depth and count limits apply before anything reaches the engine, and
 every parser has a fuzz target. Files are named so that they stay valid when a project moves
 between operating systems. The exact folder and file names may still change before the format is
-declared stable.
+declared stable. [project-format.md](project-format.md) describes the format as implemented.
 
 ## Threads
 
@@ -167,10 +167,15 @@ counted, never waited on.
 | Path | Contents |
 |---|---|
 | `src/core/` | OS-free core libraries |
+| `src/platform/common/` | Declarations every platform layer implements (the project file-system layer) |
+| `src/platform/win/` | Windows platform layer |
+| `src/platform/posix/` | POSIX platform layer (project file-system layer) |
 | `tests/` | Unit tests (Catch2) |
+| `tests/kill/` | Kill test for project saving |
+| `tests/fuzz/` | Fuzz targets and their seed corpus |
 | `cmake/` | Build helpers: dependencies, warnings, hardening, sanitizers |
 | `tools/ci/` | Repository checks used by CI |
 | `docs/` | This documentation |
 
-Platform back ends, the UI application, the scanner and the command-line renderer will get their
-own top-level folders under `src/` as they are added.
+The UI application, the scanner and the command-line renderer will get their own top-level
+folders under `src/` as they are added.

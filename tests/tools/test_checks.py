@@ -150,6 +150,12 @@ class CheckSpdxTest(TempRepoCase):
         js = self.write("CMakePresets.json", "{}\n")
         self.assertExit(run_check("check_spdx.py", self.root, md, js), 0)
 
+    def test_fuzz_corpus_is_exempt_but_other_tests_are_not(self) -> None:
+        corpus = self.write("tests/fuzz/corpus/bundle_path/valid--x.txt", "media/x.wav")
+        self.assertExit(run_check("check_spdx.py", self.root, corpus), 0)
+        other = self.write("tests/fuzz/x.txt", "media/x.wav")
+        self.assertExit(run_check("check_spdx.py", self.root, other), 1)
+
 
 class CheckBannedApisTest(TempRepoCase):
     def check(self, body: str) -> subprocess.CompletedProcess[str]:
@@ -279,6 +285,7 @@ class CheckOsFreeSourcesTest(TempRepoCase):
     def test_standard_and_project_includes_pass(self) -> None:
         body = ("#include \"hp/rt/rt.hpp\"\n#include <hp/timing/timing.hpp>\n#include <vector>\n"
                 "#include <atomic>\n#include <cstdint>\n#include <immintrin.h>\n"
+                "#include <nlohmann/json.hpp>\n#include <nlohmann/json_fwd.hpp>\n"
                 "#if __has_include(<version>)\n#endif\n")
         self.assertExit(self.check(body), 0)
 
@@ -292,6 +299,8 @@ class CheckOsFreeSourcesTest(TempRepoCase):
             "#include <QObject>\n",
             "#include <CoreAudio/CoreAudio.h>\n",
             "#include <stdio.h>\n",
+            "#include <nlohmann/detail/input/input_adapters.hpp>\n",
+            "#include \"nlohmann/json.hpp\"\n",
             "#include \"platform/win/file.hpp\"\n",
             "#define H <windows.h>\n#include H\n",
             "#if __has_include(<sys/mman.h>)\n#endif\n",

@@ -1,6 +1,7 @@
 # CI workflows
 
-`ci.yml` runs on pushes to `main`, on pull requests and on manual dispatch:
+`ci.yml` runs on pushes to `main`, on pull requests, on manual dispatch and weekly (for the
+longer fuzz runs):
 
 - **checks** (ubuntu-24.04 and windows-2025): names and personal paths, SPDX headers, banned
   functions, action pins, core includes, and the tests of the checks themselves.
@@ -9,6 +10,12 @@
 - **linux** (ubuntu-24.04): GCC release, Clang with AddressSanitizer and
   UndefinedBehaviorSanitizer, and Clang with ThreadSanitizer, through the CMake workflow presets,
   followed by the import check on the core test binary.
+- **kill test**: the MSVC release and GCC release legs also run `tests/kill/kill_test.py` with
+  1000 kills of a process that saves a project in a loop; every kill must leave the old or the
+  new document, never a damaged one. ctest runs the same test with fewer kills.
+- **fuzz** (ubuntu-24.04): each fuzz target built with clang, libFuzzer, AddressSanitizer and
+  UndefinedBehaviorSanitizer (`-DHP_FUZZ=ON`), seeded from `tests/fuzz/corpus`, for 120 seconds
+  per target (1800 seconds on the weekly schedule). A failing input is printed in base64.
 
 Rules for every workflow. `tools/ci/check_action_pins.py` enforces the commit pins, the presence
 of a top-level `permissions:` block (and that `write-all` is never used), the absence of

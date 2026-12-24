@@ -1,0 +1,126 @@
+{
+  "format": "handuphase.project",
+  "schema": 1,
+  "minReader": 1,
+  "writer": "handuPHASE 0.0.0",
+  "project": {
+    "id": "prj1",
+    "name": "Corpus",
+    "sampleRate": 48000,
+    "ticksPerQuarter": 960,
+    "tempo": {
+      "bpm": 120.0,
+      "numerator": 4,
+      "denominator": 4
+    },
+    "media": [
+      {
+        "id": "med1",
+        "location": "bundle",
+        "path": "media/recorded/take.wav",
+        "size": 1000,
+        "lengthSamples": "48000",
+        "sampleRate": 48000,
+        "sha256": ""
+      }
+    ],
+    "tracks": [
+      {
+        "id": "bus1",
+        "name": "Bus",
+        "kind": "bus",
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false,
+        "output": "",
+        "plugins": [],
+        "clips": [],
+        "automation": []
+      },
+      {
+        "id": "trk1",
+        "name": "Audio",
+        "kind": "audio",
+        "gain": 0.5,
+        "pan": -0.25,
+        "mute": false,
+        "solo": false,
+        "output": "bus1",
+        "plugins": [],
+        "clips": [
+          {
+            "id": "clp1",
+            "name": "Take",
+            "kind": "audio",
+            "start": 0,
+            "length": 3840,
+            "media": "med1",
+            "sourceOffset": "0"
+          }
+        ],
+        "automation": [
+          {
+            "id": "lan1",
+            "target": "gain",
+            "points": [
+              {
+                "time": 0,
+                "value": 0.0
+              },
+              {
+                "time": 960,
+                "value": 1.0
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "trk2",
+        "name": "K\ud800ys",
+        "kind": "instrument",
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false,
+        "output": "",
+        "plugins": [
+          {
+            "id": "plg1",
+            "plugin": "org.example.synth",
+            "name": "Synth",
+            "bypass": false,
+            "state": {
+              "storage": "none"
+            }
+          }
+        ],
+        "clips": [
+          {
+            "id": "clp2",
+            "name": "Pattern",
+            "kind": "midi",
+            "start": 0,
+            "length": 3840,
+            "notes": [
+              {
+                "time": 0,
+                "duration": 480,
+                "key": 60,
+                "velocity": 100
+              },
+              {
+                "time": 480,
+                "duration": 480,
+                "key": 64,
+                "velocity": 90
+              }
+            ]
+          }
+        ],
+        "automation": []
+      }
+    ]
+  }
+}

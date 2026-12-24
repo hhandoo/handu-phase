@@ -4,8 +4,9 @@
 """Check that the core libraries stay free of operating-system, UI toolkit and platform code.
 
 1. Sources. Every #include and __has_include in src/core must name either a project header
-   ("hp/..." or <hp/...>), a C++20 standard library header, or a compiler intrinsics header from
-   the allow-lists below. '#include MACRO' and '#pragma comment(lib, ...)' are rejected because
+   ("hp/..." or <hp/...>), a C++20 standard library header, a compiler intrinsics header, or a
+   header of a reviewed header-only third-party library that is itself OS-free (nlohmann/json),
+   from the allow-lists below. '#include MACRO' and '#pragma comment(lib, ...)' are rejected because
    they cannot be checked.
 2. Binaries (optional, --binary PATH, repeatable). The shared libraries that a built core test
    binary imports must all be on the run-time allow-list for its format:
@@ -58,6 +59,13 @@ immintrin.h xmmintrin.h emmintrin.h pmmintrin.h tmmintrin.h smmintrin.h nmmintri
 x86intrin.h intrin.h arm_neon.h arm_acle.h
 """.split())
 
+# Headers of reviewed, header-only, OS-free third-party libraries (the project file format uses
+# nlohmann/json; see docs/third-party.md). Adding an entry requires review that the library
+# makes no operating-system calls.
+THIRD_PARTY_HEADERS = frozenset("""
+nlohmann/json.hpp nlohmann/json_fwd.hpp
+""".split())
+
 INCLUDE_RE = re.compile(r"^\s*#\s*include\s*(?P<spec><[^>]*>|\"[^\"]*\"|\S+)")
 HAS_INCLUDE_RE = re.compile(r"__has_include\s*\(\s*(?P<spec><[^>]*>|\"[^\"]*\")\s*\)")
 PRAGMA_LIB_RE = re.compile(r"^\s*#\s*pragma\s+comment\s*\(\s*lib\b")
@@ -99,9 +107,10 @@ def check_include(spec: str) -> str | None:
         return "quoted includes in core must name a project header under hp/"
     if spec.startswith("<") and spec.endswith(">"):
         name = spec[1:-1].strip()
-        if name.startswith("hp/") or name in STANDARD_HEADERS or name in INTRINSIC_HEADERS:
+        if (name.startswith("hp/") or name in STANDARD_HEADERS or name in INTRINSIC_HEADERS
+                or name in THIRD_PARTY_HEADERS):
             return None
-        return "not a standard library, intrinsics or project header"
+        return "not a standard library, intrinsics, reviewed third-party or project header"
     return "computed include cannot be checked"
 
 

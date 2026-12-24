@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+#include "hp/project/bundle.hpp"
+
+#include "hp/project/sha256.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <unordered_set>
+
+namespace hp::project {
+
+std::string_view open_status_name(OpenStatus s) noexcept {
+    switch (s) {
+    case OpenStatus::ok: return "ok";
+    case OpenStatus::recovered: return "recovered";
+    case OpenStatus::newer_version: return "newer_version";
+    case OpenStatus::needs_decision: return "needs_decision";
+    case OpenStatus::not_found: return "not_found";
+    case OpenStatus::io_error: return "io_error";
+    }
+    return "unknown";
+}
+
+namespace {
+
+std::string join(std::string_view folder, std::string_view name) {
+    if (folder.empty()) {
+        return std::string(name);
+    }
+    std::string p(folder);
+    p.push_back('/');
+    p.append(name);
+    return p;
+}
+
+/// Number in "<prefix><digits><suffix>", or nullopt.
+std::optional<std::uint64_t> parse_numbered(std::string_view name, std::string_view prefix,
+                                            std::string_view suffix) {
+    if (name.size() <= prefix.size() + suffix.size() || name.substr(0, prefix.size()) != prefix ||
+        name.substr(name.size() - suffix.size()) != suffix) {
+        return std::nullopt;
+    }
+    const std::string_view digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+    if (digits.size() < 6 || digits.size() > 18) {
+        return std::nullopt;
+    }
+    std::uint64_t n = 0;
+    const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), n);
+    if (r.ec != std::errc() || r.ptr != digits.data() + digits.size()) {
+        return std::nullopt;
+    }
+    return n;
+}
+
+/// Reads and loads a document; `status` receives file-system errors.
+LoadResult read_and_load(IBundleFileSystem& fs, std::string_view path, const LoadOptions& options,
+                         FsStatus& status, std::string* text_out = nullptr) {
+    std::string text;
+    status = fs.read_file(path, options.limits.max_document_bytes, text);
+    LoadResult result;
+    if (!status.ok()) {
+        if (status.error == FsError::too_large) {
+            result.error = LoadError::decode;
+            result.decode_error = DecodeError::too_large;
+            result.message = "document longer than the limit";
+        } else {
+            result.error = LoadError::internal;
+            result.message = "cannot read " + std::string(path) + ": " +
+                             std::string(fs_error_name(status.error));
+        }
+        return result;
+    }
+    result = load_document(text, options);
+    if (text_out != nullptr) {
+        *text_out = std::move(text);
+    }
+    return result;
+}
+
+void check_state_files(IBundleFileSystem& fs, const Project& project, bool hash, OpenResult& result) {
+    std::unordered_set<std::string> seen;
+    for (const Track& t : project.tracks) {
+        for (const PluginSlot& s : t.plugins) {
+            if (s.state.storage != StateStorage::file || !seen.insert(s.state.sha256).second) {
+                continue;
+            }
+            const std::string path = state_file_path(s.state.sha256);
+            DirEntry e;
+            FsStatus st = fs.stat(path, e);
+            bool good = st.ok() && e.kind == EntryKind::file && e.size == s.state.size;
+            if (good && hash) {
+                std::string bytes;
+                st = fs.read_file(path, s.state.size, bytes);
+                good = st.ok() && sha256_hex(bytes) == s.state.sha256;
+            }
+            if (!good) {
+                result.missing_state.push_back(path);
+            }
+        }
+    }
+}
+
+} // namespace
+
+FsStatus create_layout(IBundleFileSystem& fs) {
+    for (const std::string_view folder :
+         {layout::media, layout::media_recorded, layout::media_imported, layout::state, layout::snapshots,
+          layout::backups, layout::renders, layout::cache}) {
+        FsStatus st = fs.create_folder(folder);
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    return FsStatus::success();
+}
+
+FsStatus put_state(IBundleFileSystem& fs, std::string_view bytes, std::string& sha256_out) {
+    sha256_out = sha256_hex(bytes);
+    const std::string path = state_file_path(sha256_out);
+    DirEntry e;
+    const FsStatus st = fs.stat(path, e);
+    if (st.ok() && e.kind == EntryKind::file && e.size == bytes.size()) {
+        return FsStatus::success(); // content-addressed: same digest and size, same content
+    }
+    if (st.ok() && e.kind != EntryKind::file) {
+        return FsStatus::failure(e.kind == EntryKind::link ? FsError::link : FsError::not_a_file, 0, path);
+    }
+    if (!st.ok() && st.error != FsError::not_found) {
+        return st;
+    }
+    return fs.write_atomic(path, bytes);
+}
+
+FsStatus list_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
+                       std::string_view suffix, std::vector<NumberedFile>& out) {
+    out.clear();
+    std::vector<DirEntry> entries;
+    FsStatus st = fs.list(folder, entries);
+    if (!st.ok()) {
+        return st;
+    }
+    for (const DirEntry& e : entries) {
+        if (e.kind != EntryKind::file) {
+            continue;
+        }
+        if (const auto n = parse_numbered(e.name, prefix, suffix)) {
+            out.push_back(NumberedFile{*n, join(folder, e.name)});
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const NumberedFile& a, const NumberedFile& b) { return a.number < b.number; });
+    return FsStatus::success();
+}
+
+std::string numbered_path(std::string_view folder, std::string_view prefix, std::uint64_t n,
+                          std::string_view suffix) {
+    std::string digits = std::to_string(n);
+    if (digits.size() < 6) {
+        digits.insert(0, 6 - digits.size(), '0');
+    }
+    std::string name(prefix);
+    name += digits;
+    name += suffix;
+    return join(folder, name);
+}
+
+FsStatus prune_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
+                        std::string_view suffix, std::size_t keep) {
+    std::vector<NumberedFile> files;
+    FsStatus st = list_numbered(fs, folder, prefix, suffix, files);
+    if (!st.ok()) {
+        return st;
+    }
+    if (files.size() <= keep) {
+        return FsStatus::success();
+    }
+    for (std::size_t i = 0; i + keep < files.size(); ++i) {
+        st = fs.remove_file(files[i].path);
+        if (!st.ok() && st.error != FsError::not_found) {
+            return st;
+        }
+    }
+    return FsStatus::success();
+}
+
+SaveResult save_document_text(IBundleFileSystem& fs, std::string_view text, const SaveOptions& options) {
+    SaveResult result;
+    result.bytes = text.size();
+    // Step 2: keep the current document as the newest backup. A copy (not a hard link), so
+    // that the backup never shares data with a file that might be linked from elsewhere.
+    if (options.keep_backups > 0) {
+        std::string current;
+        FsStatus st = fs.read_file(layout::document, options.maxima.document_bytes, current);
+        if (st.ok()) {
+            st = fs.create_folder(layout::backups);
+            std::vector<NumberedFile> existing;
+            if (st.ok()) {
+                st = list_numbered(fs, layout::backups, layout::backup_prefix, layout::backup_suffix, existing);
+            }
+            if (st.ok()) {
+                const std::uint64_t next = existing.empty() ? 1 : existing.back().number + 1;
+                result.backup = numbered_path(layout::backups, layout::backup_prefix, next, layout::backup_suffix);
+                st = fs.write_atomic(result.backup, current);
+            }
+            if (!st.ok()) {
+                result.status = st;
+                return result;
+            }
+        } else if (st.error != FsError::not_found) {
+            result.status = st;
+            return result;
+        }
+    }
+    // Step 3: the document itself.
+    result.status = fs.write_atomic(layout::document, text);
+    if (!result.status.ok()) {
+        return result;
+    }
+    // Step 4: retention. A failure here does not affect the saved document.
+    if (!result.backup.empty()) {
+        (void)prune_numbered(fs, layout::backups, layout::backup_prefix, layout::backup_suffix,
+                             options.keep_backups);
+    }
+    return result;
+}
+
+SaveResult save_project(IBundleFileSystem& fs, const Project& project, const SaveOptions& options) {
+    SaveResult result;
+    SerializeResult serialized = serialize_document(project, options.maxima);
+    if (!serialized.ok()) {
+        result.issue = std::move(serialized.issue);
+        return result;
+    }
+    // Step 1 is the caller's (put_state()); check that it happened.
+    std::unordered_set<std::string> seen;
+    for (const Track& t : project.tracks) {
+        for (const PluginSlot& s : t.plugins) {
+            if (s.state.storage != StateStorage::file || !seen.insert(s.state.sha256).second) {
+                continue;
+            }
+            DirEntry e;
+            const std::string path = state_file_path(s.state.sha256);
+            const FsStatus st = fs.stat(path, e);
+            if (!st.ok() || e.kind != EntryKind::file || e.size != s.state.size) {
+                result.status = FsStatus::failure(st.ok() ? FsError::not_a_file : st.error, st.native,
+                                                  "state file missing or wrong size: " + path);
+                return result;
+            }
+        }
+    }
+    return save_document_text(fs, serialized.text, options);
+}
+
+FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::vector<std::string>& removed) {
+    for (const std::string_view folder :
+         {std::string_view{}, layout::state, layout::backups, layout::snapshots}) {
+        std::vector<DirEntry> entries;
+        FsStatus st = fs.list(folder, entries);
+        if (st.error == FsError::not_found) {
+            continue;
+        }
+        if (!st.ok()) {
+            return st;
+        }
+        for (const DirEntry& e : entries) {
+            if ((e.kind == EntryKind::file || e.kind == EntryKind::link) && is_temp_name(e.name)) {
+                const std::string path = join(folder, e.name);
+                st = fs.remove_file(path);
+                if (!st.ok() && st.error != FsError::not_found) {
+                    return st;
+                }
+                removed.push_back(path);
+            }
+        }
+    }
+    return FsStatus::success();
+}
+
+OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
+    OpenResult result;
+    std::vector<DirEntry> root;
+    result.fs = fs.list({}, root);
+    if (!result.fs.ok()) {
+        result.status = OpenStatus::io_error;
+        return result;
+    }
+    bool have_document = false;
+    std::vector<std::string> temps;
+    for (const DirEntry& e : root) {
+        if (e.name == layout::document) {
+            have_document = true;
+            if (e.kind != EntryKind::file) {
+                result.fs = FsStatus::failure(e.kind == EntryKind::link ? FsError::link : FsError::not_a_file, 0,
+                                              std::string(layout::document));
+                result.status = OpenStatus::io_error;
+                return result;
+            }
+        } else if (e.kind == EntryKind::file && is_temp_name_for(e.name, layout::document)) {
+            temps.push_back(e.name);
+        }
+    }
+    std::sort(temps.begin(), temps.end());
+
+    if (have_document) {
+        FsStatus st;
+        result.load = read_and_load(fs, layout::document, options.load, st);
+        if (!st.ok() && st.error != FsError::too_large) {
+            result.fs = st;
+            result.status = OpenStatus::io_error;
+            return result;
+        }
+        if (result.load.ok()) {
+            result.status = OpenStatus::ok;
+            if (options.recover) {
+                result.fs = remove_stale_temporaries(fs, result.removed);
+            }
+            check_state_files(fs, result.load.project, options.verify_state_hashes, result);
+            return result;
+        }
+        if (result.load.error == LoadError::too_new) {
+            result.status = OpenStatus::newer_version;
+            return result;
+        }
+        // Damaged: list what could replace it, but change nothing.
+        result.status = OpenStatus::needs_decision;
+    }
+
+    // Candidates: complete temporary documents, then backups from newest to oldest.
+    std::vector<std::string> good_temps;
+    for (const std::string& t : temps) {
+        FsStatus st;
+        if (read_and_load(fs, t, options.load, st).ok()) {
+            good_temps.push_back(t);
+        }
+    }
+    std::vector<std::string> good_backups;
+    {
+        std::vector<NumberedFile> backups;
+        const FsStatus st = list_numbered(fs, layout::backups, layout::backup_prefix, layout::backup_suffix, backups);
+        if (!st.ok() && st.error != FsError::not_found) {
+            result.fs = st;
+            result.status = OpenStatus::io_error;
+            return result;
+        }
+        for (auto it = backups.rbegin(); it != backups.rend(); ++it) {
+            FsStatus rst;
+            if (read_and_load(fs, it->path, options.load, rst).ok()) {
+                good_backups.push_back(it->path);
+            }
+        }
+    }
+
+    if (have_document) {
+        result.candidates = good_temps;
+        result.candidates.insert(result.candidates.end(), good_backups.begin(), good_backups.end());
+        return result;
+    }
+
+    // The document is missing: an interrupted first save, or a file system that lost the
+    // rename. Restore automatically only when the choice is unambiguous.
+    if (!options.recover) {
+        result.candidates = good_temps;
+        result.candidates.insert(result.candidates.end(), good_backups.begin(), good_backups.end());
+        result.status = result.candidates.empty() ? OpenStatus::not_found : OpenStatus::needs_decision;
+        return result;
+    }
+    if (good_temps.size() > 1) {
+        result.candidates = good_temps;
+        result.candidates.insert(result.candidates.end(), good_backups.begin(), good_backups.end());
+        result.status = OpenStatus::needs_decision;
+        return result;
+    }
+    if (good_temps.size() == 1) {
+        result.fs = fs.rename(good_temps.front(), layout::document, /*replace=*/false);
+        result.recovered_from = good_temps.front();
+    } else if (!good_backups.empty()) {
+        std::string text;
+        result.fs = fs.read_file(good_backups.front(), options.load.limits.max_document_bytes, text);
+        if (result.fs.ok()) {
+            result.fs = fs.write_atomic(layout::document, text);
+        }
+        result.recovered_from = good_backups.front();
+    } else {
+        result.status = OpenStatus::not_found;
+        return result;
+    }
+    if (!result.fs.ok()) {
+        result.status = OpenStatus::io_error;
+        return result;
+    }
+    FsStatus st;
+    result.load = read_and_load(fs, layout::document, options.load, st);
+    if (!st.ok() || !result.load.ok()) {
+        result.fs = st;
+        result.status = OpenStatus::io_error;
+        return result;
+    }
+    result.status = OpenStatus::recovered;
+    result.fs = remove_stale_temporaries(fs, result.removed);
+    check_state_files(fs, result.load.project, options.verify_state_hashes, result);
+    return result;
+}
+
+FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string& aside,
+                          const LoadOptions& load) {
+    aside.clear();
+    if (candidate == layout::document) {
+        return FsStatus::failure(FsError::invalid_path, 0, "candidate is the document itself");
+    }
+    std::string text;
+    FsStatus st;
+    const LoadResult loaded = read_and_load(fs, candidate, load, st, &text);
+    if (!st.ok()) {
+        return st;
+    }
+    if (!loaded.ok()) {
+        return FsStatus::failure(FsError::not_a_file, 0, "candidate does not load: " + loaded.message);
+    }
+    DirEntry e;
+    st = fs.stat(layout::document, e);
+    if (st.ok()) {
+        for (std::uint64_t n = 1;; ++n) {
+            std::string name(layout::document);
+            name += layout::damaged_infix;
+            name += std::to_string(n);
+            DirEntry probe;
+            const FsStatus pst = fs.stat(name, probe);
+            if (pst.error == FsError::not_found) {
+                st = fs.rename(layout::document, name, /*replace=*/false);
+                if (!st.ok()) {
+                    return st;
+                }
+                aside = name;
+                break;
+            }
+            if (!pst.ok()) {
+                return pst;
+            }
+        }
+    } else if (st.error != FsError::not_found) {
+        return st;
+    }
+    return fs.write_atomic(layout::document, text);
+}
+
+FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string& holder) {
+    holder.clear();
+    FsStatus st = fs.create_exclusive(layout::lock, owner);
+    if (st.error == FsError::exists) {
+        (void)fs.read_file(layout::lock, 4096, holder);
+    }
+    return st;
+}
+
+FsStatus release_lock(IBundleFileSystem& fs) {
+    return fs.remove_file(layout::lock);
+}
+
+} // namespace hp::project

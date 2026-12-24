@@ -90,12 +90,39 @@ command line with `-D`.
 | `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
 | `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet |
 | `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a local dependency copy is not at its pinned commit |
+| `HP_FUZZ` | `OFF` | Build the fuzz targets as libFuzzer binaries (clang on Linux, not clang-cl); otherwise they are corpus-replay tests |
+| `HP_KILL_TEST_ITERATIONS` | `100` | Number of kills in the `kill.project_save` ctest test |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
 entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
 includes stack protection, stack-clash and control-flow protection, standard-library assertions,
 position-independent executables, full RELRO and a non-executable stack; `_FORTIFY_SOURCE=3` is
 added to optimised builds without sanitizers.
+
+## Kill test and fuzzing
+
+The kill test needs Python 3.10 or newer; without it the test is not registered. To run more
+kills than ctest does, call the harness directly, for example:
+
+```
+python -I tests/kill/kill_test.py out/build/win-msvc-release/tests/hp_kill_child.exe --iterations 1000
+```
+
+It creates its bundle under the system's temporary folder (`--folder` chooses another parent
+folder) and prints the seed, so a failure can be repeated with `--seed`.
+
+Fuzz targets with libFuzzer need clang with its sanitizer run-times:
+
+```
+cmake -S . -B out/build/fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DHP_FUZZ=ON "-DHP_SANITIZERS=address;undefined"
+cmake --build out/build/fuzz --target hp_fuzz_document
+out/build/fuzz/tests/hp_fuzz_document -max_total_time=600 new-corpus tests/fuzz/corpus/document
+```
+
+In other builds the same targets replay the seed corpus plus a fixed number of random mutations
+(`hp_fuzz_<target> --mutate=N --seed=S <files or folders>`); a failing input is written to
+`hp-fuzz-failure.bin` in the current folder.
 
 ## Offline builds
 
