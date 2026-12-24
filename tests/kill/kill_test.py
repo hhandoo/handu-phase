@@ -57,6 +57,10 @@ def one_kill(child: str, folder: Path, size: int, next_gen: int, delay: float) -
         proc.wait()
         raise RuntimeError(f"writer did not start: {first!r} {proc.stderr.read() if proc.stderr else ''}")
     time.sleep(delay)
+    # The writer only stops when it is killed; one that has already exited failed a save.
+    if proc.poll() is not None:
+        err = proc.stderr.read() if proc.stderr else ""
+        raise RuntimeError(f"writer exited by itself with code {proc.returncode}: {err.strip()}")
     proc.kill()
     code = proc.wait(timeout=60)
     t.join(timeout=60)
@@ -180,6 +184,9 @@ def main() -> int:
                 recovered += 1
             current = gen
         else:
+            if committed_total == 0:
+                print("kill test FAILED: the writer never reported a committed save")
+                return 1
             print(f"kill test passed: {args.iterations} kills, {committed_total} saves committed, "
                   f"{in_flight} kills after the rename, {recovered} recoveries")
             return 0

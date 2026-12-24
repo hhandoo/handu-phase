@@ -112,6 +112,22 @@ EntryKind kind_of(const struct stat& s) noexcept {
     return EntryKind::other;
 }
 
+/// True if linkat() failed because the file system has no hard links.
+bool no_hard_links(int code) noexcept {
+    switch (code) {
+    case EPERM:
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+    case EMLINK:
+    case ENOSYS:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int sync_fd(int fd) noexcept {
 #if defined(__APPLE__)
     if (::fcntl(fd, F_FULLFSYNC) == 0) {
@@ -448,13 +464,9 @@ public:
                 return last_errno("rename");
             }
         } else {
-            // No atomic "rename unless the target exists" in POSIX: link, then unlink the old
-            // name. linkat() fails with EEXIST if the target appeared meanwhile.
-            if (::linkat(a.dir(), a.leaf.c_str(), b.dir(), b.leaf.c_str(), 0) != 0) {
-                return last_errno("rename");
-            }
-            if (::unlinkat(a.dir(), a.leaf.c_str(), 0) != 0) {
-                return last_errno("rename");
+            st = rename_no_replace(a, b);
+            if (!st.ok()) {
+                return st;
             }
         }
         (void)sync_fd(b.dir());
@@ -522,6 +534,45 @@ private:
         out.kind = kind_of(s);
         out.size = out.kind == EntryKind::file ? static_cast<std::uint64_t>(s.st_size) : 0;
         out.link_count = static_cast<std::uint32_t>(s.st_nlink);
+        return FsStatus::success();
+    }
+
+    /// Renames a.leaf to b.leaf, failing with `exists` if b.leaf exists.
+    static FsStatus rename_no_replace(const Resolved& a, const Resolved& b) {
+#if defined(__linux__) && defined(RENAME_NOREPLACE)
+        // Atomic where the file system supports it.
+        if (::renameat2(a.dir(), a.leaf.c_str(), b.dir(), b.leaf.c_str(), RENAME_NOREPLACE) == 0) {
+            return FsStatus::success();
+        }
+        if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) {
+            return last_errno("rename");
+        }
+#endif
+        // Link, then unlink the old name: linkat() fails with EEXIST if the target appeared
+        // meanwhile.
+        if (::linkat(a.dir(), a.leaf.c_str(), b.dir(), b.leaf.c_str(), 0) == 0) {
+            if (::unlinkat(a.dir(), a.leaf.c_str(), 0) != 0) {
+                return last_errno("rename");
+            }
+            return FsStatus::success();
+        }
+        const int code = errno;
+        // File systems without hard links (FAT, exFAT, some network shares) refuse linkat().
+        // Fall back to a checked rename; the window between the check and the rename is only
+        // open to another process writing the same bundle, which the lock file excludes.
+        if (!no_hard_links(code)) {
+            return from_errno(code, "rename");
+        }
+        struct stat s {};
+        if (::fstatat(b.dir(), b.leaf.c_str(), &s, AT_SYMLINK_NOFOLLOW) == 0) {
+            return FsStatus::failure(FsError::exists, 0, b.leaf);
+        }
+        if (errno != ENOENT) {
+            return last_errno("rename");
+        }
+        if (::renameat(a.dir(), a.leaf.c_str(), b.dir(), b.leaf.c_str()) != 0) {
+            return last_errno("rename");
+        }
         return FsStatus::success();
     }
 
