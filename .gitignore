@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+# Build output
+/build/
+/out/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+Testing/
+
+# Editors and tools
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*~
+.DS_Store
+.claude/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Crash dumps, logs and traces
+*.dmp
+*.mdmp
+core.[0-9]*
+*.log
+*.etl
+*.trace
+*.tracev3
+*.perf
+perf.data
+perf.data.old
+
+# Compiled binaries that should never be committed
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.o
+*.lib
+*.a
+*.so
+*.so.*
+*.dylib
