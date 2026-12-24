@@ -25,7 +25,10 @@ function(hp_target_defaults target)
             /EHsc)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             # clang-cl: /W4 maps to -Wall -Wextra; add the GCC-style set used on Linux.
+            # -ffp-contract=off (passed through /clang:): no fused multiply-add contraction, so
+            # rendering is deterministic across compilers.
             target_compile_options(${target} PRIVATE
+                /clang:-ffp-contract=off
                 -Wpedantic
                 -Wshadow
                 -Wconversion
@@ -57,6 +60,9 @@ function(hp_target_defaults target)
         endif()
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE
+            # Deterministic rendering: never fuse a multiply and an add into one rounding step
+            # (GCC's default outside strict ISO modes), so results match across compilers.
+            -ffp-contract=off
             -Wall
             -Wextra
             -Wpedantic

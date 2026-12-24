@@ -83,6 +83,7 @@ hp_add_core_library(engine
         engine/include/hp/engine/delay_line.hpp
         engine/include/hp/engine/engine.hpp
         engine/include/hp/engine/graph.hpp
+        engine/include/hp/engine/latency.hpp
         engine/include/hp/engine/node.hpp
         engine/include/hp/engine/render_plan.hpp
         engine/include/hp/engine/worker_pool.hpp
@@ -90,6 +91,7 @@ hp_add_core_library(engine
         engine/src/delay_line.cpp
         engine/src/engine.cpp
         engine/src/graph.cpp
+        engine/src/latency.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
         engine/src/xrun.cpp
@@ -97,7 +99,36 @@ hp_add_core_library(engine
         hp::rt
         hp::rtcheck)
 
+# Audio device abstraction (back-end interface, device manager, sample formats, WAV encoding).
+# The operating-system back ends live under src/platform and implement its interfaces.
+hp_add_core_library(audio
+    SOURCES
+        audio/include/hp/audio/device.hpp
+        audio/include/hp/audio/device_manager.hpp
+        audio/include/hp/audio/engine_callback.hpp
+        audio/include/hp/audio/sample_format.hpp
+        audio/include/hp/audio/wav.hpp
+        audio/src/device.cpp
+        audio/src/device_manager.cpp
+        audio/src/engine_callback.cpp
+        audio/src/sample_format.cpp
+        audio/src/wav.cpp
+    DEPENDS
+        hp::engine
+        Threads::Threads)
+
+# Built-in deterministic nodes, graph presets and the offline renderer behind hp-render.
+hp_add_core_library(render
+    SOURCES
+        render/include/hp/render/nodes.hpp
+        render/include/hp/render/offline.hpp
+        render/src/nodes.cpp
+        render/src/offline.cpp
+    DEPENDS
+        hp::engine
+        hp::audio)
+
 # Convenience target that pulls in every core library.
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
-target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine)
+target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine hp::audio hp::render)

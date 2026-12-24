@@ -18,6 +18,16 @@ with the core libraries also built and tested on Linux. Nothing in M2 is a relea
 | **M2.5 UI shell** | Widgets shell with docking, one dense view (timeline peaks and meters) on the Qt Quick scene graph, accessibility tree for transport, track list and mixer, layout persistence | Frame-time goals are met on the reference machine at several display scales, or the fallback drawing path is started with recorded evidence |
 | **M2.6 Release mechanics (dry run)** | Curated deployment, notices generated from the dependency list, source bundle, licence page and About box, the update check behind its off default, a network test of a clean installation | All release checks pass on a local dry run; with the update check off, no connections are made; nothing is published |
 
+### M2.2 status
+
+The engine additions, the WASAPI back end, the device manager, `hp-render` and the tests are in
+place. The render hashes are checked by the unit tests and by `hp-render --expect-hash` in CI;
+the device manager's recovery paths are tested against a scripted back end. Not yet done: the
+timing goal for live graph edits needs the reference machine. `hp-timing-harness` is written
+for it but **has not yet been run there**, and results from any other machine (including its
+`--simulate` mode) are not evidence. The guided recovery session with real devices is also
+still open.
+
 ## Not in M2
 
 - Plugin formats other than CLAP.

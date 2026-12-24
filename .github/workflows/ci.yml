@@ -142,14 +142,19 @@ jobs:
           ctest --preset $env:PRESET
           $rc = $LASTEXITCODE; "test exit code: $rc"; exit $rc
 
-      - name: Check core test binary imports
+      - name: Check core binary imports
         run: |
-          python -I tools/ci/check_osfree.py --no-sources --binary "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          python -I tools/ci/check_osfree.py --no-sources --binary "out/build/$env:PRESET/tests/hp_core_tests.exe" --binary "out/build/$env:PRESET/src/tools/hp-render.exe"
           $rc = $LASTEXITCODE; "check_osfree exit code: $rc"; exit $rc
 
       - name: Check binary hardening
         run: |
-          ./tools/ci/check_hardening.ps1 -Path "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          $bins = @(
+            "out/build/$env:PRESET/tests/hp_core_tests.exe",
+            "out/build/$env:PRESET/tests/hp_platform_win_tests.exe",
+            "out/build/$env:PRESET/src/tools/hp-render.exe",
+            "out/build/$env:PRESET/src/tools/hp-timing-harness.exe")
+          ./tools/ci/check_hardening.ps1 -Path $bins
           $rc = $LASTEXITCODE; "check_hardening exit code: $rc"; exit $rc
 
   linux:
@@ -197,8 +202,8 @@ jobs:
           cmake --workflow --preset "$PRESET"; rc=$?
           echo "workflow ($PRESET) exit code: $rc"; exit $rc
 
-      - name: Check core test binary imports
+      - name: Check core binary imports
         run: |
           set +e
-          python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests"; rc=$?
+          python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests" --binary "out/build/$PRESET/src/tools/hp-render"; rc=$?
           echo "check_osfree exit code: $rc"; exit $rc

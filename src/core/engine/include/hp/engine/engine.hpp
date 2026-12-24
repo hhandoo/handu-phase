@@ -9,7 +9,8 @@
 //   render_plan.hpp  immutable compiled plan and the dependency-counter scheduler
 //   worker_pool.hpp  abstract worker pool, inline and portable implementations
 //   delay_line.hpp   latency-compensation delay line
-//   xrun.hpp         late-start and discontinuity accounting
+//   xrun.hpp         late-start, deadline-miss and discontinuity accounting
+//   latency.hpp      latency reporting and loopback calibration
 //
 // Engine (this header) owns the plan that the audio thread renders. A non-real-time thread
 // compiles a new plan and calls publish(), which swaps it in with one atomic exchange; the audio
@@ -47,6 +48,11 @@ struct EngineConfig {
     /// the engine.
     IXrunAccounting* xrun = nullptr;
     XrunDetectorConfig xrun_detector{};
+    /// Clock read at the end of every callback to detect deadline misses (see
+    /// CallbackInfo::budget_ticks). Must be real-time safe and tick at
+    /// xrun_detector.ticks_per_second. Null disables deadline-miss detection.
+    std::uint64_t (*clock_now)(void* context) noexcept = nullptr;
+    void* clock_context = nullptr;
     /// Retired plans that can be pending before retire() has to grow its list.
     std::size_t retire_reserve = 16;
 };
@@ -55,6 +61,13 @@ struct EngineConfig {
 struct CallbackInfo {
     std::uint64_t start_ticks = 0;     ///< clock at callback entry (0 if not measured)
     bool device_discontinuity = false; ///< the back end reported lost or glitched data
+    /// Time the callback may take, in clock ticks; 0 disables the deadline check. A callback
+    /// whose end (read from EngineConfig::clock_now) is later than start_ticks + budget_ticks is
+    /// reported as a deadline miss.
+    std::uint64_t budget_ticks = 0;
+    /// First callback of a newly started stream: the xrun detector forgets the previous callback
+    /// so that the gap before a deliberate restart is not counted as a late start.
+    bool stream_restarted = false;
 };
 
 class Engine {
@@ -95,9 +108,15 @@ public:
     [[nodiscard]] std::uint64_t plan_version_seen() const noexcept {
         return version_seen_.load(std::memory_order_relaxed);
     }
+    /// Output latency of the plan used by the latest callback (RenderPlan::output_latency()).
+    [[nodiscard]] std::uint32_t plan_latency_seen() const noexcept {
+        return plan_latency_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] IWorkerPool* pool() const noexcept { return pool_; }
 
 private:
+    void render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept;
+
     // Declaration order matters: plan_ refers to domain_ and must be destroyed first.
     rt::EpochDomain domain_;
     rt::EpochDomain::ReaderSlot slot_;
@@ -105,9 +124,12 @@ private:
     IWorkerPool* pool_;
     IXrunAccounting* xrun_;
     XrunDetector detector_;
+    std::uint64_t (*clock_now_)(void*) noexcept;
+    void* clock_context_;
     std::atomic<std::uint64_t> callbacks_{0};
     std::atomic<std::uint64_t> silent_{0};
     std::atomic<std::uint64_t> version_seen_{0};
+    std::atomic<std::uint32_t> plan_latency_{0};
 };
 
 } // namespace hp::engine
