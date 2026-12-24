@@ -320,11 +320,19 @@ void DeviceManager::handle_stream_event(std::uint64_t now_ms, const StreamEvent&
     case StreamEventKind::Started:
     case StreamEventKind::Stopped:
         return;
-    case StreamEventKind::Stalled:
+    case StreamEventKind::Stalled: {
+        // Only consecutive stalls count: if the stream rendered anything since the previous
+        // stall, that one is forgotten.
+        const std::uint64_t callbacks = stream_ ? stream_->counters().callbacks : 0;
+        if (stalls_ != 0 && callbacks != stall_callbacks_) {
+            stalls_ = 0;
+        }
+        stall_callbacks_ = callbacks;
         if (++stalls_ >= config_.stalls_before_loss) {
             lose(now_ms, "stream stalled");
         }
         return;
+    }
     case StreamEventKind::DeviceLost:
         lose(now_ms, "device lost");
         return;
@@ -444,7 +452,13 @@ void DeviceManagerThread::run_on_thread(const std::function<void()>& function) {
     pending_ = &function;
     const std::uint64_t seq = ++pending_seq_;
     cv_.notify_all();
-    cv_.wait(lock, [&] { return pending_done_ >= seq || stop_requested_; });
+    // Wait until the function has run. A stop request ends the wait early only while the function
+    // is not executing: returning while the thread still runs it would destroy `function` (often a
+    // temporary) under its feet.
+    cv_.wait(lock, [&] { return pending_done_ >= seq || (stop_requested_ && !executing_); });
+    if (pending_done_ < seq) {
+        pending_ = nullptr; // never started: the loop takes no new work once stop is requested
+    }
 }
 
 void DeviceManagerThread::loop() {
@@ -453,9 +467,11 @@ void DeviceManagerThread::loop() {
     while (!stop_requested_) {
         if (pending_ != nullptr) {
             const std::function<void()>* function = pending_;
+            executing_ = true;
             lock.unlock();
             (*function)();
             lock.lock();
+            executing_ = false;
             pending_ = nullptr;
             ++pending_done_;
             cv_.notify_all();

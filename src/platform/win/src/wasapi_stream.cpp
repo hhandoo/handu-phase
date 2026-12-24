@@ -425,6 +425,10 @@ void WasapiStream::stop() {
     thread_.join();
     if (client_) {
         (void)client_->Stop();
+        // Drop whatever is still queued, so that a later start() hands the device a buffer of
+        // silence again instead of replaying stale data (and, in exclusive mode, can get the
+        // whole buffer at all).
+        (void)client_->Reset();
     }
     running_.store(false, std::memory_order_release);
     post(audio::StreamEventKind::Stopped, audio::DisconnectReason::Unknown, S_OK);

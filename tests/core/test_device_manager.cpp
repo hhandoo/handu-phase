@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -297,6 +298,23 @@ TEST_CASE("a stalled stream is treated as lost after consecutive stalls", "[audi
     CHECK(manager.metrics().recoveries == 1);
 }
 
+TEST_CASE("stalls separated by rendering are not consecutive", "[audio][manager][stall]") {
+    FakeBackend backend;
+    CountingCallback callback;
+    DeviceManager manager(backend, callback, config_for("dev-a"));
+    manager.start(0);
+    backend.current->post(StreamEventKind::Stalled);
+    manager.pump(10);
+    backend.current->render(256); // the stream recovered on its own
+    backend.current->post(StreamEventKind::Stalled);
+    manager.pump(20);
+    CHECK(manager.state() == ManagerState::Running);
+    CHECK(manager.metrics().losses == 0);
+    backend.current->post(StreamEventKind::Stalled); // no rendering since the previous stall
+    manager.pump(30);
+    CHECK(manager.metrics().losses == 1);
+}
+
 TEST_CASE("a stream that fails to start is retried", "[audio][manager]") {
     FakeBackend backend;
     backend.fail_next_start = true;
@@ -363,6 +381,35 @@ TEST_CASE("DeviceManagerThread starts, pumps and stops the manager", "[audio][ma
     }
     CHECK(manager.state() == ManagerState::Stopped);
     CHECK(backend.streams_alive == 0);
+}
+
+TEST_CASE("run_on_thread waits for a function that is running when stop is requested", "[audio][manager][threads]") {
+    FakeBackend backend;
+    CountingCallback callback;
+    DeviceManager manager(backend, callback, config_for("dev-a"));
+    DeviceManagerThread thread(manager, 2);
+    thread.start();
+    std::atomic<bool> started{false};
+    std::atomic<bool> finished{false};
+    std::atomic<bool> returned_early{false};
+    std::thread caller([&] {
+        thread.run_on_thread([&] {
+            started.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            finished.store(true);
+        });
+        returned_early.store(!finished.load());
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!started.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool was_started = started.load();
+    thread.stop(); // while the function runs
+    caller.join();
+    REQUIRE(was_started);
+    CHECK(finished.load());
+    CHECK_FALSE(returned_early.load());
 }
 
 // ---- engine adapter -----------------------------------------------------------------------------

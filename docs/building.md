@@ -158,7 +158,8 @@ hp-render --graph impulse --frames 4096 --format int16 --out impulse.wav --expec
 
 Formats are `float32` (default), `int16`, `int24` and `int32`; `--rate`, `--channels`, `--block`,
 `--max-block` and `--workers` set the render parameters. The tool writes to a temporary file and
-renames it, and it does not replace an existing file unless `--force` is given. Exit codes: 0 on
+renames it (`FILE.partial`), and it replaces neither an existing output file nor an existing
+`FILE.partial` unless `--force` is given. Exit codes: 0 on
 success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for any other error.
 
 `hp-timing-harness` (Windows) measures dropouts during live graph edits: it plays digital silence

@@ -248,6 +248,11 @@ bool write_file(const std::filesystem::path& path, const std::vector<std::byte>&
     }
     std::filesystem::path partial = path;
     partial += ".partial";
+    // The temporary file is replaced too, so it gets the same protection as the output.
+    if (!force && std::filesystem::exists(partial, ec)) {
+        error = "temporary file FILE.partial exists (use --force to replace it)";
+        return false;
+    }
     {
         std::ofstream file(partial, std::ios::binary | std::ios::trunc);
         if (!file) {

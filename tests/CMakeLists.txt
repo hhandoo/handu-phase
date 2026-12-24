@@ -69,5 +69,18 @@ add_test(NAME tools.hp-render.refuses-overwrite
 set_tests_properties(tools.hp-render.refuses-overwrite PROPERTIES
     DEPENDS tools.hp-render.impulse-hash
     WILL_FAIL TRUE)
+# A leftover FILE.partial belongs to someone: without --force it is not replaced either.
+set(HP_RENDER_CLI_PARTIAL_OUT "${CMAKE_CURRENT_BINARY_DIR}/hp_render_partial.wav")
+add_test(NAME tools.hp-render.partial-setup
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${HP_RENDER_CLI_PARTIAL_OUT}")
+add_test(NAME tools.hp-render.partial-setup-touch
+    COMMAND ${CMAKE_COMMAND} -E touch "${HP_RENDER_CLI_PARTIAL_OUT}.partial")
+set_tests_properties(tools.hp-render.partial-setup tools.hp-render.partial-setup-touch PROPERTIES
+    FIXTURES_SETUP hp_render_partial)
+add_test(NAME tools.hp-render.refuses-partial-overwrite
+    COMMAND hp_render_cli --graph silence --frames 10 --quiet --out "${HP_RENDER_CLI_PARTIAL_OUT}")
+set_tests_properties(tools.hp-render.refuses-partial-overwrite PROPERTIES
+    FIXTURES_REQUIRED hp_render_partial
+    WILL_FAIL TRUE)
 add_test(NAME tools.hp-render.usage-error COMMAND hp_render_cli --graph mix)
 set_tests_properties(tools.hp-render.usage-error PROPERTIES WILL_FAIL TRUE)

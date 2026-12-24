@@ -164,6 +164,7 @@ private:
     std::uint32_t fatal_in_row_ = 0;
     std::uint32_t series_failures_ = 0; ///< failed attempts since the last start, loss or success
     std::uint32_t stalls_ = 0;
+    std::uint64_t stall_callbacks_ = 0; ///< stream callback count at the latest stall
     std::uint64_t next_at_ = 0;
     std::uint64_t lost_at_ = 0;
     std::uint32_t last_rate_ = 0;
@@ -193,7 +194,9 @@ public:
     void start();
     /// Asks the thread to call manager.stop() and joins it.
     void stop();
-    /// Runs `function` on the manager thread at the next tick and waits for it.
+    /// Runs `function` on the manager thread at the next tick and waits for it. If stop() is
+    /// requested before the thread has started the function, it is not run; once started, the
+    /// call always waits for it to finish. Must not be called from the manager thread.
     void run_on_thread(const std::function<void()>& function);
 
     [[nodiscard]] static std::uint64_t now_ms() noexcept;
@@ -208,6 +211,7 @@ private:
     std::condition_variable cv_;
     bool stop_requested_ = false;
     const std::function<void()>* pending_ = nullptr;
+    bool executing_ = false; ///< the thread is running *pending_
     std::uint64_t pending_done_ = 0;
     std::uint64_t pending_seq_ = 0;
 };
