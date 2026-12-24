@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -473,23 +474,45 @@ TEST_CASE("InlineWorkerPool runs the job on the caller only", "[engine][pool]") 
     CHECK(job.seen(1) == 0);
 }
 
+namespace {
+
+/// Polls `pool` until no helper is inside a job (bounded, so a stuck helper fails the test).
+bool wait_until_idle(const IWorkerPool& pool) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!pool.helpers_idle()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+} // namespace
+
 TEST_CASE("PortableWorkerPool runs the job on every thread and calls the hooks", "[engine][pool][threads]") {
     HookLog log;
     constexpr unsigned kHelpers = 3;
     {
+        // The job outlives the pool: helpers may still be leaving work() when run() returns.
+        RendezvousJob job(kHelpers + 1);
         PortableWorkerPool pool(kHelpers, WorkerHooks{&HookLog::on_start, &HookLog::on_stop, &log}, 100);
         CHECK(pool.worker_count() == kHelpers);
-        RendezvousJob job(kHelpers + 1);
         constexpr unsigned kRuns = 50;
         for (unsigned i = 0; i < kRuns; ++i) {
+            // run() does not wait for helpers to leave, and a run started while one is still
+            // inside the previous one would be caller-only, so let them leave first.
+            REQUIRE(wait_until_idle(pool));
             job.reset();
             pool.run(job);
         }
+        REQUIRE(wait_until_idle(pool));
         for (unsigned index = 0; index <= kHelpers; ++index) {
             CHECK(job.seen(index) == kRuns);
         }
         CHECK(pool.runs() == kRuns);
         CHECK(pool.helper_joins() == kRuns * kHelpers);
+        CHECK(pool.serial_runs() == 0);
     }
     CHECK(log.started.load() == kHelpers);
     CHECK(log.stopped.load() == kHelpers);
@@ -502,6 +525,117 @@ TEST_CASE("PortableWorkerPool without helpers behaves like the inline pool", "[e
     pool.run(job);
     CHECK(job.seen(0) == 1);
     CHECK(pool.worker_count() == 0);
+    CHECK(pool.helpers_idle());
+}
+
+namespace {
+
+/// Records, per helper, every run id it joined (through the on_join hook) and every work() call.
+class JoinLog final : public IWorkerJob {
+public:
+    static constexpr unsigned kMaxHelpers = 8;
+
+    static void on_join(unsigned index, std::uint32_t run, void* user) noexcept {
+        auto* self = static_cast<JoinLog*>(user);
+        // Only helper `index` writes its own entries.
+        std::uint32_t& last = self->last_run_[index];
+        if (run <= last) {
+            self->repeated_.fetch_add(1, std::memory_order_relaxed);
+        }
+        last = run;
+        self->joins_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void work(unsigned worker_index) noexcept override {
+        if (worker_index != 0) {
+            entries_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] std::uint64_t repeated() const noexcept { return repeated_.load(); }
+    [[nodiscard]] std::uint64_t joins() const noexcept { return joins_.load(); }
+    [[nodiscard]] std::uint64_t entries() const noexcept { return entries_.load(); }
+
+private:
+    std::array<std::uint32_t, kMaxHelpers + 1> last_run_{};
+    std::atomic<std::uint64_t> repeated_{0};
+    std::atomic<std::uint64_t> joins_{0};
+    std::atomic<std::uint64_t> entries_{0};
+};
+
+} // namespace
+
+TEST_CASE("PortableWorkerPool never lets a helper enter one run twice", "[engine][pool][threads]") {
+    // Tiny jobs started back to back, with spin windows from "park at once" to "spin for long",
+    // so helpers keep waking for runs that are already closed or already followed by the next.
+    for (const unsigned spin : {0u, 1u, 64u, 4096u, 1u << 20}) {
+        JoinLog log;
+        constexpr unsigned kHelpers = 3;
+        constexpr unsigned kRuns = 4000;
+        {
+            PortableWorkerPool pool(kHelpers, WorkerHooks{nullptr, nullptr, &log, &JoinLog::on_join}, spin);
+            for (unsigned i = 0; i < kRuns; ++i) {
+                pool.run(log);
+            }
+            REQUIRE(wait_until_idle(pool));
+            INFO("spin iterations " << spin);
+            CHECK(pool.runs() == kRuns);
+            CHECK(log.repeated() == 0);
+            CHECK(log.joins() == pool.helper_joins());
+            CHECK(log.entries() == pool.helper_joins());
+            // A helper joins at most every parallel run once.
+            CHECK(pool.helper_joins() <= std::uint64_t{kHelpers} * (kRuns - pool.serial_runs()));
+        }
+    }
+}
+
+TEST_CASE("PortableWorkerPool wakes parked helpers and skips the wake-up for spinning ones",
+          "[engine][pool][threads]") {
+    const auto wait_parked = [](const PortableWorkerPool& pool, unsigned count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (pool.parked() != count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return pool.parked() == count;
+    };
+    {
+        // No spin window: helpers park as soon as they are idle, and a run that finds them parked
+        // pays for at most one notify_all(). It can pay for none: a "parked" helper may still be in
+        // the standard library's short spin inside std::atomic::wait, see the new generation and
+        // unpark before run() reads the parked count; then no wake-up is needed. Either way every
+        // helper must join every run (the rendezvous job only completes once all have arrived).
+        constexpr unsigned kRuns = 5;
+        RendezvousJob job(3);
+        PortableWorkerPool pool(2, {}, 0);
+        for (unsigned i = 1; i <= kRuns; ++i) {
+            REQUIRE(wait_parked(pool, 2));
+            // Give them time to get past the library's spin and block in the kernel.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            job.reset();
+            const std::uint64_t before = pool.notifies();
+            pool.run(job);
+            CHECK(pool.notifies() - before <= 1);
+            REQUIRE(wait_until_idle(pool));
+        }
+        for (unsigned index = 0; index < 3; ++index) {
+            CHECK(job.seen(index) == kRuns);
+        }
+        CHECK(pool.helper_joins() == 2 * kRuns);
+        CHECK(pool.notifies() >= 1);
+    }
+    {
+        // A spin window far longer than the test: helpers never park, so the audio thread never
+        // calls notify_all(), yet every run is still picked up.
+        JoinLog log;
+        PortableWorkerPool pool(2, WorkerHooks{nullptr, nullptr, &log, &JoinLog::on_join}, 1u << 30);
+        for (unsigned i = 0; i < 2000; ++i) {
+            pool.run(log);
+        }
+        REQUIRE(wait_until_idle(pool));
+        CHECK(pool.notifies() == 0);
+        CHECK(pool.parked() == 0);
+        CHECK(log.repeated() == 0);
+    }
 }
 
 // ---- engine front end ---------------------------------------------------------------------------
@@ -657,6 +791,132 @@ TEST_CASE("Engine swaps plans atomically under a running audio thread", "[engine
     CHECK(destroyed.load() == static_cast<int>(kPlans));
 }
 
+namespace {
+
+/// Stalls the first helper that joins a run after arm() inside the pool's on_join hook, until
+/// release() (bounded, so a broken pool fails the test instead of hanging it).
+class StallControl {
+public:
+    static void on_join(unsigned, std::uint32_t, void* user) noexcept {
+        auto* self = static_cast<StallControl*>(user);
+        if (!self->armed_.exchange(false)) {
+            return;
+        }
+        self->stalled_.store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!self->released_.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                self->timed_out_.store(true);
+                break;
+            }
+            std::this_thread::yield();
+        }
+        self->stalled_.store(false);
+    }
+    void arm() noexcept { armed_.store(true); }
+    void release() noexcept { released_.store(true); }
+    [[nodiscard]] bool stalled() const noexcept { return stalled_.load(); }
+    [[nodiscard]] bool timed_out() const noexcept { return timed_out_.load(); }
+
+private:
+    std::atomic<bool> armed_{false};
+    std::atomic<bool> stalled_{false};
+    std::atomic<bool> released_{false};
+    std::atomic<bool> timed_out_{false};
+};
+
+/// Two constant sources summed by a mixer; the sources count their destruction.
+std::unique_ptr<RenderPlan> sum_plan(float a, float b, std::uint64_t version, std::atomic<int>* destroyed) {
+    GraphDesc g;
+    g.output = 9;
+    g.max_block = 64;
+    g.version = version;
+    g.add_node(9, mixer(), "sum");
+    g.add_node(1, std::make_shared<tn::ConstantSource>(a, destroyed), "a");
+    g.add_node(2, std::make_shared<tn::ConstantSource>(b, destroyed), "b");
+    g.connect(1, 9);
+    g.connect(2, 9);
+    CompileResult r = compile_plan(g);
+    if (!r) {
+        throw std::runtime_error(r.message);
+    }
+    return std::move(r.plan);
+}
+
+bool all_equal(const std::vector<float>& values, float expected) {
+    return std::all_of(values.begin(), values.end(), [expected](float v) { return v == expected; });
+}
+
+} // namespace
+
+TEST_CASE("the audio thread completes blocks while a helper is stalled inside a run",
+          "[engine][front][pool][threads]") {
+    StallControl control;
+    std::atomic<int> destroyed_a{0};
+    std::atomic<int> destroyed_b{0};
+    PortableWorkerPool pool(2, WorkerHooks{nullptr, nullptr, &control, &StallControl::on_join}, 1u << 20);
+    {
+        EngineConfig config;
+        config.pool = &pool;
+        Engine engine(config);
+        engine.publish(sum_plan(1.0f, 2.0f, 1, &destroyed_a));
+        std::vector<float> a(64);
+        float* out[1] = {a.data()};
+        std::int64_t t = 0;
+        const auto block = [&] {
+            engine.process(BlockContext{64, t, 48000.0}, out, 1);
+            t += 64;
+        };
+
+        // Arm the stall and render until a helper has joined a run and stalled in it. Every call
+        // must return although that helper never leaves the run.
+        control.arm();
+        for (int i = 0; i < 100000 && !control.stalled(); ++i) {
+            block();
+            REQUIRE(all_equal(a, 3.0f));
+        }
+        REQUIRE(control.stalled());
+        // The block the helper joined was completed without it.
+        CHECK(all_equal(a, 3.0f));
+
+        // While it stays inside, later blocks render on the audio thread alone, without waiting.
+        const std::uint64_t serial_before = pool.serial_runs();
+        const std::uint64_t joins_before = pool.helper_joins();
+        for (int i = 0; i < 10; ++i) {
+            block();
+            CHECK(all_equal(a, 3.0f));
+        }
+        CHECK(control.stalled());
+        CHECK(pool.serial_runs() == serial_before + 10);
+        CHECK(pool.helper_joins() == joins_before);
+        CHECK_FALSE(pool.helpers_idle());
+        CHECK(engine.held_sections() >= 10);
+
+        // A plan retired while the helper may still touch it is not freed.
+        engine.publish(sum_plan(5.0f, 6.0f, 2, &destroyed_b));
+        block();
+        CHECK(all_equal(a, 11.0f));
+        CHECK(engine.collect() == 0);
+        CHECK(engine.retired_pending() == 1);
+        CHECK(destroyed_a.load() == 0);
+
+        // Once the helper has left, the next callback releases the old plan.
+        control.release();
+        REQUIRE(wait_until_idle(pool));
+        CHECK_FALSE(control.timed_out());
+        block();
+        CHECK(all_equal(a, 11.0f));
+        CHECK(engine.collect() == 1);
+        CHECK(destroyed_a.load() == 2);
+        CHECK(engine.retired_pending() == 0);
+        for (int i = 0; i < 20; ++i) {
+            block();
+            CHECK(all_equal(a, 11.0f));
+        }
+    }
+    CHECK(destroyed_b.load() == 2);
+}
+
 // ---- real-time rule checks on the render path ---------------------------------------------------
 
 namespace {
@@ -771,6 +1031,39 @@ TEST_CASE("XrunDetector counts late starts against the previous block length", "
 
     CHECK_THROWS_AS(XrunDetector(XrunDetectorConfig{1000, 0.0}), std::invalid_argument);
     CHECK_THROWS_AS(XrunDetector(XrunDetectorConfig{1000, -2.0}), std::invalid_argument);
+}
+
+TEST_CASE("XrunDetector does not time against zero-frame callbacks", "[engine][xrun]") {
+    // 1 tick = 1 microsecond; 48 frames at 48 kHz = 1000 ticks; late above 1500 ticks.
+    XrunCounter counter;
+    XrunDetector detector(XrunDetectorConfig{1'000'000, 1.5});
+    detector.observe(CallbackObservation{10'000, 0, 48, 48000.0, false}, counter);
+    detector.observe(CallbackObservation{10'400, 48, 0, 48000.0, false}, counter); // empty callback
+    detector.observe(CallbackObservation{11'000, 48, 48, 48000.0, false}, counter); // on time
+    detector.observe(CallbackObservation{12'000, 96, 48, 48000.0, false}, counter);
+    CHECK(counter.counts().late_starts == 0);
+    // Several empty callbacks in a row do not make the following ones late either.
+    detector.observe(CallbackObservation{12'100, 144, 0, 48000.0, false}, counter);
+    detector.observe(CallbackObservation{12'200, 144, 0, 48000.0, false}, counter);
+    detector.observe(CallbackObservation{13'000, 144, 48, 48000.0, false}, counter);
+    detector.observe(CallbackObservation{14'000, 192, 48, 48000.0, false}, counter);
+    CHECK(counter.counts().late_starts == 0);
+    CHECK(counter.counts().discontinuities() == 0);
+    // A real late start after an empty callback is still measured from the last non-empty one.
+    detector.observe(CallbackObservation{14'500, 240, 0, 48000.0, false}, counter);
+    detector.observe(CallbackObservation{16'000, 240, 48, 48000.0, false}, counter); // 2000 > 1500
+    CHECK(counter.counts().late_starts == 1);
+    CHECK(counter.counts().max_late_ticks == 1000);
+    // A non-finite sample rate disables timing for that reference instead of reporting nonsense.
+    detector.observe(CallbackObservation{17'000, 288, 48, std::numeric_limits<double>::infinity(), false}, counter);
+    detector.observe(CallbackObservation{90'000, 336, 48, 48000.0, false}, counter);
+    CHECK(counter.counts().late_starts == 1);
+    CHECK(detector.observed() == 12);
+
+    CHECK_THROWS_AS(XrunDetector(XrunDetectorConfig{1000, std::numeric_limits<double>::infinity()}),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(XrunDetector(XrunDetectorConfig{1000, std::numeric_limits<double>::quiet_NaN()}),
+                    std::invalid_argument);
 }
 
 TEST_CASE("Engine feeds the xrun sink from callback information", "[engine][xrun][front]") {

@@ -17,6 +17,9 @@ Rules for each YAML file under .github/ (workflows and composite actions):
   script before the shell parses it, so an attacker-controlled value (a branch name, a pull
   request title) becomes code. Pass values through 'env:' and read them as environment variables.
 - 'secrets.' references are rejected: the workflows need no secrets.
+- Every 'actions/checkout' step must set 'persist-credentials: false' in its 'with:' block (or,
+  for a flow-style step written on one line, in its 'with: {...}' mapping), so that the job token
+  is not left in the checked-out repository's git configuration for later steps to read.
 
 The check is line-based (no YAML library is needed) and reports every offending line.
 
@@ -48,6 +51,13 @@ WRITE_ALL_RE = re.compile(r"(?:^|[\s{,-])permissions\s*:\s*['\"]?write-all\b")
 RUN_RE = re.compile(r"^(?P<lead>\s*(?:-\s+)?)run\s*:(?P<value>.*)$")
 EXPRESSION_RE = re.compile(r"\$\{\{")
 SECRETS_RE = re.compile(r"\bsecrets\s*(?:\.|\[)")
+# Owner and repository names are case-insensitive on GitHub, so "Actions/Checkout@..." is the same
+# action and must not escape the rule.
+CHECKOUT_RE = re.compile(r"^actions/checkout(?:@|/)", re.IGNORECASE)
+KEY_RE = re.compile(r"^(?P<indent>\s*)(?P<dash>-\s+)?(?P<key>[A-Za-z0-9_-]+)\s*:(?P<value>.*)$")
+PERSIST_FALSE_RE = re.compile(r"""^\s*persist-credentials\s*:\s*(?P<q>['"]?)false(?P=q)\s*$""")
+FLOW_PERSIST_FALSE_RE = re.compile(
+    r"""\bwith\s*:\s*\{[^}]*\bpersist-credentials\s*:\s*(?P<q>['"]?)false(?P=q)\s*[,}]""")
 
 
 def strip_comment(line: str) -> str:
@@ -68,12 +78,62 @@ def is_workflow_file(rel: str) -> bool:
     return rel.startswith(".github/") and rel.endswith((".yml", ".yaml"))
 
 
+def checkout_persists_credentials(lines: list[str], index: int) -> bool:
+    """True if the checkout step whose 'uses:' is on lines[index] does not set
+    'persist-credentials: false' under its 'with:' key."""
+    code = strip_comment(lines[index])
+    if "{" in code:
+        # Flow-style step on one line: '- {uses: actions/checkout@..., with: {...}}'.
+        return not FLOW_PERSIST_FALSE_RE.search(code)
+    match = KEY_RE.match(code)
+    if not match:
+        return True
+    # Column of the step's keys: the 'uses' key itself, also when it follows the '- ' marker.
+    key_column = len(match.group("indent")) + len(match.group("dash") or "")
+    # Find the first line of the step: walk back over sibling keys to the '- ' marker.
+    start = index
+    if not match.group("dash"):
+        for back in range(index - 1, -1, -1):
+            other = strip_comment(lines[back])
+            if not other.strip() or len(other) - len(other.lstrip()) > key_column:
+                continue  # blank, or nested under a sibling key such as an earlier 'with:'
+            other_match = KEY_RE.match(other)
+            if not other_match:
+                return True
+            column = len(other_match.group("indent")) + len(other_match.group("dash") or "")
+            if column != key_column:
+                return True  # not inside a block-style step
+            if other_match.group("dash"):
+                start = back
+                break
+        else:
+            return True
+    # Walk the step's keys to find 'with:' and read its block.
+    in_with = False
+    for offset, line in enumerate(lines[start:]):
+        code = strip_comment(line)
+        if not code.strip():
+            continue
+        if offset and len(code) - len(code.lstrip()) < key_column:
+            break  # the step has ended (next step or a parent key)
+        key = KEY_RE.match(code)
+        if key and len(key.group("indent")) + len(key.group("dash") or "") == key_column:
+            in_with = key.group("key") == "with"
+            if in_with and FLOW_PERSIST_FALSE_RE.search(code):
+                return False
+            continue
+        if in_with and PERSIST_FALSE_RE.match(code):
+            return False
+    return True
+
+
 def check_text(rel: str, text: str) -> list[str]:
     findings = []
     has_top_permissions = False
     is_workflow = rel.startswith(".github/workflows/")
     run_block_column = -1  # key column of the 'run: |' block being read, or -1
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    for line_no, line in enumerate(lines, start=1):
         code = strip_comment(line)
         if run_block_column >= 0:
             indent = len(line) - len(line.lstrip())
@@ -120,6 +180,9 @@ def check_text(rel: str, text: str) -> list[str]:
         comment = line[len(code):]
         if not TAG_COMMENT_RE.search(comment):
             findings.append(f"{rel}:{line_no}: '{ref}' has no trailing '# <tag>' comment")
+        if CHECKOUT_RE.match(ref) and checkout_persists_credentials(lines, line_no - 1):
+            findings.append(f"{rel}:{line_no}: '{ref}' does not set 'persist-credentials: false' "
+                            "under 'with:'")
     if is_workflow and not has_top_permissions:
         findings.append(f"{rel}: no top-level 'permissions:' block")
     return findings

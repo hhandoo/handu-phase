@@ -4,16 +4,22 @@
 
 - **checks** (ubuntu-24.04 and windows-2025): names and personal paths, SPDX headers, banned
   functions, action pins, core includes, and the tests of the checks themselves.
-- **windows** (windows-2025): MSVC debug, MSVC release and clang-cl release builds with tests,
-  followed by the import check and the hardening check on the core test binary.
+- **dependencies** (ubuntu-24.04): configures with `HP_FETCH_ALL_DEPENDENCIES=ON`, which fetches
+  every dependency declared in `cmake/Dependencies.cmake` from upstream (this job needs network
+  access) and stops if any clone is not at its pinned commit or its tree is not clean.
+- **windows** (windows-2025): MSVC debug, MSVC release, MSVC AddressSanitizer and clang-cl
+  release builds with tests, followed by the import check (core test binary against the run-time
+  allow-list, platform test binary against the platform allow-list) and the hardening check on
+  both test binaries. AddressSanitizer builds do not set `/DEPENDENTLOADFLAG`, so the hardening
+  check skips only that flag for them.
 - **linux** (ubuntu-24.04): GCC release, Clang with AddressSanitizer and
   UndefinedBehaviorSanitizer, and Clang with ThreadSanitizer, through the CMake workflow presets,
   followed by the import check on the core test binary.
 
-Rules for every workflow. `tools/ci/check_action_pins.py` enforces the commit pins, the presence
-of a top-level `permissions:` block (and that `write-all` is never used), the absence of
-`pull_request_target` and of `secrets.` references, and the `run:` expression rule; the rest is
-checked in review:
+Rules for every workflow. `tools/ci/check_action_pins.py` enforces the commit pins,
+`persist-credentials: false` on every `actions/checkout` step, the presence of a top-level
+`permissions:` block (and that `write-all` is never used), the absence of `pull_request_target`
+and of `secrets.` references, and the `run:` expression rule; the rest is checked in review:
 
 - Every `uses:` reference is pinned to a full 40-character commit hash, with the release tag as a
   comment. Only `actions/checkout` is used; tools come from the runner image or apt.

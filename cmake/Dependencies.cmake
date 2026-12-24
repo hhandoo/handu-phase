@@ -10,8 +10,12 @@
 #   * Every dependency is listed with its SPDX licence expression in docs/third-party.md.
 #   * Offline builds: point FETCHCONTENT_SOURCE_DIR_<NAME> at a local checkout of the pinned
 #     commit, typically from a git-ignored CMakeUserPresets.json. When the override is a git
-#     checkout, its HEAD is checked against the pin and a mismatch stops the configure step
+#     checkout, its HEAD is checked against the pin and its working tree must be clean (no
+#     modified, staged or untracked files); a mismatch or a dirty tree stops the configure step
 #     (set HP_ALLOW_UNPINNED_DEPENDENCIES=ON to downgrade that to a warning).
+#   * Fetched dependencies are checked the same way after FetchContent has cloned them.
+#   * HP_FETCH_ALL_DEPENDENCIES=ON makes every declared dependency available and verifies every
+#     pin; an override that cannot be verified (not a git checkout) then stops the configure step.
 #
 # Dependency names and their override variables:
 #   Catch2         FETCHCONTENT_SOURCE_DIR_CATCH2
@@ -20,9 +24,14 @@
 
 include_guard(GLOBAL)
 include(FetchContent)
+include(HpDependencyPins)
 
 option(HP_ALLOW_UNPINNED_DEPENDENCIES
-    "Warn instead of failing when a local dependency override is not at the pinned commit" OFF)
+    "Warn instead of failing when a dependency tree is not at the pinned commit or not clean" OFF)
+# Fetch every declared dependency even if no component uses it yet, and verify every pin; CI
+# runs one configure with this ON so that all pins are resolved and checked.
+option(HP_FETCH_ALL_DEPENDENCIES
+    "Make every declared dependency available at configure time and verify its pin" OFF)
 
 set(FETCHCONTENT_QUIET ON)
 
@@ -57,58 +66,52 @@ FetchContent_Declare(clap
     EXCLUDE_FROM_ALL)
 
 # hp_check_dependency_pin(<name> <expected-commit>)
-#   If FETCHCONTENT_SOURCE_DIR_<NAME> is set and points at a git checkout, checks that its HEAD is
-#   the expected commit. Uses read-only git commands only.
+#   If FETCHCONTENT_SOURCE_DIR_<NAME> is set, checks the local override before anything uses it:
+#   it must be the root of a git checkout at the expected commit with a clean working tree
+#   (hp_verify_dependency_tree in HpDependencyPins.cmake). An override that is not a git checkout
+#   gives a warning, or stops the configure step when HP_FETCH_ALL_DEPENDENCIES is ON, because
+#   that option exists to prove every pin.
 function(hp_check_dependency_pin name expected)
     string(TOUPPER "${name}" _upper)
     set(_dir "${FETCHCONTENT_SOURCE_DIR_${_upper}}")
     if(NOT _dir)
         return()
     endif()
-    if(NOT IS_DIRECTORY "${_dir}")
-        message(FATAL_ERROR "FETCHCONTENT_SOURCE_DIR_${_upper} is not a directory: ${_dir}")
-    endif()
-
-    find_package(Git QUIET)
-    if(NOT Git_FOUND)
-        message(WARNING "${name}: git not found; cannot verify that the local override is at ${expected}")
-        return()
-    endif()
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${_dir}" rev-parse --verify HEAD
-        OUTPUT_VARIABLE _head
-        RESULT_VARIABLE _result
-        ERROR_QUIET
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(NOT _result EQUAL 0)
-        message(WARNING "${name}: local override is not a git checkout; cannot verify the pin ${expected}")
-        return()
-    endif()
-    if(NOT _head STREQUAL expected)
-        if(HP_ALLOW_UNPINNED_DEPENDENCIES)
-            message(WARNING "${name}: local override is at ${_head}, expected ${expected}")
-        else()
-            message(FATAL_ERROR
-                "${name}: local override is at ${_head}, expected the pinned commit ${expected}. "
-                "Check out the pinned commit or set HP_ALLOW_UNPINNED_DEPENDENCIES=ON.")
-        endif()
+    if(HP_FETCH_ALL_DEPENDENCIES)
+        set(_unverifiable FATAL_ERROR)
     else()
-        message(STATUS "${name}: local override verified at pinned commit ${expected}")
+        set(_unverifiable WARNING)
     endif()
+    hp_verify_dependency_tree("${name}" "${expected}" "${_dir}" "local override" ${_unverifiable})
+endfunction()
+
+# hp_check_fetched_pin(<name> <expected-commit>)
+#   After FetchContent_MakeAvailable(<name>): if the source was fetched (no local override),
+#   checks that the clone FetchContent made is at the expected commit with a clean tree. A fetched
+#   tree is always a git clone, so a tree that cannot be verified stops the configure step.
+function(hp_check_fetched_pin name expected)
+    string(TOUPPER "${name}" _upper)
+    if(FETCHCONTENT_SOURCE_DIR_${_upper})
+        return()  # checked by hp_check_dependency_pin before use
+    endif()
+    string(TOLOWER "${name}" _lower)
+    hp_verify_dependency_tree("${name}" "${expected}" "${${_lower}_SOURCE_DIR}" "fetched source"
+        FATAL_ERROR)
 endfunction()
 
 hp_check_dependency_pin(Catch2 "${HP_CATCH2_COMMIT}")
 hp_check_dependency_pin(nlohmann_json "${HP_NLOHMANN_JSON_COMMIT}")
 hp_check_dependency_pin(clap "${HP_CLAP_COMMIT}")
 
-# Catch2 is needed only when tests are built. nlohmann_json and clap are declared here so that
-# their pins live in one place; they are made available by the components that use them, through
-# hp_require_dependency(<name>).
-if(HP_BUILD_TESTS)
+# Catch2 is needed only when tests are built (or when every dependency is requested).
+# nlohmann_json and clap are declared here so that their pins live in one place; they are made
+# available by the components that use them, through hp_require_dependency(<name>).
+if(HP_BUILD_TESTS OR HP_FETCH_ALL_DEPENDENCIES)
     set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
     set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
     set(CATCH_DEVELOPMENT_BUILD OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(Catch2)
+    hp_check_fetched_pin(Catch2 "${HP_CATCH2_COMMIT}")
     list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 endif()
 
@@ -119,17 +122,18 @@ macro(hp_require_dependency name)
         set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
         set(JSON_Install OFF CACHE BOOL "" FORCE)
         FetchContent_MakeAvailable(nlohmann_json)
+        hp_check_fetched_pin(nlohmann_json "${HP_NLOHMANN_JSON_COMMIT}")
     elseif("${name}" STREQUAL "clap")
         FetchContent_MakeAvailable(clap)
+        hp_check_fetched_pin(clap "${HP_CLAP_COMMIT}")
     else()
         message(FATAL_ERROR "hp_require_dependency: unknown dependency '${name}'")
     endif()
 endmacro()
 
-# Fetch every declared dependency even if no component uses it yet; lets CI check that all pins
-# resolve.
-option(HP_FETCH_ALL_DEPENDENCIES "Make every declared dependency available at configure time" OFF)
 if(HP_FETCH_ALL_DEPENDENCIES)
     hp_require_dependency(nlohmann_json)
     hp_require_dependency(clap)
+    message(STATUS "handuPHASE: HP_FETCH_ALL_DEPENDENCIES: every declared dependency is available "
+        "and its pin verified")
 endif()

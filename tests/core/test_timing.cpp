@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -181,6 +182,27 @@ TEST_CASE("TimingAggregator rejects invalid configurations", "[timing]") {
     config = config_1ms();
     config.capacity = 0;
     CHECK_THROWS_AS(TimingAggregator(config), std::invalid_argument);
+}
+
+TEST_CASE("TimingAggregator rejects non-finite periods, budgets and late factors", "[timing]") {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    for (const double bad : {kInf, -kInf, kNaN}) {
+        AggregatorConfig config = config_1ms();
+        config.period_seconds = bad;
+        CHECK_THROWS_AS(TimingAggregator(config), std::invalid_argument);
+        config = config_1ms();
+        config.late_factor = bad;
+        CHECK_THROWS_AS(TimingAggregator(config), std::invalid_argument);
+        config = config_1ms();
+        config.budget_fraction = bad;
+        CHECK_THROWS_AS(TimingAggregator(config), std::invalid_argument);
+    }
+    // Large but finite values are still accepted; the thresholds saturate.
+    AggregatorConfig config = config_1ms();
+    config.late_factor = 1e300;
+    const TimingAggregator aggregator(config);
+    CHECK(aggregator.compute().late_starts == 0);
 }
 
 TEST_CASE("timing records flow from a real-time thread to an aggregating thread", "[timing][threads]") {

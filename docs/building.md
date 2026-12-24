@@ -88,8 +88,8 @@ command line with `-D`.
 | `HP_SANITIZERS` | empty | Semicolon-separated list: `address`, `undefined`, `thread` |
 | `HP_RTCHECK` | `ON` without sanitizers | Link the operator-new real-time checker into the test executables; cannot be combined with sanitizers |
 | `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
-| `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet |
-| `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a local dependency copy is not at its pinned commit |
+| `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet, and verify every pin (CI runs one configure with it `ON`) |
+| `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a dependency tree is not at its pinned commit or not clean |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
 entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
@@ -131,9 +131,12 @@ root. That file is personal: it is listed in `.gitignore` and must never be comm
 Then use `offline-debug` in place of `win-msvc-debug` in the commands above. On Linux, inherit from
 a Linux preset instead.
 
-When a local copy is a Git checkout, the configure step reads its `HEAD` (with read-only Git
-commands) and stops if it is not the pinned commit. Set `HP_ALLOW_UNPINNED_DEPENDENCIES=ON` only
-for local experiments; CI never sets it.
+When a local copy is a Git checkout, the configure step reads its `HEAD` and status (with
+read-only Git commands) and stops if it is not the pinned commit or if its working tree has
+modified, staged or untracked files; files ignored by the dependency's own `.gitignore` are
+allowed. A local copy that is not a Git checkout cannot be verified and gives a warning (an error
+with `HP_FETCH_ALL_DEPENDENCIES=ON`). Set `HP_ALLOW_UNPINNED_DEPENDENCIES=ON` only for local
+experiments; CI never sets it.
 
 Keep the paths in `CMakeUserPresets.json` generic and out of anything you share, such as issue
 reports and logs, because they often contain your account name.
