@@ -9,7 +9,7 @@ The tag in the table is for reference only; the commit hash is authoritative.
 | CMake name | Upstream repository | Tag | Pinned commit | SPDX licence | Used for |
 |---|---|---|---|---|---|
 | `Catch2` | https://github.com/catchorg/Catch2.git | v3.16.1 | `08092139210881f01a34e60c5f2fd6afa0ea4024` | BSL-1.0 | unit tests (not shipped) |
-| `nlohmann_json` | https://github.com/nlohmann/json.git | v3.12.0 | `55f93686c01528224f448c19128836e7df245f72` | MIT | JSON (declared, not yet used) |
+| `nlohmann_json` | https://github.com/nlohmann/json.git | v3.12.0 | `55f93686c01528224f448c19128836e7df245f72` | MIT | project document reading and writing (`hp::project`) |
 | `clap` | https://github.com/free-audio/clap.git | 1.2.11 | `e0657772aac32bb40ab383d9bc2e342ee77aab6a` | MIT | plugin interface headers (declared, not yet used) |
 
 ### How they are consumed
@@ -17,7 +17,7 @@ The tag in the table is for reference only; the commit hash is authoritative.
 | CMake name | Mechanism | Linked into | Shipped |
 |---|---|---|---|
 | `Catch2` | `FetchContent_MakeAvailable` when `HP_BUILD_TESTS` is on; built as a static library | test executables only | no |
-| `nlohmann_json` | declared with `FetchContent_Declare`; made available by a component through `hp_require_dependency(nlohmann_json)`; header-only | the components that use it | compiled into handuPHASE binaries once used |
+| `nlohmann_json` | declared with `FetchContent_Declare`; made available by `hp_project` through `hp_require_dependency(nlohmann_json)`; header-only | `hp_project` and everything that links it | compiled into handuPHASE binaries |
 | `clap` | declared with `FetchContent_Declare`; made available through `hp_require_dependency(clap)`; header-only | the plugin interface and its adapter once they exist | compiled into handuPHASE binaries once used |
 
 All three are added with `SYSTEM` and `EXCLUDE_FROM_ALL`, so their headers do not trigger
@@ -35,7 +35,9 @@ For offline builds, see [building.md](building.md#offline-builds).
   distribution.
 - Only licences compatible with `GPL-3.0-or-later` are accepted. GPL-2.0-only code, code without
   a known licence, and anything with terms that add restrictions to the GPL are not accepted.
-- The OS-free core libraries take no copyleft-only dependencies (ADR 0010).
+- The OS-free core libraries take no copyleft-only dependencies (ADR 0010), and every header they
+  include from a dependency is on the reviewed list in `tools/ci/check_osfree.py` (currently
+  `nlohmann/json.hpp` and `nlohmann/json_fwd.hpp`).
 - A new dependency, or a new pin for an existing one, is a reviewed change that updates this page
   and `cmake/Dependencies.cmake` together.
 

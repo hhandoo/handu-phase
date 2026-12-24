@@ -3,7 +3,8 @@
 #
 # Continuous integration: repository checks, Windows builds (MSVC debug and release, clang-cl)
 # and Linux builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang
-# with ThreadSanitizer). Rules for this file are in .github/workflows/README.md and are enforced
+# with ThreadSanitizer), the project-saving kill test, and time-boxed libFuzzer runs (longer on
+# the weekly schedule). Rules for this file are in .github/workflows/README.md and are enforced
 # by tools/ci/check_action_pins.py.
 
 name: CI
@@ -13,6 +14,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly, for the longer fuzz runs.
+    - cron: "23 3 * * 1"
 
 permissions:
   contents: read
@@ -99,10 +103,13 @@ jobs:
         include:
           - preset: win-msvc-debug
             clang: false
+            kill: false
           - preset: win-msvc-release
             clang: false
+            kill: true
           - preset: win-clangcl-release
             clang: true
+            kill: false
     defaults:
       run:
         shell: pwsh
@@ -141,6 +148,12 @@ jobs:
         run: |
           ctest --preset $env:PRESET
           $rc = $LASTEXITCODE; "test exit code: $rc"; exit $rc
+
+      - name: Kill test (1000 kills)
+        if: matrix.kill
+        run: |
+          python -I tests/kill/kill_test.py "out/build/$env:PRESET/tests/hp_kill_child.exe" --iterations 1000
+          $rc = $LASTEXITCODE; "kill test exit code: $rc"; exit $rc
 
       - name: Check core test binary imports
         run: |
@@ -197,8 +210,68 @@ jobs:
           cmake --workflow --preset "$PRESET"; rc=$?
           echo "workflow ($PRESET) exit code: $rc"; exit $rc
 
+      - name: Kill test (1000 kills)
+        if: matrix.preset == 'linux-gcc-release'
+        run: |
+          set +e
+          python3 -I tests/kill/kill_test.py "out/build/$PRESET/tests/hp_kill_child" --iterations 1000; rc=$?
+          echo "kill test exit code: $rc"; exit $rc
+
       - name: Check core test binary imports
         run: |
           set +e
           python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests"; rc=$?
           echo "check_osfree exit code: $rc"; exit $rc
+
+  fuzz:
+    name: Fuzz (libFuzzer, ${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [document, json, bundle_path]
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # Seconds per target: short on pushes and pull requests, longer on the weekly schedule.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '1800' || '120' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja and Clang
+        run: |
+          set +e
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang; rc=$?
+          echo "apt-get exit code: $rc"; exit $rc
+
+      - name: Reduce address-space randomisation for sanitizers
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configure and build
+        run: |
+          set +e
+          cmake -S . -B out/build/fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHP_FUZZ=ON "-DHP_SANITIZERS=address;undefined" \
+            && cmake --build out/build/fuzz --target "hp_fuzz_$TARGET"; rc=$?
+          echo "build exit code: $rc"; exit $rc
+
+      - name: Fuzz
+        run: |
+          set +e
+          case "$TARGET" in
+            bundle_path) seeds=tests/fuzz/corpus/bundle_path ;;
+            *) seeds=tests/fuzz/corpus/document ;;
+          esac
+          mkdir -p out/fuzz/corpus out/fuzz/crashes
+          "out/build/fuzz/tests/hp_fuzz_$TARGET" -max_total_time="$FUZZ_SECONDS" -max_len=262144 \
+            -timeout=30 -rss_limit_mb=4096 -artifact_prefix=out/fuzz/crashes/ out/fuzz/corpus "$seeds"; rc=$?
+          for f in out/fuzz/crashes/*; do
+            [ -f "$f" ] && { echo "failing input $f (base64):"; base64 -w 0 "$f"; echo; }
+          done
+          echo "fuzz ($TARGET) exit code: $rc"; exit $rc

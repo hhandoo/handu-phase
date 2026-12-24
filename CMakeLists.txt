@@ -22,6 +22,9 @@ option(HP_WARNINGS_AS_ERRORS "Treat compiler warnings in handuPHASE targets as e
 option(HP_HARDENING "Enable compiler and linker hardening flags" ON)
 set(HP_SANITIZERS "" CACHE STRING
     "Semicolon-separated sanitizers to enable: address, undefined, thread (empty for none)")
+option(HP_FUZZ "Build the fuzz targets as libFuzzer binaries (clang only); otherwise they are built as corpus-replay tests" OFF)
+set(HP_KILL_TEST_ITERATIONS "100" CACHE STRING
+    "Number of kills in the project-saving kill test run by ctest")
 
 # ---------------------------------------------------------------------------------------------
 # Global language settings
@@ -44,6 +47,15 @@ include(HpWarnings)
 hp_apply_sanitizers()
 hp_apply_hardening()
 
+# Fuzz builds instrument every target for coverage; the fuzz executables add the libFuzzer
+# run-time (tests/CMakeLists.txt).
+if(HP_FUZZ)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR MSVC)
+        message(FATAL_ERROR "HP_FUZZ needs clang with libFuzzer (not clang-cl or another compiler)")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link)
+endif()
+
 include(Dependencies)
 
 if(HP_BUILD_TESTS)
@@ -51,9 +63,17 @@ if(HP_BUILD_TESTS)
 endif()
 
 add_subdirectory(src/core)
+add_subdirectory(src/platform/common)
 
+# hp::platform_fs is the project file-system layer of the platform being built.
+add_library(hp_platform_fs INTERFACE)
+add_library(hp::platform_fs ALIAS hp_platform_fs)
 if(WIN32)
     add_subdirectory(src/platform/win)
+    target_link_libraries(hp_platform_fs INTERFACE hp::platform_win)
+elseif(UNIX)
+    add_subdirectory(src/platform/posix)
+    target_link_libraries(hp_platform_fs INTERFACE hp::platform_posix)
 endif()
 
 if(HP_BUILD_TESTS)

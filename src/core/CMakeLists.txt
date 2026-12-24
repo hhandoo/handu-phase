@@ -97,7 +97,42 @@ hp_add_core_library(engine
         hp::rt
         hp::rtcheck)
 
+# Project format and persistence (ADR 0006): bounded JSON decoding, the canonical document, schema
+# migrations, bundle paths, the save and recovery procedures and autosave. File access goes
+# through hp::project::IBundleFileSystem, which the platform layers implement.
+hp_require_dependency(nlohmann_json)
+
+hp_add_core_library(project
+    SOURCES
+        project/include/hp/project/autosave.hpp
+        project/include/hp/project/bundle.hpp
+        project/include/hp/project/bundle_path.hpp
+        project/include/hp/project/document.hpp
+        project/include/hp/project/encoding.hpp
+        project/include/hp/project/file_system.hpp
+        project/include/hp/project/json.hpp
+        project/include/hp/project/limits.hpp
+        project/include/hp/project/migrations.hpp
+        project/include/hp/project/model.hpp
+        project/include/hp/project/sha256.hpp
+        project/src/autosave.cpp
+        project/src/bundle.cpp
+        project/src/bundle_path.cpp
+        project/src/document.cpp
+        project/src/encoding.cpp
+        project/src/file_system.cpp
+        project/src/json.cpp
+        project/src/migrations.cpp
+        project/src/model.cpp
+        project/src/sha256.cpp
+    DEPENDS
+        nlohmann_json::nlohmann_json
+        Threads::Threads)
+# Every conversion from a JSON value is explicit (get<T>()), never implicit.
+target_compile_definitions(hp_project PUBLIC JSON_USE_IMPLICIT_CONVERSIONS=0)
+target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
+
 # Convenience target that pulls in every core library.
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
-target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine)
+target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine hp::project)
