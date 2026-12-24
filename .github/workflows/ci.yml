@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+#
+# Continuous integration: repository checks, Windows builds (MSVC debug and release, clang-cl)
+# and Linux builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang
+# with ThreadSanitizer). Rules for this file are in .github/workflows/README.md and are enforced
+# by tools/ci/check_action_pins.py.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# HP_NAME_DENYLIST is deliberately not set: the name list is private and not available in CI, so
+# check_names.py skips that part and still checks for personal paths.
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Select Python
+        run: |
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            echo "HP_PY=python3" >> "$GITHUB_ENV"
+          else
+            echo "HP_PY=python" >> "$GITHUB_ENV"
+          fi
+
+      - name: Check names and personal paths
+        run: |
+          set +e
+          "$HP_PY" -I tools/ci/check_names.py; rc=$?
+          echo "check_names exit code: $rc"; exit $rc
+
+      - name: Check SPDX headers
+        run: |
+          set +e
+          "$HP_PY" -I tools/ci/check_spdx.py; rc=$?
+          echo "check_spdx exit code: $rc"; exit $rc
+
+      - name: Check banned functions
+        run: |
+          set +e
+          "$HP_PY" -I tools/ci/check_banned_apis.py; rc=$?
+          echo "check_banned_apis exit code: $rc"; exit $rc
+
+      - name: Check action pins
+        run: |
+          set +e
+          "$HP_PY" -I tools/ci/check_action_pins.py; rc=$?
+          echo "check_action_pins exit code: $rc"; exit $rc
+
+      - name: Check core includes
+        run: |
+          set +e
+          "$HP_PY" -I tools/ci/check_osfree.py; rc=$?
+          echo "check_osfree exit code: $rc"; exit $rc
+
+      - name: Test the checks
+        run: |
+          set +e
+          "$HP_PY" -I -m unittest discover -s tests/tools -p "test_*.py" -v; rc=$?
+          echo "tool tests exit code: $rc"; exit $rc
+
+  windows:
+    name: Windows (${{ matrix.preset }})
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: win-msvc-debug
+            clang: false
+          - preset: win-msvc-release
+            clang: false
+          - preset: win-clangcl-release
+            clang: true
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PRESET: ${{ matrix.preset }}
+      USE_CLANG: ${{ matrix.clang }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          if ($env:USE_CLANG -eq 'true') { ./tools/ci/export_msvc_env.ps1 -Clang } else { ./tools/ci/export_msvc_env.ps1 }
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      - name: Show tool versions
+        run: |
+          cmake --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:USE_CLANG -eq 'true') { clang-cl --version } else { cl 2>&1 | Select-Object -First 1 }
+          exit 0
+
+      - name: Configure
+        run: |
+          cmake --preset $env:PRESET
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build --preset $env:PRESET
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Test
+        run: |
+          ctest --preset $env:PRESET
+          $rc = $LASTEXITCODE; "test exit code: $rc"; exit $rc
+
+      - name: Check core test binary imports
+        run: |
+          python -I tools/ci/check_osfree.py --no-sources --binary "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          $rc = $LASTEXITCODE; "check_osfree exit code: $rc"; exit $rc
+
+      - name: Check binary hardening
+        run: |
+          ./tools/ci/check_hardening.ps1 -Path "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          $rc = $LASTEXITCODE; "check_hardening exit code: $rc"; exit $rc
+
+  linux:
+    name: Linux (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-gcc-release, linux-clang-asan-ubsan, linux-clang-tsan]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRESET: ${{ matrix.preset }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja and Clang
+        run: |
+          set +e
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang; rc=$?
+          echo "apt-get exit code: $rc"; exit $rc
+
+      - name: Reduce address-space randomisation for sanitizers
+        if: contains(matrix.preset, 'asan') || contains(matrix.preset, 'tsan')
+        # The runner kernel's default of 32 random mmap bits is not supported by the sanitizer
+        # run-time memory layout of the distribution's Clang.
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Show tool versions
+        run: |
+          set -e
+          cmake --version
+          ninja --version
+          g++ --version | head -n 1
+          clang++ --version | head -n 1
+
+      - name: Configure, build and test
+        run: |
+          set +e
+          cmake --workflow --preset "$PRESET"; rc=$?
+          echo "workflow ($PRESET) exit code: $rc"; exit $rc
+
+      - name: Check core test binary imports
+        run: |
+          set +e
+          python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests"; rc=$?
+          echo "check_osfree exit code: $rc"; exit $rc

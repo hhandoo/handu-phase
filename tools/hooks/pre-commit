@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+#
+# Pre-commit hook: runs the repository checks on the staged version of the files being committed.
+#   check_names.py        names from the private list (HP_NAME_DENYLIST) and personal paths
+#   check_spdx.py         SPDX licence and copyright headers
+#   check_banned_apis.py  banned C and C++ functions
+#   check_action_pins.py  GitHub Actions pinned to full commit hashes
+#
+# Install with tools/hooks/install.sh or tools/hooks/install.ps1. Set HP_NAME_DENYLIST to the
+# path of the name list before committing; without it the name-list part is skipped.
+
+set -u
+
+root=$(git rev-parse --show-toplevel) || exit 2
+cd "$root" || exit 2
+
+python_ok() {
+    "$@" -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1
+}
+
+if python_ok python3; then
+    py="python3"
+elif python_ok python; then
+    py="python"
+elif python_ok py -3; then
+    py="py -3"
+else
+    echo "pre-commit: Python 3.8 or newer is required to run the checks" >&2
+    exit 2
+fi
+
+status=0
+failed=""
+for check in check_names check_spdx check_banned_apis check_action_pins; do
+    # $py is intentionally unquoted so that "py -3" splits into a command and an argument.
+    # shellcheck disable=SC2086
+    $py -I "tools/ci/$check.py" --staged
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        failed="$failed $check(exit $rc)"
+        status=1
+    fi
+done
+
+if [ "$status" -ne 0 ]; then
+    echo "pre-commit: failed:$failed" >&2
+    echo "pre-commit: fix the findings above and stage the changes again" >&2
+    exit 1
+fi
+echo "pre-commit: all checks passed"
+exit 0

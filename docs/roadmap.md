@@ -1,0 +1,33 @@
+# Roadmap
+
+This page describes the order of work at a high level. It promises no dates. Plans change as the
+work shows what is hard; changes to decisions are recorded in the [decision records](adr/README.md).
+
+handuPHASE is in **milestone 2 (M2)**, which builds the foundations of the application on Windows,
+with the core libraries also built and tested on Linux. Nothing in M2 is a release.
+
+## M2 milestones
+
+| Milestone | Content | Done when |
+|---|---|---|
+| **M2.0 Foundations** | Build system and presets for Windows and Linux; core library skeletons with checks that keep them free of OS and UI code; unit tests; CI on hosted runners with sanitizer legs; repository checks (pinned actions, banned functions, hardening flags, licence notices, names and personal paths); project documentation | CI is green on Windows and Linux, and each repository check is shown to fail on a deliberate violation |
+| **M2.1 Measurement round** | Timing, device and latency measurements on a prepared reference machine with real audio and MIDI hardware, using tools that can attribute every missed deadline | Each measured goal has a recorded result, and the decision records are updated where results require it |
+| **M2.2 Engine and Windows audio** | Render plan, scheduler, over/underrun accounting and latency calibration; WASAPI shared and exclusive back ends; device manager and recovery; command-line renderer; bit-exact render tests | Live graph edits run without dropouts on the reference machine; render hashes are checked in CI; recovery from device changes works in a guided session |
+| **M2.3 Project format** | Canonical JSON document, migration framework, project file-system layer, atomic save and recovery, parser limits, fuzz targets | Random-kill tests leave no corrupt or missing documents; fuzz targets run in CI without open crashes; link and path-escape tests pass |
+| **M2.4 CLAP hosting and scanner** | Plugin interface, CLAP adapter, placeholder node, scanner process with background start, bounded protocol and fingerprint cache, safe library loading | Crashes and hangs of test plugins are attributed correctly; the planted-library tests pass; unchanged plugin folders are not rescanned |
+| **M2.5 UI shell** | Widgets shell with docking, one dense view (timeline peaks and meters) on the Qt Quick scene graph, accessibility tree for transport, track list and mixer, layout persistence | Frame-time goals are met on the reference machine at several display scales, or the fallback drawing path is started with recorded evidence |
+| **M2.6 Release mechanics (dry run)** | Curated deployment, notices generated from the dependency list, source bundle, licence page and About box, the update check behind its off default, a network test of a clean installation | All release checks pass on a local dry run; with the update check off, no connections are made; nothing is published |
+
+## Not in M2
+
+- Plugin formats other than CLAP.
+- Plugin host processes beyond what is needed to measure their cost (see ADR 0005).
+- Linux and macOS audio back ends and releases (the Linux core is built and tested in CI).
+- Any public release or signed binary.
+- Any network feature other than the optional update check.
+
+## After M2
+
+In broad terms: a first usable Windows release (recording, editing, mixing, CLAP plugins), then
+more plugin formats, isolated plugin hosting, and the Linux and macOS ports. Each step gets its own
+plan when M2 is done.

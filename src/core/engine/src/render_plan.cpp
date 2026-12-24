@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+#include "hp/engine/render_plan.hpp"
+
+#include "hp/rt/cpu.hpp"
+#include "hp/rtcheck/rtcheck.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <new>
+
+namespace hp::engine {
+
+void RenderPlan::AlignedFree::operator()(float* p) const noexcept {
+    ::operator delete(p, std::align_val_t{rt::kCacheLine});
+}
+
+RenderPlan::~RenderPlan() = default;
+
+std::uint32_t RenderPlan::slot_of(NodeId id) const noexcept {
+    const auto it = std::lower_bound(id_to_slot_.begin(), id_to_slot_.end(), id,
+                                     [](const std::pair<NodeId, std::uint32_t>& entry, NodeId value) {
+                                         return entry.first < value;
+                                     });
+    if (it == id_to_slot_.end() || it->first != id) {
+        return kNoSlot;
+    }
+    return it->second;
+}
+
+const float* RenderPlan::output(std::uint32_t channel) const noexcept {
+    if (channel >= channels_) {
+        return nullptr;
+    }
+    return slots_[output_slot_].out[channel];
+}
+
+const float* RenderPlan::node_output(NodeId id, std::uint32_t channel) const noexcept {
+    const std::uint32_t slot = slot_of(id);
+    if (slot == kNoSlot || channel >= channels_) {
+        return nullptr;
+    }
+    return slots_[slot].out[channel];
+}
+
+std::uint32_t RenderPlan::node_latency(NodeId id) const noexcept {
+    const std::uint32_t slot = slot_of(id);
+    return slot == kNoSlot ? 0 : slots_[slot].output_latency;
+}
+
+std::int64_t RenderPlan::edge_delay(NodeId from, NodeId to) const noexcept {
+    const std::uint32_t source = slot_of(from);
+    const std::uint32_t target = slot_of(to);
+    if (source == kNoSlot || target == kNoSlot) {
+        return -1;
+    }
+    const Slot& t = slots_[target];
+    for (std::uint32_t k = 0; k < t.input_count; ++k) {
+        const Input& input = inputs_[t.first_input + k];
+        if (input.source == source) {
+            return input.delay == kNoDelay ? 0 : std::int64_t{delays_[input.delay].delay()};
+        }
+    }
+    return -1;
+}
+
+std::vector<NodeId> RenderPlan::summation_order(NodeId id) const {
+    std::vector<NodeId> order;
+    const std::uint32_t slot = slot_of(id);
+    if (slot == kNoSlot) {
+        return order;
+    }
+    const Slot& s = slots_[slot];
+    order.reserve(s.input_count);
+    for (std::uint32_t k = 0; k < s.input_count; ++k) {
+        order.push_back(slots_[inputs_[s.first_input + k].source].id);
+    }
+    return order;
+}
+
+std::string_view RenderPlan::node_name(NodeId id) const noexcept {
+    const std::uint32_t slot = slot_of(id);
+    return slot == kNoSlot ? std::string_view{} : std::string_view{names_[slot]};
+}
+
+Domain RenderPlan::node_domain(NodeId id) const noexcept {
+    const std::uint32_t slot = slot_of(id);
+    return slot == kNoSlot ? Domain::Live : slots_[slot].domain;
+}
+
+void RenderPlan::sum_inputs(const Slot& slot) noexcept {
+    const std::uint32_t frames = ctx_.frames;
+    const std::size_t bytes = sizeof(float) * frames;
+    if (slot.input_count == 0) {
+        for (std::uint32_t c = 0; c < channels_; ++c) {
+            std::memset(slot.in[c], 0, bytes);
+        }
+        return;
+    }
+    // The first input initialises the buffer and the rest are added one at a time in the order the
+    // compiler fixed, so the floating-point result never depends on the schedule.
+    for (std::uint32_t k = 0; k < slot.input_count; ++k) {
+        const Input& input = inputs_[slot.first_input + k];
+        const Slot& source = slots_[input.source];
+        if (input.delay != kNoDelay) {
+            DelayLine& delay = delays_[input.delay];
+            if (k == 0) {
+                delay.process(source.out.data(), slot.in.data(), frames);
+            } else {
+                delay.accumulate(source.out.data(), slot.in.data(), frames);
+            }
+            continue;
+        }
+        for (std::uint32_t c = 0; c < channels_; ++c) {
+            float* destination = slot.in[c];
+            const float* addend = source.out[c];
+            if (k == 0) {
+                std::memcpy(destination, addend, bytes);
+            } else {
+                for (std::uint32_t f = 0; f < frames; ++f) {
+                    destination[f] += addend[f];
+                }
+            }
+        }
+    }
+}
+
+void RenderPlan::run_node(std::uint32_t slot_index) noexcept {
+    const Slot& slot = slots_[slot_index];
+    sum_inputs(slot);
+    slot.node->process(ctx_, slot.in.data(), slot.out.data(), channels_);
+    if (options_.restore_fp_after_node && !rt::fp_control_equal(rt::fp_state_get(), job_fp_)) {
+        rt::fp_state_set(job_fp_);
+        fp_restores_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
+    const rtcheck::ScopedRealtime realtime;
+    ctx_ = ctx;
+    ctx_.frames = std::min(ctx.frames, max_block_);
+    if (ctx_.frames == 0) {
+        return;
+    }
+
+    const rt::FpState saved = rt::fp_state_get();
+    job_fp_ = options_.flush_denormals ? rt::fp_with_flush(saved) : saved;
+    rt::fp_state_set(job_fp_);
+
+    if (pool == nullptr || pool->worker_count() == 0 || slots_.size() < 2) {
+        for (const std::uint32_t slot_index : topo_) {
+            run_node(slot_index);
+        }
+    } else {
+        const auto count = static_cast<std::uint32_t>(slots_.size());
+        for (std::uint32_t i = 0; i < count; ++i) {
+            pending_[i].store(slots_[i].input_count, std::memory_order_relaxed);
+        }
+        remaining_.store(count, std::memory_order_relaxed);
+        for (const std::uint32_t root : roots_) {
+            // The queue holds at least node_count() entries and every node is queued once per
+            // block, so this cannot fail.
+            (void)ready_->try_push(root);
+        }
+        // pool->run() publishes the state above to the helpers with sequentially consistent
+        // operations before any helper can enter work().
+        pool->run(*this);
+    }
+    rt::fp_state_set(saved);
+}
+
+void RenderPlan::work(unsigned worker_index) noexcept {
+    const rtcheck::ScopedRealtime realtime;
+    const rt::FpState saved = rt::fp_state_get();
+    if (worker_index != 0) {
+        rt::fp_state_set(job_fp_);
+    }
+    while (remaining_.load(std::memory_order_acquire) != 0) {
+        std::uint32_t slot_index = 0;
+        if (!ready_->try_pop(slot_index)) {
+            rt::cpu_relax();
+            continue;
+        }
+        run_node(slot_index);
+        const Slot& slot = slots_[slot_index];
+        for (std::uint32_t k = 0; k < slot.dependent_count; ++k) {
+            const std::uint32_t dependent = dependents_[slot.first_dependent + k];
+            if (pending_[dependent].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                (void)ready_->try_push(dependent);
+            }
+        }
+        remaining_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (worker_index != 0) {
+        rt::fp_state_set(saved);
+    }
+}
+
+} // namespace hp::engine

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+version = 1
+
+# Files that cannot carry an SPDX header comment (Markdown, JSON) are covered here.
+# Source files (C++, CMake, scripts) carry their own SPDX headers.
+
+[[annotations]]
+path = [
+    "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CODE_OF_CONDUCT.md",
+    "CMakePresets.json",
+    "docs/**",
+    ".github/**",
+    "tools/**.md",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 The handuPHASE contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
