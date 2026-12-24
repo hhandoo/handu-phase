@@ -150,8 +150,8 @@ struct AggregatorConfig {
 class TimingAggregator {
 public:
     /// Not real-time safe (allocates `capacity` records). Throws std::invalid_argument for a zero
-    /// tick rate, a non-positive period, a non-positive budget fraction or late factor, or a zero
-    /// capacity.
+    /// tick rate, a period, budget fraction or late factor that is not a positive finite number,
+    /// or a zero capacity.
     explicit TimingAggregator(const AggregatorConfig& config);
 
     /// Adds one record. Never allocates. Returns false (and counts an overflow) when the capacity

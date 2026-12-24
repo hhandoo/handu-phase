@@ -85,14 +85,24 @@ private:
 
 TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of them", "[platform][win][threads]") {
     constexpr unsigned kHelpers = 3;
+    // The job outlives the pool: run() returns without waiting for helpers to leave work().
+    CountingJob job(kHelpers + 1);
     win::WinWorkerPool pool(kHelpers);
     CHECK(pool.worker_count() == kHelpers);
     CHECK(pool.mmcss_registered() + pool.mmcss_failed() == kHelpers);
     if (pool.mmcss_failed() == 0) {
         CHECK(pool.last_mmcss_error() == 0);
     }
-    CountingJob job(kHelpers + 1);
+    const auto wait_idle = [&pool] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!pool.helpers_idle() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return pool.helpers_idle();
+    };
     for (int i = 0; i < 20; ++i) {
+        // Let helpers leave the previous run, or this run would execute on the caller alone.
+        REQUIRE(wait_idle());
         job.reset();
         pool.run(job);
         REQUIRE(job.arrived() == kHelpers + 1);
