@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+#
+# Core libraries. Core code uses the C++20 standard library and compiler intrinsics only: no
+# operating-system headers and no UI toolkit. Platform code lives outside src/core.
+
+# hp_add_core_library(<short-name> SOURCES <files...> [DEPENDS <targets...>])
+#   Creates the static library hp_<short-name> with the alias hp::<short-name>, the public
+#   include directory <short-name>/include and the project's target defaults.
+function(hp_add_core_library short_name)
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "SOURCES;DEPENDS")
+    if(ARG_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "hp_add_core_library(${short_name}): unexpected arguments ${ARG_UNPARSED_ARGUMENTS}")
+    endif()
+    if(NOT ARG_SOURCES)
+        message(FATAL_ERROR "hp_add_core_library(${short_name}): SOURCES is required")
+    endif()
+
+    set(target hp_${short_name})
+    add_library(${target} STATIC ${ARG_SOURCES})
+    add_library(hp::${short_name} ALIAS ${target})
+    target_include_directories(${target} PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/${short_name}/include>")
+    if(ARG_DEPENDS)
+        target_link_libraries(${target} PUBLIC ${ARG_DEPENDS})
+    endif()
+    hp_target_defaults(${target})
+    set_target_properties(${target} PROPERTIES FOLDER "core")
+endfunction()
+
+find_package(Threads REQUIRED)
+
+hp_add_core_library(rt
+    SOURCES
+        rt/include/hp/rt/cpu.hpp
+        rt/include/hp/rt/epoch.hpp
+        rt/include/hp/rt/fixed_pool.hpp
+        rt/include/hp/rt/fpenv.hpp
+        rt/include/hp/rt/mpsc_queue.hpp
+        rt/include/hp/rt/rt.hpp
+        rt/include/hp/rt/spsc_ring.hpp
+        rt/src/epoch.cpp
+        rt/src/rt.cpp
+    DEPENDS
+        Threads::Threads)
+
+hp_add_core_library(rtcheck
+    SOURCES
+        rtcheck/include/hp/rtcheck/rtcheck.hpp
+        rtcheck/src/rtcheck.cpp)
+
+# Replacement global operator new/delete that reports allocations made on real-time threads.
+# It is an object library so that only executables that ask for it (by linking
+# hp::rtcheck_newdelete) get the replacement; libraries never carry it. HP_RTCHECK tells the
+# project's executables (currently the core tests) whether to link it. It is on by default in
+# every build without sanitizers and cannot be combined with them, because sanitizers install
+# their own allocator.
+if(HP_SANITIZERS)
+    set(_hp_rtcheck_default OFF)
+else()
+    set(_hp_rtcheck_default ON)
+endif()
+option(HP_RTCHECK "Link the real-time allocation checker into executables" ${_hp_rtcheck_default})
+if(HP_RTCHECK AND HP_SANITIZERS)
+    message(FATAL_ERROR "HP_RTCHECK cannot be combined with HP_SANITIZERS: the sanitizers replace operator new")
+endif()
+
+add_library(hp_rtcheck_newdelete OBJECT rtcheck/src/new_delete.cpp)
+add_library(hp::rtcheck_newdelete ALIAS hp_rtcheck_newdelete)
+target_link_libraries(hp_rtcheck_newdelete PUBLIC hp::rtcheck)
+hp_target_defaults(hp_rtcheck_newdelete)
+set_target_properties(hp_rtcheck_newdelete PROPERTIES FOLDER "core")
+
+hp_add_core_library(timing
+    SOURCES
+        timing/include/hp/timing/timing.hpp
+        timing/src/timing.cpp
+    DEPENDS
+        hp::rt)
+
+hp_add_core_library(engine
+    SOURCES
+        engine/include/hp/engine/delay_line.hpp
+        engine/include/hp/engine/engine.hpp
+        engine/include/hp/engine/graph.hpp
+        engine/include/hp/engine/node.hpp
+        engine/include/hp/engine/render_plan.hpp
+        engine/include/hp/engine/worker_pool.hpp
+        engine/include/hp/engine/xrun.hpp
+        engine/src/delay_line.cpp
+        engine/src/engine.cpp
+        engine/src/graph.cpp
+        engine/src/render_plan.cpp
+        engine/src/worker_pool.cpp
+        engine/src/xrun.cpp
+    DEPENDS
+        hp::rt
+        hp::rtcheck)
+
+# Convenience target that pulls in every core library.
+add_library(hp_core INTERFACE)
+add_library(hp::core ALIAS hp_core)
+target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine)

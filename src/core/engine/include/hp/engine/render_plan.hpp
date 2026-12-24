@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+// hp_engine: compiled, immutable render plan.
+//
+// A plan is built off the real-time thread by compile_plan() (graph.hpp), published to the audio
+// thread with an atomic pointer swap (Engine) and never changed afterwards, apart from per-block
+// scratch state: dependency counters, sample buffers and latency-compensation delay lines.
+//
+// Scheduling. Every node has a counter of unfinished inputs. At the start of a block the counters
+// are reset and the nodes without inputs are queued. Any participating thread pops a ready node,
+// sums its inputs, runs it, then decrements the counters of the nodes it feeds and queues those
+// that reach zero. The calling thread always participates, so a block completes even if no helper
+// thread wakes up.
+//
+// Determinism. A node's inputs are summed into its input buffer in a fixed order chosen by the
+// compiler (ascending source NodeId), on whichever thread runs the node, and each node runs on one
+// thread at a time. The output is therefore bit-identical for every worker count and schedule.
+// It is also identical for every block size as long as the nodes themselves are block-size
+// invariant.
+//
+// Floating-point environment. Each block runs with flush-to-zero / denormals-are-zero on (unless
+// disabled in PlanOptions). After every node the control state is compared with the job state and
+// restored if the node changed it; restores are counted.
+
+#pragma once
+
+#include "hp/engine/delay_line.hpp"
+#include "hp/engine/node.hpp"
+#include "hp/engine/worker_pool.hpp"
+#include "hp/rt/fpenv.hpp"
+#include "hp/rt/mpsc_queue.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace hp::engine {
+
+struct PlanOptions {
+    /// Run every block with FTZ/DAZ on.
+    bool flush_denormals = true;
+    /// Re-establish the job's floating-point control state after each node.
+    bool restore_fp_after_node = true;
+    /// Largest delay, in samples, that latency compensation may insert on one edge.
+    std::uint32_t max_compensation_samples = 1u << 20;
+};
+
+class RenderPlan final : private IWorkerJob {
+public:
+    ~RenderPlan() override;
+    RenderPlan(const RenderPlan&) = delete;
+    RenderPlan& operator=(const RenderPlan&) = delete;
+    RenderPlan(RenderPlan&&) = delete;
+    RenderPlan& operator=(RenderPlan&&) = delete;
+
+    [[nodiscard]] std::uint32_t node_count() const noexcept { return static_cast<std::uint32_t>(slots_.size()); }
+    [[nodiscard]] std::uint32_t channels() const noexcept { return channels_; }
+    [[nodiscard]] std::uint32_t max_block() const noexcept { return max_block_; }
+    [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
+    [[nodiscard]] NodeId output_node() const noexcept { return slots_[output_slot_].id; }
+
+    /// Real-time. Renders one block of min(ctx.frames, max_block()) frames. A null pool, or a pool
+    /// without helpers, runs the nodes serially in topological order. Never allocates or locks;
+    /// with helpers it waits (spinning) only for helpers to leave the block.
+    void execute(const BlockContext& ctx, IWorkerPool* pool) noexcept;
+
+    /// After execute(): the output node's channel `channel` (frames of the last block), or null if
+    /// `channel` is out of range.
+    [[nodiscard]] const float* output(std::uint32_t channel) const noexcept;
+    /// After execute(): any node's output channel, or null if the node or channel is unknown.
+    [[nodiscard]] const float* node_output(NodeId id, std::uint32_t channel) const noexcept;
+
+    /// Latency, in samples, from the plan's sources to the output of the output node.
+    [[nodiscard]] std::uint32_t output_latency() const noexcept { return slots_[output_slot_].output_latency; }
+    /// Latency from the sources to the output of `id` (0 if unknown).
+    [[nodiscard]] std::uint32_t node_latency(NodeId id) const noexcept;
+    /// Compensation delay inserted on the edge from -> to, or -1 if there is no such edge.
+    [[nodiscard]] std::int64_t edge_delay(NodeId from, NodeId to) const noexcept;
+
+    /// Serial execution order (node ids).
+    [[nodiscard]] const std::vector<NodeId>& topological_order() const noexcept { return topo_ids_; }
+    /// Order in which the inputs of `id` are summed (node ids). Not real-time.
+    [[nodiscard]] std::vector<NodeId> summation_order(NodeId id) const;
+    [[nodiscard]] std::string_view node_name(NodeId id) const noexcept;
+    [[nodiscard]] Domain node_domain(NodeId id) const noexcept;
+
+    /// Number of times a node left the floating-point control state changed and the plan restored
+    /// it.
+    [[nodiscard]] std::uint64_t fp_restores() const noexcept { return fp_restores_.load(std::memory_order_relaxed); }
+
+private:
+    friend struct PlanBuilder;
+    RenderPlan() = default;
+
+    static constexpr std::uint32_t kNoSlot = 0xFFFF'FFFFu;
+    static constexpr std::uint32_t kNoDelay = 0xFFFF'FFFFu;
+
+    struct Input {
+        std::uint32_t source = 0;      // slot index
+        std::uint32_t delay = kNoDelay; // index into delays_, or kNoDelay
+    };
+
+    struct Slot {
+        Node* node = nullptr;
+        NodeId id = 0;
+        Domain domain = Domain::Live;
+        std::uint32_t first_input = 0;
+        std::uint32_t input_count = 0;
+        std::uint32_t first_dependent = 0;
+        std::uint32_t dependent_count = 0;
+        std::uint32_t output_latency = 0;
+        std::array<float*, kMaxChannels> in{};
+        std::array<float*, kMaxChannels> out{};
+    };
+
+    struct AlignedFree {
+        void operator()(float* p) const noexcept;
+    };
+
+    void work(unsigned worker_index) noexcept override;
+    void run_node(std::uint32_t slot_index) noexcept;
+    void sum_inputs(const Slot& slot) noexcept;
+    [[nodiscard]] std::uint32_t slot_of(NodeId id) const noexcept;
+
+    // Immutable after compilation.
+    std::vector<std::shared_ptr<Node>> owners_;
+    std::vector<std::string> names_;
+    std::vector<Slot> slots_;
+    std::vector<Input> inputs_;
+    std::vector<std::uint32_t> dependents_;
+    std::vector<std::uint32_t> topo_;
+    std::vector<NodeId> topo_ids_;
+    std::vector<std::uint32_t> roots_;
+    std::vector<std::pair<NodeId, std::uint32_t>> id_to_slot_; // sorted by id
+    std::unique_ptr<float, AlignedFree> storage_;
+    std::uint32_t channels_ = 0;
+    std::uint32_t max_block_ = 0;
+    std::uint32_t output_slot_ = 0;
+    std::uint64_t version_ = 0;
+    PlanOptions options_{};
+
+    // Per-block state.
+    std::vector<DelayLine> delays_;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> pending_;
+    std::unique_ptr<rt::MpmcQueue<std::uint32_t>> ready_;
+    std::atomic<std::uint32_t> remaining_{0};
+    BlockContext ctx_{};
+    rt::FpState job_fp_{};
+    std::atomic<std::uint64_t> fp_restores_{0};
+};
+
+} // namespace hp::engine

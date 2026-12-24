@@ -1,0 +1,57 @@
+# ADR 0007: Threading and real-time model
+
+## Status
+
+Accepted as working decision 2026-12-24.
+
+## Context
+
+The engine must be real-time safe and checked by machine, deterministic offline, able to use
+several cores, editable while playing, and ready for a later mode that processes parts of the
+graph ahead of time, without a redesign.
+
+## Decision
+
+1. **Threads:** a UI thread; a non-real-time graph-compiler thread; a non-real-time reclaimer; the
+   audio callback thread, which also works on the graph; N-1 real-time worker threads that join
+   the operating system's pro-audio scheduling class; disk-prefetch and record-writer threads; a
+   waveform-peak builder; and job threads for long, cancellable operations with progress.
+2. **Graph updates:** an immutable render plan is built off the audio thread from an immutable
+   model snapshot and published with an atomic pointer (release on store, acquire on load). The
+   audio thread loads it once per callback. An epoch counter tells the reclaimer when a retired
+   plan can be freed. Node state is handed over by node ID; inserted and removed nodes are
+   crossfaded over a preallocated window.
+3. **Queues:** one bounded single-producer, single-consumer ring per producer (UI, scripting,
+   remote control, MIDI input), drained in a fixed order. Telemetry leaves through rings or
+   sequence-locked snapshots. A full queue is counted and never blocks.
+4. **Scheduling:** dependency counters with a ready queue. At every point where signals are mixed,
+   inputs are summed in an order fixed by the compiler, which makes results independent of thread
+   timing. Work stealing is considered only if the ready queue proves to be a bottleneck.
+5. **Readiness for ahead-of-time processing:** every node carries a live or ahead label (all live
+   for now), each call receives its block size as an argument, events are found by their absolute
+   sample position, and
+   node outputs can be redirected to FIFOs. Whether and when ahead-of-time execution ships is a
+   separate, later decision.
+6. **Floating-point environment:** flush-to-zero and denormals-are-zero are set per job and
+   restored around plugin calls where a format requires it. Offline rendering uses the same
+   environment.
+7. **Real-time checking:** an in-house debug checker on every compiler (a thread-local real-time
+   flag, a replaced global allocator, wrapped engine mutexes), plus the sanitizers available on
+   each platform in CI. Calls into plugins are excluded from the checker and reported separately.
+8. **Model:** an immutable, persistent data structure whose versions share unchanged parts, edited
+   through recorded commands (with labels, transactions and merging of one gesture into a single
+   step). One command interface serves the UI, scripting and remote
+   control. Parameter-only changes bypass recompilation through the command ring.
+9. **Rules:** no UI event loop and no blocking wait on a non-real-time lock in any real-time
+   thread. Waiting for the last node of a block uses a bounded spin, then an OS wait primitive. No
+   millisecond timers on audio paths.
+
+## Consequences
+
+- Readers never take locks, autosave and the compiler get snapshots in constant time, and undo is
+  always consistent with the model.
+- Model edits allocate more, and reclamation is more complex than with a mutable model.
+- Only the scheduling-class, wait-primitive and clock calls differ between operating systems.
+- Determinism is guaranteed per build and platform, not across platforms (ADR 0009).
+- Revisit if the scheduler cannot keep its real-time budget at small buffer sizes, or if edit cost
+  of the immutable model breaks the UI frame budget.

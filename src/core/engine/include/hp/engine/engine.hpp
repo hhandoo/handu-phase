@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+// hp_engine: audio engine core (processing graph, render plan, worker pool, engine front end).
+// Core library: C++20 standard library only, no operating-system or UI headers.
+//
+//   node.hpp         processing-node interface
+//   graph.hpp        graph description and the plan compiler (cycle rejection, latency compensation)
+//   render_plan.hpp  immutable compiled plan and the dependency-counter scheduler
+//   worker_pool.hpp  abstract worker pool, inline and portable implementations
+//   delay_line.hpp   latency-compensation delay line
+//   xrun.hpp         late-start and discontinuity accounting
+//
+// Engine (this header) owns the plan that the audio thread renders. A non-real-time thread
+// compiles a new plan and calls publish(), which swaps it in with one atomic exchange; the audio
+// thread picks it up at its next callback. The previous plan is retired to an epoch domain and
+// freed by a later collect() on a non-real-time thread once the audio thread can no longer be
+// using it. The audio thread never allocates, frees, locks or waits for the publisher.
+//
+// Switching plans does not carry per-plan state across: latency-compensation delay lines start
+// silent in the new plan. Node state lives in the nodes, which the plans share.
+
+#pragma once
+
+#include "hp/engine/node.hpp"
+#include "hp/engine/render_plan.hpp"
+#include "hp/engine/worker_pool.hpp"
+#include "hp/engine/xrun.hpp"
+#include "hp/rt/epoch.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+
+namespace hp::engine {
+
+/// Name of this library as used in build checks and diagnostics.
+[[nodiscard]] std::string_view library_name() noexcept;
+
+struct EngineConfig {
+    /// Helper threads for parallel rendering; null renders serially on the audio thread. Must
+    /// outlive the engine.
+    IWorkerPool* pool = nullptr;
+    /// Receives late-start and discontinuity events; null disables xrun accounting. Must outlive
+    /// the engine.
+    IXrunAccounting* xrun = nullptr;
+    XrunDetectorConfig xrun_detector{};
+    /// Retired plans that can be pending before retire() has to grow its list.
+    std::size_t retire_reserve = 16;
+};
+
+/// Per-callback information from the device back end.
+struct CallbackInfo {
+    std::uint64_t start_ticks = 0;     ///< clock at callback entry (0 if not measured)
+    bool device_discontinuity = false; ///< the back end reported lost or glitched data
+};
+
+class Engine {
+public:
+    /// Not real-time. Throws std::invalid_argument for an invalid xrun detector configuration.
+    explicit Engine(const EngineConfig& config = {});
+    /// Not real-time. The caller guarantees that process() is no longer running.
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+    Engine(Engine&&) = delete;
+    Engine& operator=(Engine&&) = delete;
+
+    /// Not real-time, one publishing thread at a time. Makes `plan` (may be null: silence) the plan
+    /// for the next callback and retires the previous one.
+    void publish(std::unique_ptr<RenderPlan> plan);
+
+    /// Not real-time. Frees retired plans that the audio thread can no longer hold; returns how
+    /// many were freed.
+    std::size_t collect();
+
+    /// Retired plans not yet freed.
+    [[nodiscard]] std::size_t retired_pending() const;
+
+    /// Real-time, the single audio thread. Renders ctx.frames frames into out[0..out_channels),
+    /// each of which must hold ctx.frames samples. Calls longer than the plan's maximum block
+    /// are split into several blocks. Writes silence when no plan is published; channels beyond
+    /// the plan's channel count are silent.
+    void process(const BlockContext& ctx, float* const* out, std::uint32_t out_channels,
+                 const CallbackInfo& info = {}) noexcept;
+
+    /// Statistics (relaxed snapshots, any thread).
+    [[nodiscard]] std::uint64_t callbacks() const noexcept { return callbacks_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t silent_callbacks() const noexcept {
+        return silent_.load(std::memory_order_relaxed);
+    }
+    /// Version of the plan used by the latest callback (0 before the first rendered plan).
+    [[nodiscard]] std::uint64_t plan_version_seen() const noexcept {
+        return version_seen_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] IWorkerPool* pool() const noexcept { return pool_; }
+
+private:
+    // Declaration order matters: plan_ refers to domain_ and must be destroyed first.
+    rt::EpochDomain domain_;
+    rt::EpochDomain::ReaderSlot slot_;
+    rt::RcuPtr<RenderPlan> plan_;
+    IWorkerPool* pool_;
+    IXrunAccounting* xrun_;
+    XrunDetector detector_;
+    std::atomic<std::uint64_t> callbacks_{0};
+    std::atomic<std::uint64_t> silent_{0};
+    std::atomic<std::uint64_t> version_seen_{0};
+};
+
+} // namespace hp::engine

@@ -1,0 +1,176 @@
+# Architecture
+
+This page describes how handuPHASE is put together. It describes the intended design; most of it
+is not built yet. The [roadmap](roadmap.md) says what exists and what comes next, and the
+[decision records](adr/README.md) give the reasons behind each choice.
+
+## Goals that shape the design
+
+- **The audio path never waits.** Audio threads never take locks that other threads hold, never
+  allocate memory, never do file or network I/O and never wait for the user interface.
+- **Deterministic rendering.** The same project rendered twice with the same build on the same
+  platform gives bit-identical output, whether it is rendered offline or played live.
+- **A portable core.** Everything that models music and processes audio is plain C++20 with no
+  operating-system or UI-toolkit headers. It can run headless, in tests and on the command line.
+- **Crashes stay contained.** Third-party plugins are scanned in a separate process, so a broken
+  plugin cannot take the application down while it is being discovered.
+- **Offline by default.** The only Internet feature is an optional update check that is off
+  unless the user turns it on (see [privacy.md](privacy.md)).
+
+## Layers
+
+```mermaid
+flowchart TB
+    subgraph app["Application process"]
+        ui["UI layer<br/>Qt 6, LGPL modules only"]
+        cmd["Command API<br/>(edits, undo, transport)"]
+        subgraph core["OS-free core (C++20, no OS or UI headers)"]
+            model["Project model<br/>immutable snapshots"]
+            engine["Engine<br/>render plan, scheduler, mixer"]
+            dsp["DSP and built-in processors"]
+            papi["Plugin interface<br/>(CLAP-shaped)"]
+            rt["RT support<br/>queues, checker, timing"]
+        end
+        subgraph platform["Platform back ends (one set per OS)"]
+            audio["Audio and MIDI devices"]
+            files["Project file-system layer<br/>atomic save, recovery"]
+            loader["Safe library loading"]
+            probe["Update probe<br/>(off by default)"]
+        end
+    end
+
+    scanner["Plugin scanner process<br/>(no UI toolkit)"]
+    host["Plugin host process<br/>(later, on demand)"]
+    render["Command-line renderer<br/>(no UI toolkit)"]
+    bundle[("Project folder bundle")]
+
+    ui --> cmd --> model
+    model --> engine
+    engine --> dsp
+    engine --> papi
+    engine --> rt
+    engine <--> audio
+    model <--> files
+    files <--> bundle
+    papi --> loader
+    ui -. starts on a worker thread .-> scanner
+    engine -. shared memory, later .-> host
+    render --> model
+    render --> engine
+    ui -. opt-in only .-> probe
+```
+
+### OS-free core
+
+The core libraries live in `src/core`. They depend only on the C++ standard library and on
+permissively licensed header-only code. A CI check rejects operating-system and UI-toolkit
+includes in these targets and checks their binary imports.
+
+- **RT support** (`hp_rt`, `hp_rtcheck`, `hp_timing`): bounded single-producer, single-consumer
+  queues, a debug checker that flags allocation, locking and other forbidden calls on real-time
+  threads, and timing helpers for callback statistics.
+- **Engine** (`hp_engine`): compiles the project into an immutable render plan off the audio
+  thread and publishes it with a single atomic pointer swap. Retired plans are freed later by a
+  non-real-time thread. Nodes are scheduled with dependency counters across worker threads;
+  every mix point sums its inputs in a fixed order so that results do not depend on thread
+  timing. Block size is a per-call parameter, and event lookup uses absolute sample time.
+- **Model, DSP, file format, plugin interface:** planned libraries with the same no-OS rule.
+  The model is persistent and immutable with structural sharing, so the engine compiler and
+  autosave can take a snapshot in constant time, and undo is built from command records.
+
+### Platform back ends
+
+Everything that talks to the operating system sits behind small interfaces owned by the project:
+audio and MIDI devices, the project file-system layer, library loading, threads and clocks, and
+the update probe. Windows is implemented first; Linux and macOS back ends follow later. Device
+events (a device added, removed or changed) are handled on a non-real-time device-manager
+thread. On an audio back-end error the callback outputs silence and raises a flag; the device
+manager reopens the device while the engine keeps its graph and transport.
+
+### UI layer
+
+The user interface is a client of the engine. It uses Qt 6, LGPL-licensed modules only, linked
+dynamically and only in the application process. Widgets provide the shell (menus, docking
+panels, inspectors, preferences); dense, frequently redrawn views such as the timeline, the mixer
+and meters are drawn through a project-owned render-list interface on top of the Qt Quick scene
+graph. The UI sends edits through the command API and reads engine state through lock-free
+snapshots; it never blocks the audio thread, and the audio thread never waits for the UI. No
+other library or process uses Qt.
+
+### Plugin hosting
+
+Plugins are reached through an internal interface modelled on CLAP: activation with sample rate
+and maximum block size, a process call with sample-accurate event lists, latency and tail
+reporting, opaque state save and load, parameter metadata, and an editor window. Format adapters
+translate between this interface and each plugin format; CLAP is the first. Built-in processors
+use the same interface.
+
+- **Scanner process.** Discovering plugins means loading unknown native code, so it happens in a
+  separate helper process without a UI toolkit. The scanner is started from a worker thread,
+  marks each plugin as "in progress" so that a crash can be attributed, sends heartbeats so that
+  a hang can be detected and killed, and runs inside an OS job that is killed when the
+  application exits. Everything the scanner reports is treated as untrusted input: it is
+  size-limited and parsed with a strict, non-throwing parser. Results are cached by content
+  fingerprint so that unchanged plugins are not rescanned.
+- **Running plugins.** Plugins run in the application process by default. A separate plugin host
+  process is designed in from the start and offered per plugin, for example after that plugin
+  has crashed or hung. Isolation protects against crashes; it is not a security sandbox.
+- **Missing plugins** become placeholder nodes that keep the saved state and channel layout,
+  output silence and are written back unchanged when the project is saved.
+- **Safe loading.** Every executable restricts the library search path before it does anything
+  else, and plugins are loaded only by absolute path with a restricted search for their own
+  dependencies.
+
+### Project folder bundle
+
+A project is a folder rather than a single file:
+
+| Item | Purpose |
+|---|---|
+| `project.hdp.json` | The canonical document and the only source of truth. Human-readable, versioned, byte-stable. |
+| `media/` | Recorded and imported audio. Files are not changed once a project refers to them. |
+| `state/` | Large plugin state blobs, named by content hash. |
+| `snapshots/`, `backups/` | Autosave snapshots, a crash marker and the previous document. |
+| `renders/` | Rendered output. |
+| `cache/` | Waveform peaks and analysis data. Safe to delete. |
+
+The document is canonical JSON: keys in a fixed order, stable entity IDs, integer musical time,
+locale-independent number formatting and an extension area on every object that keeps data
+written by newer versions. Saving writes new content first, flushes it, keeps a backup of the
+previous document and then replaces the document atomically. Opening a project recovers from an
+interrupted save. All project file access goes through one file-system layer that stays inside
+the project folder, refuses links that point out of it and creates files exclusively. Projects
+are untrusted input: size, depth and count limits apply before anything reaches the engine, and
+every parser has a fuzz target. Files are named so that they stay valid when a project moves
+between operating systems. The exact folder and file names may still change before the format is
+declared stable.
+
+## Threads
+
+| Thread | Real-time | Role |
+|---|---|---|
+| UI thread | no | Qt event loop, user input, drawing |
+| Audio callback | yes | Runs the render plan; also acts as a worker |
+| RT workers | yes | Run independent graph nodes in parallel; joined to the OS pro-audio scheduling class |
+| Graph compiler | no | Builds new render plans from model snapshots |
+| Reclaimer | no | Frees retired plans once no audio thread can still see them |
+| Device manager | no | Device events, reopening after errors |
+| Disk and record threads | no | Streaming from and to disk |
+| Job threads | no | Saves, opens, scans and other long operations, with progress and cancel |
+
+Communication into the audio threads uses one bounded queue per producer, drained in a fixed
+order. Telemetry flows out through the same kind of queue or through snapshots. A full queue is
+counted, never waited on.
+
+## Source layout
+
+| Path | Contents |
+|---|---|
+| `src/core/` | OS-free core libraries |
+| `tests/` | Unit tests (Catch2) |
+| `cmake/` | Build helpers: dependencies, warnings, hardening, sanitizers |
+| `tools/ci/` | Repository checks used by CI |
+| `docs/` | This documentation |
+
+Platform back ends, the UI application, the scanner and the command-line renderer will get their
+own top-level folders under `src/` as they are added.

@@ -1,0 +1,145 @@
+# Building handuPHASE
+
+At this stage the build produces the core libraries and their unit tests. There is no
+application to run yet.
+
+## Requirements
+
+| Tool | Version |
+|---|---|
+| CMake | 3.28 or newer |
+| Ninja | any recent version |
+| Git | needed at configure time to fetch dependencies |
+| Windows compiler | Visual Studio Build Tools with the MSVC x64 toolset; clang-cl is optional |
+| Linux compiler | GCC or Clang with C++20 support; Clang for the sanitizer presets |
+| Python 3 | only for the repository checks in `tools/ci` |
+
+Dependencies are fetched by CMake from their upstream repositories at pinned commits (see
+[third-party.md](third-party.md)). The first configure therefore needs network access, unless you
+use local copies as described under [Offline builds](#offline-builds).
+
+## Presets
+
+All configurations are defined in `CMakePresets.json`. Build output goes to `out/build/<preset>`.
+
+| Configure preset | Platform | Compiler | Configuration |
+|---|---|---|---|
+| `win-msvc-debug` | Windows | MSVC | Debug |
+| `win-msvc-release` | Windows | MSVC | Release |
+| `win-msvc-asan` | Windows | MSVC | RelWithDebInfo, AddressSanitizer |
+| `win-clangcl-release` | Windows | clang-cl | Release |
+| `linux-gcc-release` | Linux | GCC | Release |
+| `linux-clang-asan-ubsan` | Linux | Clang | RelWithDebInfo, AddressSanitizer and UndefinedBehaviorSanitizer |
+| `linux-clang-tsan` | Linux | Clang | RelWithDebInfo, ThreadSanitizer |
+
+Each configure preset has a build preset and a test preset of the same name.
+
+| Workflow preset | Steps |
+|---|---|
+| `win-msvc-ci` | configure, build and test `win-msvc-release` |
+| `linux-gcc-release` | configure, build and test `linux-gcc-release` |
+| `linux-clang-asan-ubsan` | configure, build and test `linux-clang-asan-ubsan` |
+| `linux-clang-tsan` | configure, build and test `linux-clang-tsan` |
+
+## Windows
+
+1. Open an **x64 Native Tools Command Prompt** for your Visual Studio Build Tools installation, so
+   that `cl`, `clang-cl` (if installed) and Ninja are on `PATH`. Visual Studio's bundled CMake and
+   Ninja work.
+2. From the repository root, run:
+
+   ```
+   cmake --preset win-msvc-debug
+   cmake --build --preset win-msvc-debug
+   ctest --preset win-msvc-debug
+   ```
+
+   Or all three steps at once:
+
+   ```
+   cmake --workflow --preset win-msvc-ci
+   ```
+
+The Windows presets are only visible on a Windows host, and the Linux presets only on a Linux
+host.
+
+## Linux
+
+Install CMake, Ninja, Git and a compiler (for example GCC, or Clang for the sanitizer presets),
+then run from the repository root:
+
+```
+cmake --workflow --preset linux-gcc-release
+```
+
+The sanitizer presets set their sanitizer runtime options in the test presets, so run their tests
+through `ctest --preset <name>` or the workflow preset.
+
+## Build options
+
+These cache variables are set by the presets and can be overridden in a user preset or on the
+command line with `-D`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HP_BUILD_TESTS` | `ON` for a top-level build | Build the unit tests (fetches Catch2) |
+| `HP_WARNINGS_AS_ERRORS` | `ON` | Treat warnings in handuPHASE targets as errors (third-party code is exempt) |
+| `HP_HARDENING` | `ON` | Compiler and linker hardening flags (see below) |
+| `HP_SANITIZERS` | empty | Semicolon-separated list: `address`, `undefined`, `thread` |
+| `HP_RTCHECK` | `ON` without sanitizers | Link the operator-new real-time checker into the test executables; cannot be combined with sanitizers |
+| `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
+| `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet |
+| `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a local dependency copy is not at its pinned commit |
+
+Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
+entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
+includes stack protection, stack-clash and control-flow protection, standard-library assertions,
+position-independent executables, full RELRO and a non-executable stack; `_FORTIFY_SOURCE=3` is
+added to optimised builds without sanitizers.
+
+## Offline builds
+
+To build without network access, clone each dependency yourself, check out its pinned commit
+from [third-party.md](third-party.md), and point CMake at the local copies through FetchContent's
+`FETCHCONTENT_SOURCE_DIR_<NAME>` variables. Put them in a `CMakeUserPresets.json` in the repository
+root. That file is personal: it is listed in `.gitignore` and must never be committed.
+
+```json
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "offline-debug",
+      "inherits": "win-msvc-debug",
+      "cacheVariables": {
+        "FETCHCONTENT_FULLY_DISCONNECTED": "ON",
+        "FETCHCONTENT_SOURCE_DIR_CATCH2": "D:/src/Catch2",
+        "FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON": "D:/src/json",
+        "FETCHCONTENT_SOURCE_DIR_CLAP": "D:/src/clap"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "offline-debug", "configurePreset": "offline-debug" }
+  ],
+  "testPresets": [
+    { "name": "offline-debug", "configurePreset": "offline-debug" }
+  ]
+}
+```
+
+Then use `offline-debug` in place of `win-msvc-debug` in the commands above. On Linux, inherit from
+a Linux preset instead.
+
+When a local copy is a Git checkout, the configure step reads its `HEAD` (with read-only Git
+commands) and stops if it is not the pinned commit. Set `HP_ALLOW_UNPINNED_DEPENDENCIES=ON` only
+for local experiments; CI never sets it.
+
+Keep the paths in `CMakeUserPresets.json` generic and out of anything you share, such as issue
+reports and logs, because they often contain your account name.
+
+## Repository checks
+
+The scripts in `tools/ci` run in CI and can be run locally; see `tools/ci/README.md`. For example,
+the name and personal-path check reads its list of names from a file named by the
+`HP_NAME_DENYLIST` environment variable and is run with `python -I tools/ci/check_names.py`.
