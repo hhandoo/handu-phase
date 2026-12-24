@@ -74,7 +74,12 @@ includes in these targets and checks their binary imports.
   non-real-time thread. Nodes are scheduled with dependency counters across worker threads;
   every mix point sums its inputs in a fixed order so that results do not depend on thread
   timing. Block size is a per-call parameter, and event lookup uses absolute sample time.
-- **Model, DSP, file format, plugin interface:** planned libraries with the same no-OS rule.
+- **Plugin interface** (`hp_plugin_api`): the format-neutral instance interface, events,
+  placeholders for missing plugins and `PluginNode`, which hosts an instance as an engine node.
+- **Scan** (`hp_scan`): the bounded scanner protocol and its decoder, the fingerprint cache and the
+  scan driver, which talks to the scanner process through a small channel interface so that it
+  can be tested without an operating system.
+- **Model, DSP, file format:** planned libraries with the same no-OS rule.
   The model is persistent and immutable with structural sharing, so the engine compiler and
   autosave can take a snapshot in constant time, and undo is built from command records.
 
@@ -119,7 +124,20 @@ use the same interface.
   output silence and are written back unchanged when the project is saved.
 - **Safe loading.** Every executable restricts the library search path before it does anything
   else, and plugins are loaded only by absolute path with a restricted search for their own
-  dependencies.
+  dependencies: the plugin's own folder and the system folder, never the current directory, the
+  application folder or `PATH`. A planted-library test matrix with in-tree test plugins checks
+  each of these cases.
+
+The scanner protocol is a stream of frames, each a 32-bit little-endian payload length, a type
+byte and the payload, at most 64 KiB. The application sends `Probe` (a path) and `Quit`; the
+scanner sends `Hello` when it starts, then for each probe `Begin`, `Heartbeat` every 250 ms while
+the module loads, one `Plugin` per plugin found and `End` with a result code. A crash or timeout
+before `Begin` is retried once in a new process; after `Begin` it is recorded against the module.
+Before each probe the module's cache entry is saved as "in progress", so a module that takes the
+whole application down is found and marked on the next scan. The cache stores path, size, time
+stamp and SHA-256 of every module; a module whose size and time stamp are unchanged is not opened
+at all, and one whose time stamp changed but whose hash did not is not probed again. Recorded
+failures are not retried unless the user asks for it.
 
 ### Project folder bundle
 
@@ -167,10 +185,15 @@ counted, never waited on.
 | Path | Contents |
 |---|---|
 | `src/core/` | OS-free core libraries |
-| `tests/` | Unit tests (Catch2) |
+| `src/platform/win/` | Windows back end: clocks, worker threads, restricted library loading, scanner process launcher |
+| `src/plugin/clap/` | CLAP adapter for the plugin interface |
+| `src/scanner/` | `hp-scanner`, the plugin scanner process (Windows) |
+| `tests/` | Unit and integration tests (Catch2) |
+| `tests/plugins/` | In-tree CLAP test plugins: well-behaved, crashing, hanging, slow and refusing variants, and a plugin with a dependency for the planted-library tests |
+| `tests/fuzz/` | Fuzz targets for the decoders of untrusted input |
 | `cmake/` | Build helpers: dependencies, warnings, hardening, sanitizers |
 | `tools/ci/` | Repository checks used by CI |
 | `docs/` | This documentation |
 
-Platform back ends, the UI application, the scanner and the command-line renderer will get their
-own top-level folders under `src/` as they are added.
+The UI application and the command-line renderer will get their own folders under `src/` as
+they are added.

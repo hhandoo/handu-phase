@@ -49,3 +49,4 @@ perf.data.old
 *.so
 *.so.*
 *.dylib
+*.clap

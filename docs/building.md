@@ -90,12 +90,42 @@ command line with `-D`.
 | `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
 | `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet |
 | `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a local dependency copy is not at its pinned commit |
+| `HP_BUILD_FUZZERS` | `OFF` | Build coverage-guided libFuzzer executables for the scanner-protocol and scan-cache decoders; needs Clang or clang-cl (see below) |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
 entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
 includes stack protection, stack-clash and control-flow protection, standard-library assertions,
 position-independent executables, full RELRO and a non-executable stack; `_FORTIFY_SOURCE=3` is
 added to optimised builds without sanitizers.
+
+## Fuzzing
+
+The decoders that read data from outside the process (the scanner protocol and the scan cache)
+have libFuzzer targets in `tests/fuzz`. Every test run replays a fixed, seeded mutation run
+through them inside `hp_core_tests`; for coverage-guided fuzzing, build with Clang or clang-cl
+and `HP_BUILD_FUZZERS=ON`, write the seed corpus and start the fuzzer:
+
+```sh
+cmake --preset win-clangcl-release -B out/build/fuzz -DHP_BUILD_FUZZERS=ON
+cmake --build out/build/fuzz --target hp_fuzz_scan_protocol hp_fuzz_scan_cache
+mkdir out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache --write-seeds=out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache out/build/fuzz/corpus -max_total_time=120
+```
+
+On Linux, use a Clang preset; adding `-DHP_SANITIZERS=address;undefined` also checks memory and
+undefined behaviour while fuzzing.
+
+## Plugin tests
+
+The plugin tests use only plugins built from `tests/plugins`; no third-party plugin is loaded.
+On Windows, `hp_scanner_win_tests` starts `hp-scanner.exe` against copies of them in temporary
+folders: crash, hang and slow-start attribution, the rescan of an unchanged folder, and the
+planted-library matrix, which plants a second copy of a plugin dependency in the scanner's
+current directory, in a folder on `PATH` and next to the scanner executable and checks that only
+the copy in the plugin's own folder is ever loaded. The test plugins are linked without
+`/DEPENDENTLOADFLAG` (target property `HP_NO_DEPENDENT_LOAD_FLAG`) so that, like third-party
+plugins, they depend on the loader's run-time search flags alone.
 
 ## Offline builds
 

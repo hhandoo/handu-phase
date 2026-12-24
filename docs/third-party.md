@@ -10,7 +10,7 @@ The tag in the table is for reference only; the commit hash is authoritative.
 |---|---|---|---|---|---|
 | `Catch2` | https://github.com/catchorg/Catch2.git | v3.16.1 | `08092139210881f01a34e60c5f2fd6afa0ea4024` | BSL-1.0 | unit tests (not shipped) |
 | `nlohmann_json` | https://github.com/nlohmann/json.git | v3.12.0 | `55f93686c01528224f448c19128836e7df245f72` | MIT | JSON (declared, not yet used) |
-| `clap` | https://github.com/free-audio/clap.git | 1.2.11 | `e0657772aac32bb40ab383d9bc2e342ee77aab6a` | MIT | plugin interface headers (declared, not yet used) |
+| `clap` | https://github.com/free-audio/clap.git | 1.2.11 | `e0657772aac32bb40ab383d9bc2e342ee77aab6a` | MIT | plugin interface headers |
 
 ### How they are consumed
 
@@ -18,7 +18,7 @@ The tag in the table is for reference only; the commit hash is authoritative.
 |---|---|---|---|
 | `Catch2` | `FetchContent_MakeAvailable` when `HP_BUILD_TESTS` is on; built as a static library | test executables only | no |
 | `nlohmann_json` | declared with `FetchContent_Declare`; made available by a component through `hp_require_dependency(nlohmann_json)`; header-only | the components that use it | compiled into handuPHASE binaries once used |
-| `clap` | declared with `FetchContent_Declare`; made available through `hp_require_dependency(clap)`; header-only | the plugin interface and its adapter once they exist | compiled into handuPHASE binaries once used |
+| `clap` | declared with `FetchContent_Declare`; made available through `hp_require_dependency(clap)`, which uses the headers only and defines its own `clap` interface target (the upstream CMake project is not run) | `hp_plugin_clap`, `hp-scanner` and the test plugins | compiled into handuPHASE binaries |
 
 All three are added with `SYSTEM` and `EXCLUDE_FROM_ALL`, so their headers do not trigger
 handuPHASE warnings and none of their own targets are built unless something uses them. Setting

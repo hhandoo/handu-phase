@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 #
-# Continuous integration: repository checks, Windows builds (MSVC debug and release, clang-cl)
-# and Linux builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang
-# with ThreadSanitizer). Rules for this file are in .github/workflows/README.md and are enforced
-# by tools/ci/check_action_pins.py.
+# Continuous integration: repository checks, Windows builds (MSVC debug and release, clang-cl),
+# a decoder fuzzing run (clang-cl, libFuzzer) and Linux builds (GCC release, Clang with
+# AddressSanitizer + UndefinedBehaviorSanitizer, Clang with ThreadSanitizer). Rules for this file
+# are in .github/workflows/README.md and are enforced by tools/ci/check_action_pins.py.
 
 name: CI
 
@@ -149,8 +149,54 @@ jobs:
 
       - name: Check binary hardening
         run: |
-          ./tools/ci/check_hardening.ps1 -Path "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          $build = "out/build/$env:PRESET"
+          ./tools/ci/check_hardening.ps1 -Path "$build/tests/hp_core_tests.exe", "$build/src/scanner/hp-scanner.exe", "$build/tests/hp_plugin_clap_tests.exe", "$build/tests/hp_scanner_win_tests.exe"
           $rc = $LASTEXITCODE; "check_hardening exit code: $rc"; exit $rc
+
+  # Coverage-guided fuzzing of the scanner-protocol and scan-cache decoders (ADR 0013 rule 2),
+  # with libFuzzer from the clang-cl toolchain. Every build also replays a fixed mutation run
+  # through the same targets inside hp_core_tests.
+  fuzz:
+    name: Fuzz decoders (clang-cl)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          ./tools/ci/export_msvc_env.ps1 -Clang
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      - name: Configure
+        run: |
+          cmake --preset win-clangcl-release -B out/build/fuzz -DHP_BUILD_FUZZERS=ON
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build out/build/fuzz --target hp_fuzz_scan_protocol hp_fuzz_scan_cache
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Fuzz
+        run: |
+          foreach ($target in 'scan_protocol', 'scan_cache') {
+            $exe = "out/build/fuzz/tests/hp_fuzz_$target.exe"
+            $corpus = "out/build/fuzz/corpus-$target"
+            New-Item -ItemType Directory -Force $corpus | Out-Null
+            & $exe "--write-seeds=$corpus"
+            if ($LASTEXITCODE -ne 0) { "seed writing for $target failed: $LASTEXITCODE"; exit 1 }
+            & $exe $corpus -max_total_time=120 -print_final_stats=1
+            $rc = $LASTEXITCODE; "$target fuzz exit code: $rc"
+            if ($rc -ne 0) { exit $rc }
+          }
+          exit 0
 
   linux:
     name: Linux (${{ matrix.preset }})
