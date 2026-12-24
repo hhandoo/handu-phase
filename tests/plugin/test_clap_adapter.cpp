@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+// Tests for the CLAP adapter against the in-tree test plugins, linked in statically so that the
+// tests run on every platform without loading modules from disk.
+
+#include "hp/engine/worker_pool.hpp"
+#include "hp/plugin_api/placeholder.hpp"
+#include "hp/plugin_api/plugin_node.hpp"
+#include "hp/plugin_clap/clap.hpp"
+#include "hp/rtcheck/rtcheck.hpp"
+
+#include <clap/clap.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+extern "C" const clap_plugin_entry_t hp_test_good_entry;
+extern "C" const clap_plugin_entry_t hp_test_badversion_entry;
+extern "C" const clap_plugin_entry_t hp_test_initfail_entry;
+
+using namespace hp;
+using hp::plugin_clap::ClapModule;
+using hp::plugin_clap::HostOptions;
+
+namespace {
+
+constexpr const char* kGainId = "org.handuphase.test.gain";
+constexpr const char* kSynthId = "org.handuphase.test.synth";
+constexpr std::uint32_t kGainParam = 1;
+constexpr std::uint32_t kThreadErrorsParam = 2;
+
+std::shared_ptr<ClapModule> open_good() {
+    std::string error;
+    auto module = ClapModule::open(&hp_test_good_entry, "/static/good.clap", nullptr, error);
+    REQUIRE(module != nullptr);
+    INFO(error);
+    return module;
+}
+
+std::unique_ptr<plugin::PluginInstance> create(const std::shared_ptr<ClapModule>& module, const char* id,
+                                               const HostOptions& options = {}) {
+    std::string error;
+    auto instance = module->create(id, options, error);
+    INFO(error);
+    REQUIRE(instance != nullptr);
+    return instance;
+}
+
+struct Buffers {
+    Buffers(std::uint32_t channels, std::uint32_t frames, float value) : rows(channels) {
+        for (auto& row : rows) {
+            row.assign(frames, value);
+        }
+        for (auto& row : rows) {
+            pointers.push_back(row.data());
+        }
+    }
+    [[nodiscard]] plugin::AudioBus bus() const { return {pointers.data(), static_cast<std::uint32_t>(pointers.size())}; }
+    std::vector<std::vector<float>> rows;
+    std::vector<float*> pointers;
+};
+
+/// Runs `work` on a new thread (the plugin's "audio thread") and waits for it. Catch2 assertions
+/// are made on the test thread only, so `work` stores what it saw for the caller to check.
+template <class F>
+void on_audio_thread(F&& work) {
+    std::thread thread(std::forward<F>(work));
+    thread.join();
+}
+
+double thread_errors(const plugin::PluginInstance& instance) {
+    const auto value = instance.param_value(kThreadErrorsParam);
+    REQUIRE(value.has_value());
+    return *value;
+}
+
+} // namespace
+
+TEST_CASE("a module reports its plugins", "[clap]") {
+    const auto module = open_good();
+    REQUIRE(module->descriptors().size() == 2);
+    CHECK(module->descriptors()[0].id == kGainId);
+    CHECK(module->descriptors()[0].vendor == "handuPHASE tests");
+    CHECK(module->descriptors()[1].id == kSynthId);
+    CHECK(module->descriptors()[1].features == std::vector<std::string>{"instrument", "stereo"});
+
+    std::string error;
+    CHECK(module->create("org.handuphase.test.none", {}, error) == nullptr);
+    CHECK_FALSE(error.empty());
+}
+
+TEST_CASE("entries with a bad version or a failing init are refused", "[clap]") {
+    std::string error;
+    CHECK(ClapModule::open(&hp_test_badversion_entry, "/static/badversion.clap", nullptr, error) == nullptr);
+    CHECK_FALSE(error.empty());
+    error.clear();
+    CHECK(ClapModule::open(&hp_test_initfail_entry, "/static/initfail.clap", nullptr, error) == nullptr);
+    CHECK_FALSE(error.empty());
+
+    const auto bad = plugin_clap::describe_entry(&hp_test_badversion_entry, "/static/badversion.clap");
+    CHECK(bad.result == scan::ProbeResult::IncompatibleVersion);
+    const auto fail = plugin_clap::describe_entry(&hp_test_initfail_entry, "/static/initfail.clap");
+    CHECK(fail.result == scan::ProbeResult::InitFailed);
+    CHECK(plugin_clap::describe_entry(nullptr, "/x.clap").result == scan::ProbeResult::NoEntry);
+}
+
+TEST_CASE("describe_entry reads what the scanner reports", "[clap]") {
+    const auto described = plugin_clap::describe_entry(&hp_test_good_entry, "/static/good.clap");
+    REQUIRE(described.result == scan::ProbeResult::Ok);
+    REQUIRE(described.plugins.size() == 2);
+    const scan::PluginInfo& gain = described.plugins[0];
+    CHECK(gain.descriptor.id == kGainId);
+    CHECK(gain.layout.inputs == std::vector<std::uint32_t>{2});
+    CHECK(gain.layout.outputs == std::vector<std::uint32_t>{2});
+    CHECK((gain.flags & scan::kInfoInstantiated) != 0);
+    CHECK((gain.flags & scan::kInfoHasState) != 0);
+    CHECK((gain.flags & scan::kInfoHasParams) != 0);
+    const scan::PluginInfo& synth = described.plugins[1];
+    CHECK(synth.layout.inputs.empty());
+    CHECK(synth.layout.outputs == std::vector<std::uint32_t>{2});
+    CHECK((synth.flags & scan::kInfoHasNotePorts) != 0);
+    CHECK(gain.format_major == CLAP_VERSION_MAJOR);
+}
+
+TEST_CASE("a gain plugin processes with sample-accurate parameter events", "[clap]") {
+    const auto module = open_good();
+    auto gain = create(module, kGainId);
+    CHECK(gain->format() == plugin::Format::Clap);
+    CHECK(gain->audio_layout() == plugin::AudioLayout{{2}, {2}});
+    REQUIRE(gain->param_count() == 2);
+    const auto info = gain->param_info(0);
+    REQUIRE(info);
+    CHECK(info->id == kGainParam);
+    CHECK(info->name == "Gain");
+    CHECK(info->max_value == 4.0);
+    const auto diagnostics = gain->param_info(1);
+    REQUIRE(diagnostics);
+    CHECK((diagnostics->flags & plugin::kParamReadOnly) != 0);
+    CHECK((diagnostics->flags & plugin::kParamHidden) != 0);
+    CHECK_FALSE(gain->param_info(2));
+
+    REQUIRE(gain->activate(48000.0, 1, 256));
+    // Real-time calls run on another thread, which is what the plugin checks.
+    Buffers out(2, 64, -1.0f);
+    bool started = false;
+    plugin::ProcessStatus status = plugin::ProcessStatus::Error;
+    on_audio_thread([&] {
+        started = gain->start_processing();
+        const Buffers in(2, 64, 1.0f);
+        const plugin::AudioBus inputs[] = {in.bus()};
+        const plugin::AudioBus outputs[] = {out.bus()};
+        const plugin::Event events[] = {plugin::Event::param(16, kGainParam, 2.0),
+                                        plugin::Event::param(40, kGainParam, 0.5)};
+        plugin::ProcessContext context;
+        context.frames = 64;
+        context.steady_time = 0;
+        context.inputs = inputs;
+        context.outputs = outputs;
+        context.in_events = events;
+        status = gain->process(context);
+        gain->stop_processing();
+    });
+    REQUIRE(started);
+    CHECK(status == plugin::ProcessStatus::Continue);
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        CHECK(out.rows[c][15] == 1.0f);
+        CHECK(out.rows[c][16] == 2.0f);
+        CHECK(out.rows[c][39] == 2.0f);
+        CHECK(out.rows[c][40] == 0.5f);
+        CHECK(out.rows[c][63] == 0.5f);
+    }
+    CHECK(gain->param_value(kGainParam) == 0.5);
+    gain->deactivate();
+    CHECK(thread_errors(*gain) == 0.0);
+}
+
+TEST_CASE("plugin state round-trips and bad state is refused", "[clap]") {
+    const auto module = open_good();
+    auto gain = create(module, kGainId);
+    REQUIRE(gain->activate(48000.0, 1, 64));
+    on_audio_thread([&] {
+        const Buffers in(2, 8, 1.0f);
+        Buffers out(2, 8, 0.0f);
+        const plugin::AudioBus inputs[] = {in.bus()};
+        const plugin::AudioBus outputs[] = {out.bus()};
+        const plugin::Event events[] = {plugin::Event::param(0, kGainParam, 3.25)};
+        plugin::ProcessContext context;
+        context.frames = 8;
+        context.inputs = inputs;
+        context.outputs = outputs;
+        context.in_events = events;
+        if (gain->start_processing()) {
+            (void)gain->process(context);
+            gain->stop_processing();
+        }
+    });
+    gain->deactivate();
+
+    std::vector<std::byte> state;
+    REQUIRE(gain->save_state(state));
+    CHECK(state.size() == 16);
+
+    auto other = create(module, kGainId);
+    REQUIRE(other->load_state(state));
+    CHECK(other->param_value(kGainParam) == 3.25);
+
+    std::vector<std::byte> truncated(state.begin(), state.begin() + 10);
+    CHECK_FALSE(other->load_state(truncated));
+    std::vector<std::byte> longer = state;
+    longer.push_back(std::byte{0});
+    CHECK_FALSE(other->load_state(longer));
+
+    // A rejected state leaves a placeholder that keeps the bytes (and the reference) unchanged.
+    plugin::PluginReference reference;
+    reference.format = plugin::Format::Clap;
+    reference.descriptor.id = kGainId;
+    reference.layout = {{2}, {2}};
+    reference.state = truncated;
+    plugin::Instantiation result =
+        plugin::instantiate(reference, [&](const plugin::PluginReference& ref, plugin::PlaceholderReason& reason,
+                                           std::string& error) -> std::unique_ptr<plugin::PluginInstance> {
+            reason = plugin::PlaceholderReason::LoadFailed;
+            return module->create(ref.descriptor.id, {}, error);
+        });
+    CHECK(result.placeholder);
+    CHECK(result.reason == plugin::PlaceholderReason::StateRejected);
+    std::vector<std::byte> kept;
+    REQUIRE(result.instance->save_state(kept));
+    CHECK(kept == truncated);
+    CHECK(thread_errors(*other) == 0.0);
+}
+
+TEST_CASE("a synth answers note events at their sample offsets and sends note ends", "[clap]") {
+    const auto module = open_good();
+    auto synth = create(module, kSynthId);
+    REQUIRE(synth->activate(48000.0, 1, 64));
+    plugin::EventBuffer out_events(16);
+    Buffers out(2, 64, -1.0f);
+    bool started = false;
+    on_audio_thread([&] {
+        const plugin::AudioBus outputs[] = {out.bus()};
+        const plugin::Event events[] = {plugin::Event::note_on(10, 60, 0.75, 0, 5),
+                                        plugin::Event::note_off(50, 60, 0.0, 0, 5)};
+        plugin::ProcessContext context;
+        context.frames = 64;
+        context.outputs = outputs;
+        context.in_events = events;
+        context.out_events = &out_events;
+        started = synth->start_processing();
+        (void)synth->process(context);
+        synth->stop_processing();
+    });
+    REQUIRE(started);
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        CHECK(out.rows[c][9] == 0.0f);
+        CHECK(out.rows[c][10] == 0.75f);
+        CHECK(out.rows[c][49] == 0.75f);
+        CHECK(out.rows[c][50] == 0.0f);
+    }
+    synth->deactivate();
+    REQUIRE(out_events.size() == 1);
+    const plugin::Event& end = out_events.events()[0];
+    CHECK(end.type == plugin::EventType::NoteEnd);
+    CHECK(end.time == 50);
+    CHECK(end.key == 60);
+    CHECK(end.note_id == 5);
+}
+
+TEST_CASE("plugin thread-pool tasks run on the host pool", "[clap][threads]") {
+    const auto module = open_good();
+    engine::PortableWorkerPool pool(3);
+    HostOptions options;
+    options.task_pool = &pool;
+    auto owned = create(module, kGainId, options);
+    plugin::PluginInstance* gain = owned.get();
+    plugin::PluginNode node(std::move(owned));
+
+    node.prepare(48000.0, 128, 2); // main thread
+    REQUIRE(node.set_param(kGainParam, 1.5));
+    std::vector<float> in_a(128, 1.0f);
+    std::vector<float> in_b(128, -1.0f);
+    std::vector<float> out_a(128, 0.0f);
+    std::vector<float> out_b(128, 0.0f);
+    on_audio_thread([&] {
+        const float* in[] = {in_a.data(), in_b.data()};
+        float* out[] = {out_a.data(), out_b.data()};
+        for (int block = 0; block < 50; ++block) {
+            node.process(engine::BlockContext{128, block * 128, 48000.0}, in, out, 2);
+        }
+    });
+    CHECK(out_a[127] == 1.5f);
+    CHECK(out_b[0] == -1.5f);
+    CHECK(pool.runs() >= 50);
+    CHECK(thread_errors(*gain) == 0.0);
+}
+
+TEST_CASE("processing through the adapter does not allocate", "[clap][rtcheck]") {
+    if ((rtcheck::active_layers() & rtcheck::kLayerOperatorNew) == 0) {
+        SKIP("the operator-new interception layer is not linked into this build");
+    }
+    const auto module = open_good();
+    auto gain = create(module, kGainId);
+    auto synth = create(module, kSynthId);
+    REQUIRE(gain->activate(48000.0, 1, 256));
+    REQUIRE(synth->activate(48000.0, 1, 256));
+    REQUIRE(gain->start_processing());
+    REQUIRE(synth->start_processing());
+
+    Buffers in(2, 256, 0.25f);
+    Buffers out(2, 256, 0.0f);
+    const plugin::AudioBus inputs[] = {in.bus()};
+    const plugin::AudioBus outputs[] = {out.bus()};
+    std::vector<plugin::Event> events;
+    for (std::uint32_t i = 0; i < 64; ++i) {
+        events.push_back(i % 2 == 0 ? plugin::Event::note_on(i * 4, 60, 0.5) : plugin::Event::note_off(i * 4, 60));
+    }
+    plugin::EventBuffer out_events(128);
+    plugin::Transport transport;
+    transport.playing = true;
+
+    rtcheck::reset();
+    {
+        const rtcheck::ScopedRealtime realtime;
+        for (int block = 0; block < 20; ++block) {
+            plugin::ProcessContext context;
+            context.frames = 256;
+            context.steady_time = block * 256;
+            context.inputs = inputs;
+            context.outputs = outputs;
+            context.in_events = events;
+            context.out_events = &out_events;
+            context.transport = &transport;
+            out_events.clear();
+            (void)gain->process(context);
+            (void)synth->process(context);
+        }
+    }
+    CHECK(rtcheck::violation_count() == 0);
+    rtcheck::reset();
+    gain->stop_processing();
+    synth->stop_processing();
+    gain->deactivate();
+    synth->deactivate();
+}
+
+TEST_CASE("instances keep their module alive", "[clap]") {
+    std::weak_ptr<ClapModule> weak;
+    std::unique_ptr<plugin::PluginInstance> instance;
+    {
+        const auto module = open_good();
+        weak = module;
+        instance = create(module, kGainId);
+    }
+    CHECK_FALSE(weak.expired());
+    instance.reset();
+    CHECK(weak.expired());
+}

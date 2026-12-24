@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+// Test CLAP plugins written for the handuPHASE test suite. One source, built in several variants
+// selected by HP_TEST_VARIANT:
+//
+//   1 good         two plugins: a stereo gain effect with a sample-accurate parameter, state,
+//                  thread-check use and thread-pool tasks; and a note-driven test instrument
+//   2 crash        crashes (access violation) when the host asks for the plugin count
+//   3 hang         never returns from the entry point's init
+//   4 slow         sleeps 1.5 s in init, then behaves like a single gain plugin
+//   5 badversion   reports CLAP version 0.9.0, which hosts must refuse
+//   6 initfail     the entry point's init returns false
+//   7 needsdep     a gain plugin that imports a function from hp_test_dep.dll and puts its answer
+//                  in the plugin description (used by the planted-library tests)
+//
+// With HP_TEST_STATIC the entry point is an ordinary symbol named by HP_TEST_ENTRY_NAME, so a test
+// can link the plugin in directly instead of loading it from a file.
+
+#include <clap/clap.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef HP_TEST_VARIANT
+#error "HP_TEST_VARIANT must be defined"
+#endif
+
+#define HP_VARIANT_GOOD 1
+#define HP_VARIANT_CRASH 2
+#define HP_VARIANT_HANG 3
+#define HP_VARIANT_SLOW 4
+#define HP_VARIANT_BADVERSION 5
+#define HP_VARIANT_INITFAIL 6
+#define HP_VARIANT_NEEDSDEP 7
+
+#if HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
+extern "C" __declspec(dllimport) const char* hp_test_dep_marker(void);
+#endif
+
+namespace {
+
+// ---- shared helpers -----------------------------------------------------------------------------
+
+constexpr std::uint32_t kGainParam = 1;
+constexpr std::uint32_t kThreadErrorsParam = 2;
+constexpr std::uint32_t kStateMagic = 0x47545048u; // "HPTG"
+constexpr std::uint32_t kStateVersion = 1;
+
+std::atomic<int> g_init_count{0};
+
+void copy_name(char* out, std::size_t size, const char* text) {
+    std::size_t i = 0;
+    for (; i + 1 < size && text[i] != '\0'; ++i) {
+        out[i] = text[i];
+    }
+    out[i] = '\0';
+}
+
+struct Plugin {
+    clap_plugin_t clap{};
+    const clap_host_t* host = nullptr;
+    const clap_host_thread_check_t* thread_check = nullptr;
+    const clap_host_thread_pool_t* thread_pool = nullptr;
+    bool instrument = false;
+    double sample_rate = 0.0;
+    std::uint32_t max_frames = 0;
+    double gain = 1.0;
+    std::atomic<std::uint32_t> thread_errors{0};
+
+    // Per-block data for thread-pool tasks.
+    std::vector<float> gains;
+    const clap_process_t* process = nullptr;
+
+    // Instrument voice.
+    std::int16_t key = -1;
+    std::int32_t note_id = -1;
+    float level = 0.0f;
+
+    void expect_main() {
+        if (thread_check != nullptr && !thread_check->is_main_thread(host)) {
+            thread_errors.fetch_add(1);
+        }
+    }
+    void expect_audio() {
+        if (thread_check != nullptr && !thread_check->is_audio_thread(host)) {
+            thread_errors.fetch_add(1);
+        }
+    }
+};
+
+Plugin* self(const clap_plugin_t* plugin) {
+    return static_cast<Plugin*>(plugin->plugin_data);
+}
+
+// ---- descriptors --------------------------------------------------------------------------------
+
+const char* const kEffectFeatures[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
+[[maybe_unused]] const char* const kInstrumentFeatures[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
+
+#if HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
+std::string g_description;
+#endif
+
+clap_plugin_descriptor_t make_descriptor(const char* id, const char* name, const char* description,
+                                         const char* const* features) {
+    clap_plugin_descriptor_t d{};
+    d.clap_version = CLAP_VERSION;
+    d.id = id;
+    d.name = name;
+    d.vendor = "handuPHASE tests";
+    d.url = "";
+    d.manual_url = "";
+    d.support_url = "";
+    d.version = "1.0.0";
+    d.description = description;
+    d.features = features;
+    return d;
+}
+
+#if HP_TEST_VARIANT == HP_VARIANT_GOOD
+const clap_plugin_descriptor_t kDescriptors[] = {
+    make_descriptor("org.handuphase.test.gain", "Test Gain", "Stereo gain with a sample-accurate parameter",
+                    kEffectFeatures),
+    make_descriptor("org.handuphase.test.synth", "Test Synth", "Outputs the velocity of the held note",
+                    kInstrumentFeatures),
+};
+#elif HP_TEST_VARIANT == HP_VARIANT_SLOW
+const clap_plugin_descriptor_t kDescriptors[] = {
+    make_descriptor("org.handuphase.test.slow", "Test Slow", "Takes a while to initialise", kEffectFeatures),
+};
+#elif HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
+clap_plugin_descriptor_t kDescriptors[] = {
+    make_descriptor("org.handuphase.test.needsdep", "Test Needs Dependency", "", kEffectFeatures),
+};
+#else
+const clap_plugin_descriptor_t kDescriptors[] = {
+    make_descriptor("org.handuphase.test.misbehaving", "Test Misbehaving", "Fails on purpose", kEffectFeatures),
+};
+#endif
+constexpr std::uint32_t kDescriptorCount = static_cast<std::uint32_t>(sizeof kDescriptors / sizeof kDescriptors[0]);
+
+// ---- audio ports --------------------------------------------------------------------------------
+
+std::uint32_t CLAP_ABI ports_count(const clap_plugin_t* plugin, bool is_input) {
+    return (is_input && self(plugin)->instrument) ? 0u : 1u;
+}
+
+bool CLAP_ABI ports_get(const clap_plugin_t* plugin, std::uint32_t index, bool is_input, clap_audio_port_info_t* info) {
+    if (index != 0 || (is_input && self(plugin)->instrument)) {
+        return false;
+    }
+    info->id = is_input ? 0 : 1;
+    copy_name(info->name, sizeof info->name, is_input ? "Input" : "Output");
+    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+    info->channel_count = 2;
+    info->port_type = CLAP_PORT_STEREO;
+    info->in_place_pair = self(plugin)->instrument ? CLAP_INVALID_ID : (is_input ? 1u : 0u);
+    return true;
+}
+
+const clap_plugin_audio_ports_t kAudioPorts = {&ports_count, &ports_get};
+
+// ---- note ports (instrument) --------------------------------------------------------------------
+
+std::uint32_t CLAP_ABI note_ports_count(const clap_plugin_t*, bool is_input) {
+    return is_input ? 1u : 0u;
+}
+
+bool CLAP_ABI note_ports_get(const clap_plugin_t*, std::uint32_t index, bool is_input, clap_note_port_info_t* info) {
+    if (index != 0 || !is_input) {
+        return false;
+    }
+    info->id = 0;
+    info->supported_dialects = CLAP_NOTE_DIALECT_CLAP;
+    info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+    copy_name(info->name, sizeof info->name, "Notes");
+    return true;
+}
+
+const clap_plugin_note_ports_t kNotePorts = {&note_ports_count, &note_ports_get};
+
+// ---- parameters ---------------------------------------------------------------------------------
+
+std::uint32_t CLAP_ABI params_count(const clap_plugin_t* plugin) {
+    return self(plugin)->instrument ? 0u : 2u;
+}
+
+bool CLAP_ABI params_get_info(const clap_plugin_t* plugin, std::uint32_t index, clap_param_info_t* info) {
+    if (self(plugin)->instrument || index > 1) {
+        return false;
+    }
+    std::memset(info, 0, sizeof *info);
+    if (index == 0) {
+        info->id = kGainParam;
+        info->flags = CLAP_PARAM_IS_AUTOMATABLE;
+        copy_name(info->name, sizeof info->name, "Gain");
+        copy_name(info->module, sizeof info->module, "Main");
+        info->min_value = 0.0;
+        info->max_value = 4.0;
+        info->default_value = 1.0;
+    } else {
+        info->id = kThreadErrorsParam;
+        info->flags = CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_HIDDEN;
+        copy_name(info->name, sizeof info->name, "Thread errors");
+        copy_name(info->module, sizeof info->module, "Diagnostics");
+        info->min_value = 0.0;
+        info->max_value = 1e9;
+        info->default_value = 0.0;
+    }
+    return true;
+}
+
+bool CLAP_ABI params_get_value(const clap_plugin_t* plugin, clap_id id, double* value) {
+    Plugin* p = self(plugin);
+    if (id == kGainParam) {
+        *value = p->gain;
+        return true;
+    }
+    if (id == kThreadErrorsParam) {
+        *value = static_cast<double>(p->thread_errors.load());
+        return true;
+    }
+    return false;
+}
+
+bool CLAP_ABI params_value_to_text(const clap_plugin_t*, clap_id, double, char* out, std::uint32_t size) {
+    if (size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+bool CLAP_ABI params_text_to_value(const clap_plugin_t*, clap_id, const char*, double*) {
+    return false;
+}
+
+void CLAP_ABI params_flush(const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t*) {
+    Plugin* p = self(plugin);
+    const std::uint32_t count = in->size(in);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const clap_event_header_t* event = in->get(in, i);
+        if (event->space_id == CLAP_CORE_EVENT_SPACE_ID && event->type == CLAP_EVENT_PARAM_VALUE) {
+            const auto* param = reinterpret_cast<const clap_event_param_value_t*>(event);
+            if (param->param_id == kGainParam) {
+                p->gain = param->value;
+            }
+        }
+    }
+}
+
+const clap_plugin_params_t kParams = {&params_count,         &params_get_info,      &params_get_value,
+                                      &params_value_to_text, &params_text_to_value, &params_flush};
+
+// ---- state --------------------------------------------------------------------------------------
+
+bool CLAP_ABI state_save(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+    std::array<std::uint8_t, 16> bytes{};
+    std::memcpy(bytes.data(), &kStateMagic, 4);
+    std::memcpy(bytes.data() + 4, &kStateVersion, 4);
+    std::memcpy(bytes.data() + 8, &self(plugin)->gain, 8);
+    // Written in two pieces to exercise the host's stream handling.
+    return stream->write(stream, bytes.data(), 5) == 5 && stream->write(stream, bytes.data() + 5, 11) == 11;
+}
+
+bool CLAP_ABI state_load(const clap_plugin_t* plugin, const clap_istream_t* stream) {
+    std::array<std::uint8_t, 17> bytes{};
+    std::size_t total = 0;
+    for (;;) {
+        const std::int64_t got = stream->read(stream, bytes.data() + total, bytes.size() - total);
+        if (got < 0) {
+            return false;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += static_cast<std::size_t>(got);
+        if (total == bytes.size()) {
+            return false; // longer than a valid state
+        }
+    }
+    std::uint32_t magic = 0;
+    std::uint32_t version = 0;
+    double gain = 0.0;
+    if (total != 16) {
+        return false;
+    }
+    std::memcpy(&magic, bytes.data(), 4);
+    std::memcpy(&version, bytes.data() + 4, 4);
+    std::memcpy(&gain, bytes.data() + 8, 8);
+    if (magic != kStateMagic || version != kStateVersion || !(gain >= 0.0 && gain <= 4.0)) {
+        return false;
+    }
+    self(plugin)->gain = gain;
+    return true;
+}
+
+const clap_plugin_state_t kState = {&state_save, &state_load};
+
+// ---- latency and tail ---------------------------------------------------------------------------
+
+std::uint32_t CLAP_ABI latency_get(const clap_plugin_t*) {
+    return 0;
+}
+const clap_plugin_latency_t kLatency = {&latency_get};
+
+// ---- thread pool --------------------------------------------------------------------------------
+
+void CLAP_ABI pool_exec(const clap_plugin_t* plugin, std::uint32_t task) {
+    Plugin* p = self(plugin);
+    p->expect_audio();
+    const clap_process_t* process = p->process;
+    const clap_audio_buffer_t& in = process->audio_inputs[0];
+    const clap_audio_buffer_t& out = process->audio_outputs[0];
+    if (task >= out.channel_count) {
+        return;
+    }
+    const float* source = task < in.channel_count ? in.data32[task] : nullptr;
+    float* dest = out.data32[task];
+    for (std::uint32_t i = 0; i < process->frames_count; ++i) {
+        dest[i] = (source != nullptr ? source[i] : 0.0f) * p->gains[i];
+    }
+}
+
+const clap_plugin_thread_pool_t kThreadPool = {&pool_exec};
+
+// ---- plugin -------------------------------------------------------------------------------------
+
+bool CLAP_ABI plugin_init(const clap_plugin_t* plugin) {
+    Plugin* p = self(plugin);
+    p->thread_check = static_cast<const clap_host_thread_check_t*>(p->host->get_extension(p->host, CLAP_EXT_THREAD_CHECK));
+    p->thread_pool = static_cast<const clap_host_thread_pool_t*>(p->host->get_extension(p->host, CLAP_EXT_THREAD_POOL));
+    p->expect_main();
+    return true;
+}
+
+void CLAP_ABI plugin_destroy(const clap_plugin_t* plugin) {
+    delete self(plugin);
+}
+
+bool CLAP_ABI plugin_activate(const clap_plugin_t* plugin, double sample_rate, std::uint32_t, std::uint32_t max_frames) {
+    Plugin* p = self(plugin);
+    p->expect_main();
+    p->sample_rate = sample_rate;
+    p->max_frames = max_frames;
+    p->gains.assign(max_frames, 1.0f);
+    return true;
+}
+
+void CLAP_ABI plugin_deactivate(const clap_plugin_t* plugin) {
+    self(plugin)->expect_main();
+}
+
+bool CLAP_ABI plugin_start_processing(const clap_plugin_t* plugin) {
+    self(plugin)->expect_audio();
+    return true;
+}
+
+void CLAP_ABI plugin_stop_processing(const clap_plugin_t* plugin) {
+    self(plugin)->expect_audio();
+}
+
+void CLAP_ABI plugin_reset(const clap_plugin_t* plugin) {
+    Plugin* p = self(plugin);
+    p->key = -1;
+    p->level = 0.0f;
+}
+
+clap_process_status process_gain(Plugin* p, const clap_process_t* process) {
+    const std::uint32_t frames = process->frames_count;
+    const std::uint32_t events = process->in_events->size(process->in_events);
+    std::uint32_t next = 0;
+    for (std::uint32_t i = 0; i < frames; ++i) {
+        while (next < events) {
+            const clap_event_header_t* event = process->in_events->get(process->in_events, next);
+            if (event->time > i) {
+                break;
+            }
+            if (event->space_id == CLAP_CORE_EVENT_SPACE_ID && event->type == CLAP_EVENT_PARAM_VALUE) {
+                const auto* param = reinterpret_cast<const clap_event_param_value_t*>(event);
+                if (param->param_id == kGainParam) {
+                    p->gain = param->value;
+                }
+            }
+            ++next;
+        }
+        p->gains[i] = static_cast<float>(p->gain);
+    }
+    if (process->audio_inputs_count < 1 || process->audio_outputs_count < 1) {
+        return CLAP_PROCESS_ERROR;
+    }
+    p->process = process;
+    const std::uint32_t channels = process->audio_outputs[0].channel_count;
+    if (p->thread_pool == nullptr || !p->thread_pool->request_exec(p->host, channels)) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            pool_exec(&p->clap, c);
+        }
+    }
+    p->process = nullptr;
+    return CLAP_PROCESS_CONTINUE;
+}
+
+clap_process_status process_synth(Plugin* p, const clap_process_t* process) {
+    const std::uint32_t frames = process->frames_count;
+    const std::uint32_t events = process->in_events->size(process->in_events);
+    const clap_audio_buffer_t& out = process->audio_outputs[0];
+    std::uint32_t next = 0;
+    for (std::uint32_t i = 0; i < frames; ++i) {
+        while (next < events) {
+            const clap_event_header_t* event = process->in_events->get(process->in_events, next);
+            if (event->time > i) {
+                break;
+            }
+            if (event->space_id == CLAP_CORE_EVENT_SPACE_ID &&
+                (event->type == CLAP_EVENT_NOTE_ON || event->type == CLAP_EVENT_NOTE_OFF)) {
+                const auto* note = reinterpret_cast<const clap_event_note_t*>(event);
+                if (event->type == CLAP_EVENT_NOTE_ON) {
+                    p->key = note->key;
+                    p->note_id = note->note_id;
+                    p->level = static_cast<float>(note->velocity);
+                } else if (note->key == p->key) {
+                    clap_event_note_t end{};
+                    end.header.size = sizeof end;
+                    end.header.time = event->time;
+                    end.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                    end.header.type = CLAP_EVENT_NOTE_END;
+                    end.note_id = p->note_id;
+                    end.port_index = 0;
+                    end.channel = note->channel;
+                    end.key = p->key;
+                    end.velocity = 0.0;
+                    (void)process->out_events->try_push(process->out_events, &end.header);
+                    p->key = -1;
+                    p->level = 0.0f;
+                }
+            }
+            ++next;
+        }
+        for (std::uint32_t c = 0; c < out.channel_count; ++c) {
+            out.data32[c][i] = p->level;
+        }
+    }
+    return p->key >= 0 ? CLAP_PROCESS_CONTINUE : CLAP_PROCESS_SLEEP;
+}
+
+clap_process_status CLAP_ABI plugin_process(const clap_plugin_t* plugin, const clap_process_t* process) {
+    Plugin* p = self(plugin);
+    p->expect_audio();
+    return p->instrument ? process_synth(p, process) : process_gain(p, process);
+}
+
+const void* CLAP_ABI plugin_get_extension(const clap_plugin_t* plugin, const char* id) {
+    const bool instrument = self(plugin)->instrument;
+    if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) {
+        return &kAudioPorts;
+    }
+    if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) {
+        return instrument ? &kNotePorts : nullptr;
+    }
+    if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) {
+        return instrument ? nullptr : &kParams;
+    }
+    if (std::strcmp(id, CLAP_EXT_STATE) == 0) {
+        return instrument ? nullptr : &kState;
+    }
+    if (std::strcmp(id, CLAP_EXT_LATENCY) == 0) {
+        return &kLatency;
+    }
+    if (std::strcmp(id, CLAP_EXT_THREAD_POOL) == 0) {
+        return instrument ? nullptr : &kThreadPool;
+    }
+    return nullptr;
+}
+
+void CLAP_ABI plugin_on_main_thread(const clap_plugin_t*) {}
+
+// ---- factory ------------------------------------------------------------------------------------
+
+std::uint32_t CLAP_ABI factory_count(const clap_plugin_factory_t*) {
+#if HP_TEST_VARIANT == HP_VARIANT_CRASH
+    // Deliberate access violation.
+    volatile int* volatile target = nullptr;
+    *target = 1;
+#endif
+    return kDescriptorCount;
+}
+
+const clap_plugin_descriptor_t* CLAP_ABI factory_descriptor(const clap_plugin_factory_t*, std::uint32_t index) {
+    return index < kDescriptorCount ? &kDescriptors[index] : nullptr;
+}
+
+const clap_plugin_t* CLAP_ABI factory_create(const clap_plugin_factory_t*, const clap_host_t* host, const char* id) {
+    if (host == nullptr || id == nullptr || !clap_version_is_compatible(host->clap_version)) {
+        return nullptr;
+    }
+    for (std::uint32_t i = 0; i < kDescriptorCount; ++i) {
+        if (std::strcmp(kDescriptors[i].id, id) != 0) {
+            continue;
+        }
+        auto* p = new Plugin;
+        p->host = host;
+        p->instrument = std::strcmp(id, "org.handuphase.test.synth") == 0;
+        p->clap.desc = &kDescriptors[i];
+        p->clap.plugin_data = p;
+        p->clap.init = &plugin_init;
+        p->clap.destroy = &plugin_destroy;
+        p->clap.activate = &plugin_activate;
+        p->clap.deactivate = &plugin_deactivate;
+        p->clap.start_processing = &plugin_start_processing;
+        p->clap.stop_processing = &plugin_stop_processing;
+        p->clap.reset = &plugin_reset;
+        p->clap.process = &plugin_process;
+        p->clap.get_extension = &plugin_get_extension;
+        p->clap.on_main_thread = &plugin_on_main_thread;
+        return &p->clap;
+    }
+    return nullptr;
+}
+
+const clap_plugin_factory_t kFactory = {&factory_count, &factory_descriptor, &factory_create};
+
+// ---- entry --------------------------------------------------------------------------------------
+
+bool CLAP_ABI entry_init(const char*) {
+#if HP_TEST_VARIANT == HP_VARIANT_HANG
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+#elif HP_TEST_VARIANT == HP_VARIANT_SLOW
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+#elif HP_TEST_VARIANT == HP_VARIANT_INITFAIL
+    return false;
+#elif HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
+    g_description = std::string("dep:") + hp_test_dep_marker();
+    kDescriptors[0].description = g_description.c_str();
+#endif
+#if HP_TEST_VARIANT != HP_VARIANT_INITFAIL && HP_TEST_VARIANT != HP_VARIANT_HANG
+    g_init_count.fetch_add(1);
+    return true;
+#endif
+}
+
+void CLAP_ABI entry_deinit() {
+    g_init_count.fetch_sub(1);
+}
+
+const void* CLAP_ABI entry_get_factory(const char* id) {
+    return std::strcmp(id, CLAP_PLUGIN_FACTORY_ID) == 0 ? &kFactory : nullptr;
+}
+
+} // namespace
+
+#if HP_TEST_VARIANT == HP_VARIANT_BADVERSION
+#define HP_TEST_ENTRY_VERSION {0, 9, 0}
+#else
+#define HP_TEST_ENTRY_VERSION CLAP_VERSION
+#endif
+
+#if defined(HP_TEST_STATIC)
+extern "C" const clap_plugin_entry_t HP_TEST_ENTRY_NAME = {HP_TEST_ENTRY_VERSION, &entry_init, &entry_deinit,
+                                                           &entry_get_factory};
+#else
+extern "C" CLAP_EXPORT const clap_plugin_entry_t clap_entry = {HP_TEST_ENTRY_VERSION, &entry_init, &entry_deinit,
+                                                               &entry_get_factory};
+#endif
