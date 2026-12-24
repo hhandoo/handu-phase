@@ -143,3 +143,34 @@ reports and logs, because they often contain your account name.
 The scripts in `tools/ci` run in CI and can be run locally; see `tools/ci/README.md`. For example,
 the name and personal-path check reads its list of names from a file named by the
 `HP_NAME_DENYLIST` environment variable and is run with `python -I tools/ci/check_names.py`.
+
+## Command-line tools
+
+`hp-render` renders one of the built-in test graphs to a WAV file without any audio device. The
+output is the same, byte for byte, for every block size, number of helper threads and supported
+compiler, and the tool prints its FNV-1a 64-bit hash:
+
+```
+hp-render --list
+hp-render --graph mix --seconds 10 --out mix.wav
+hp-render --graph impulse --frames 4096 --format int16 --out impulse.wav --expect-hash 93a8e2172ed146fe
+```
+
+Formats are `float32` (default), `int16`, `int24` and `int32`; `--rate`, `--channels`, `--block`,
+`--max-block` and `--workers` set the render parameters. The tool writes to a temporary file and
+renames it (`FILE.partial`), and it replaces neither an existing output file nor an existing
+`FILE.partial` unless `--force` is given. Exit codes: 0 on
+success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for any other error.
+
+`hp-timing-harness` (Windows) measures dropouts during live graph edits: it plays digital silence
+through the device manager while publishing graph edits, and fails a run on any late callback,
+missed deadline, discontinuity, underrun or stream loss. Its results count only on the prepared
+reference machine; it has not been run there yet. `--simulate` replaces the device by a timer
+thread to check the harness itself; such runs are not measurements.
+
+## Audio device tests
+
+The Windows platform tests open the default output device in shared mode and play one second of
+digital silence; they skip when there is no output device, as on CI runners. Tests that use
+exclusive mode, which silences every other application on the device, run only when the
+environment variable `HP_ALLOW_EXCLUSIVE_TEST` is set to `1`, and skip otherwise.

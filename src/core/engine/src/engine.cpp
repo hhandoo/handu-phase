@@ -21,7 +21,9 @@ Engine::Engine(const EngineConfig& config)
       plan_(domain_),
       pool_(config.pool),
       xrun_(config.xrun),
-      detector_(config.xrun_detector) {
+      detector_(config.xrun_detector),
+      clock_now_(config.clock_now),
+      clock_context_(config.clock_context) {
     if (!slot_.valid()) {
         // The domain is private to this engine and has many slots, so this cannot happen.
         throw std::logic_error("hp::engine::Engine: no epoch reader slot");
@@ -49,11 +51,25 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
     const rtcheck::ScopedRealtime realtime;
     callbacks_.fetch_add(1, std::memory_order_relaxed);
     if (xrun_ != nullptr) {
+        if (info.stream_restarted) {
+            detector_.reset();
+        }
         detector_.observe(CallbackObservation{info.start_ticks, ctx.sample_time, ctx.frames, ctx.sample_rate,
                                               info.device_discontinuity},
                           *xrun_);
     }
 
+    render(ctx, out, out_channels);
+    if (xrun_ != nullptr && clock_now_ != nullptr && info.budget_ticks != 0 && info.start_ticks != 0) {
+        const std::uint64_t end = clock_now_(clock_context_);
+        const std::uint64_t deadline = info.start_ticks + info.budget_ticks;
+        if (end > deadline) {
+            xrun_->deadline_miss(ctx.sample_time, end - deadline);
+        }
+    }
+}
+
+void Engine::render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept {
     const rt::EpochGuard guard(domain_, slot_);
     RenderPlan* plan = plan_.load();
     const std::size_t total_bytes = sizeof(float) * ctx.frames;
@@ -64,6 +80,7 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
         silent_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    plan_latency_.store(plan->output_latency(), std::memory_order_relaxed);
     version_seen_.store(plan->version(), std::memory_order_relaxed);
 
     std::uint32_t done = 0;

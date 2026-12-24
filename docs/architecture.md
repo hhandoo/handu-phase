@@ -74,6 +74,21 @@ includes in these targets and checks their binary imports.
   non-real-time thread. Nodes are scheduled with dependency counters across worker threads;
   every mix point sums its inputs in a fixed order so that results do not depend on thread
   timing. Block size is a per-call parameter, and event lookup uses absolute sample time.
+  The engine also accounts for over- and underruns (late callback starts, missed deadlines,
+  timeline and device discontinuities), reports latency (device hints, plan latency, user
+  offset), and provides a loopback calibrator that measures the real round trip with short
+  quiet pulses (never above -40 dBFS).
+- **Audio** (`hp_audio`): the device interfaces that every audio back end implements, sample
+  formats and conversion, WAV encoding, and the device manager. The device manager runs on a
+  non-real-time thread: it opens the device, reacts to device events (removal, return, a new
+  default device, a changed sample rate, another application taking the device in exclusive
+  mode), retries with back-off and periodic polling, and falls back from exclusive to shared
+  mode when exclusive mode is refused. It is tested against a scripted back end, without
+  hardware.
+- **Render** (`hp_render`): simple deterministic nodes and offline rendering of a graph to a
+  WAV file, used by `hp-render` and by the bit-exact render tests. Float multiply-add
+  contraction is disabled in every build so that render hashes are the same for every
+  supported compiler.
 - **Model, DSP, file format, plugin interface:** planned libraries with the same no-OS rule.
   The model is persistent and immutable with structural sharing, so the engine compiler and
   autosave can take a snapshot in constant time, and undo is built from command records.
@@ -86,6 +101,15 @@ the update probe. Windows is implemented first; Linux and macOS back ends follow
 events (a device added, removed or changed) are handled on a non-real-time device-manager
 thread. On an audio back-end error the callback outputs silence and raises a flag; the device
 manager reopens the device while the engine keeps its graph and transport.
+
+The Windows audio back end (`src/platform/win`) uses WASAPI in shared and exclusive mode. Both
+modes are event driven, register the render thread with the pro-audio scheduling class, fill the
+device buffer with silence before starting, and negotiate the buffer size (the low-latency shared
+period where the device offers one; the aligned period in exclusive mode). Exclusive mode tries
+32-bit float, 32-bit, 24-bit and 16-bit integer formats in that order. Device notifications and
+stream errors are copied into bounded queues and read by the device manager; the system's
+callback threads never do more than that. Exclusive mode must be enabled explicitly by the
+application; it is never chosen by default.
 
 ### UI layer
 
@@ -167,10 +191,12 @@ counted, never waited on.
 | Path | Contents |
 |---|---|
 | `src/core/` | OS-free core libraries |
+| `src/platform/win/` | Windows back ends (threads, clocks, WASAPI audio) |
+| `src/tools/` | Command-line tools: `hp-render` (offline renderer) and the timing harness |
 | `tests/` | Unit tests (Catch2) |
 | `cmake/` | Build helpers: dependencies, warnings, hardening, sanitizers |
 | `tools/ci/` | Repository checks used by CI |
 | `docs/` | This documentation |
 
-Platform back ends, the UI application, the scanner and the command-line renderer will get their
-own top-level folders under `src/` as they are added.
+The UI application and the scanner will get their own top-level folders under `src/` as they are
+added.
