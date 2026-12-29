@@ -144,6 +144,19 @@ TEST_CASE("period arithmetic for buffer-size negotiation", "[audio][period]") {
     CHECK(choose_exclusive_period(256, 128) == 256);
 }
 
+TEST_CASE("blocks that fill one wake-up's buffer are each due one period after the previous", "[audio][period]") {
+    // After an underrun the back end fills the whole buffer from one wake-up, one period-sized
+    // block at a time; every block is measured from that wake-up, so block n must get n + 1
+    // periods (a single period for every block counts the later ones as deadline misses).
+    constexpr std::uint64_t kPeriod = 53'333;
+    CHECK(block_budget_ticks(kPeriod, 0) == kPeriod);
+    CHECK(block_budget_ticks(kPeriod, 1) == 2 * kPeriod);
+    CHECK(block_budget_ticks(kPeriod, 3) == 4 * kPeriod);
+    CHECK(block_budget_ticks(0, 5) == 0);
+    constexpr std::uint64_t kHuge = std::numeric_limits<std::uint64_t>::max() / 2 + 1;
+    CHECK(block_budget_ticks(kHuge, 1) == std::numeric_limits<std::uint64_t>::max());
+}
+
 TEST_CASE("the WAV encoder writes a canonical file", "[audio][wav]") {
     WavEncoder encoder(WavSpec{48000, 2, SampleFormat::Int16});
     const float l[3] = {0.0f, 0.5f, -1.0f};

@@ -504,7 +504,10 @@ void WasapiStream::render_loop() noexcept {
             fail(hr);
             break;
         }
+        // After an underrun (or a late wake-up) `frames` spans several periods, rendered as several
+        // blocks from this one wake-up: each block is due one period after the previous one.
         std::uint32_t done = 0;
+        std::uint32_t block_index = 0;
         while (done < frames) {
             const std::uint32_t n = std::min(chunk_frames_, frames - done);
             for (float* row : rows_) {
@@ -517,7 +520,7 @@ void WasapiStream::render_loop() noexcept {
             block.stream_frame = stream_frame_;
             block.sample_rate = static_cast<double>(format_.sample_rate);
             block.wake_ticks = wake;
-            block.budget_ticks = budget_ticks_;
+            block.budget_ticks = audio::block_budget_ticks(budget_ticks_, block_index);
             block.first_block = first;
             block.device_underrun = underrun;
             callback_.render(block);
@@ -528,6 +531,7 @@ void WasapiStream::render_loop() noexcept {
                                      format_.device_format, format_.device_channels);
             stream_frame_ += n;
             done += n;
+            ++block_index;
             first = false;
             underrun = false;
             callbacks_.fetch_add(1, std::memory_order_relaxed);
