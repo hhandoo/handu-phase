@@ -5,6 +5,7 @@
 // The crash-consistency test stops a save after every possible number of primitive steps and
 // checks that opening the bundle afterwards always yields the old or the new document.
 
+#include "hp/project/autosave.hpp"
 #include "hp/project/bundle.hpp"
 #include "hp/project/sha256.hpp"
 #include "hp/test/memory_fs.hpp"
@@ -281,6 +282,31 @@ TEST_CASE("a damaged or newer document is never replaced automatically", "[proje
         CHECK_FALSE(restore_document(fs, "project.hdp.json", aside).ok());
         CHECK_FALSE(restore_document(fs, "../elsewhere.json", aside).ok());
     }
+}
+
+TEST_CASE("a project opened read-only is not saved or snapshotted", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    const std::string gen1 = text_of(hp::test::make_generation(1, 2000));
+    DecodeResult d = decode_json(gen1);
+    REQUIRE(d.ok());
+    d.value["schema"] = kSchemaVersion + 1; // newer schema, but readable: opens read-only
+    const std::string newer = canonical_text(d.value);
+    fs.put("project.hdp.json", newer);
+    const OpenResult opened = open_project(fs);
+    REQUIRE(opened.status == OpenStatus::ok);
+    REQUIRE(opened.load.read_only);
+    const auto files_before = fs.files();
+
+    const SaveResult saved = save_project(fs, opened.load.project);
+    CHECK_FALSE(saved.ok());
+    REQUIRE(saved.issue.has_value());
+    CHECK(saved.issue->kind == LoadError::too_new);
+    CHECK(fs.get("project.hdp.json") == newer); // untouched
+    CHECK(fs.files() == files_before);          // no backup taken either
+    std::string snapshot;
+    CHECK_FALSE(write_snapshot(fs, opened.load.project, 3, snapshot).ok());
+    CHECK(fs.files() == files_before);
 }
 
 TEST_CASE("links in the bundle are refused by the bundle layer", "[project][bundle]") {

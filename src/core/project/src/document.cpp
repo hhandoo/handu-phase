@@ -1352,6 +1352,7 @@ void clear_project(Project& p) {
     p.tracks.clear();
     p.ext.clear();
     p.header_ext.clear();
+    p.read_only = defaults.read_only;
 }
 
 LoadResult load_impl(std::string_view text, const LoadOptions& options) {
@@ -1482,6 +1483,7 @@ LoadResult load_impl(std::string_view text, const LoadOptions& options) {
         clear_project(result.project);
         return result;
     }
+    result.project.read_only = result.read_only;
     return result;
 }
 
@@ -1546,6 +1548,14 @@ Json to_json(const Project& p) {
 
 SerializeResult serialize_document(const Project& project, const ProductMaxima& maxima) {
     SerializeResult result;
+    if (project.read_only) {
+        // The document would be written as this build's schema although it holds content of a
+        // newer one: refuse rather than mislabel or lose that content.
+        result.issue = ValidationIssue{LoadError::too_new, "",
+                                       "the project was opened read-only because a newer version wrote it; "
+                                       "this version cannot save it"};
+        return result;
+    }
     if (auto issue = validate_project(project, maxima)) {
         result.issue = std::move(issue);
         return result;

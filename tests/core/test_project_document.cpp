@@ -157,6 +157,14 @@ TEST_CASE("documents from newer versions are refused or opened read-only", "[pro
     CHECK(read_only.read_only);
     CHECK(read_only.document_schema == 2);
     CHECK(read_only.project.ext.contains("x.added.in.schema2"));
+    // A read-only project is never written: it would be labelled with this build's schema.
+    CHECK(read_only.project.read_only);
+    const SerializeResult refused_save = serialize_document(read_only.project);
+    REQUIRE_FALSE(refused_save.ok());
+    CHECK(refused_save.issue->kind == LoadError::too_new);
+    CHECK(refused_save.text.empty());
+    // A document of this build's schema loads writable.
+    CHECK_FALSE(load_edited(base, [](Json&) {}).project.read_only);
 
     LoadOptions strict;
     strict.allow_newer_read_only = false;
