@@ -175,6 +175,7 @@ if(TARGET hp_scanner)
 
     add_executable(hp_scanner_win_tests
         core/support/temp_dir.hpp
+        platform/test_external_clap_win.cpp
         platform/test_scanner_win.cpp)
     target_include_directories(hp_scanner_win_tests PRIVATE core)
     target_link_libraries(hp_scanner_win_tests PRIVATE hp::platform_win hp::plugin_clap hp::core shell32 Catch2::Catch2WithMain)
