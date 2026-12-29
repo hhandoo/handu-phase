@@ -10,8 +10,9 @@ longer fuzz runs):
   access) and stops if any clone is not at its pinned commit or its tree is not clean.
 - **windows** (windows-2025): MSVC debug, MSVC release, MSVC AddressSanitizer and clang-cl
   release builds with tests, followed by the import check (core test binary and `hp-render`
-  against the run-time allow-list, platform test binary against the platform allow-list) and the
-  hardening check on both test binaries, `hp-render` and `hp-timing-harness`. AddressSanitizer
+  against the run-time allow-list, the platform and project file-system test binaries against
+  the platform allow-list) and the hardening check on the test binaries, `hp-render` and
+  `hp-timing-harness`. AddressSanitizer
   builds do not set `/DEPENDENTLOADFLAG`, so the hardening check skips only that flag for them.
 - **linux** (ubuntu-24.04): GCC release, Clang with AddressSanitizer and
   UndefinedBehaviorSanitizer, and Clang with ThreadSanitizer, through the CMake workflow presets,

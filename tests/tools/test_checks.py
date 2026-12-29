@@ -571,7 +571,10 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         self.assertFalse(allowed("ole32.dll", osfree.PE_ALLOWED))
         self.assertTrue(allowed("ole32.dll", osfree.PE_PLATFORM_ALLOWED))
         self.assertTrue(allowed("OLE32.dll", osfree.PE_PLATFORM_ALLOWED))
-        for name in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "avrt2.dll", "ole32x.dll"):
+        self.assertFalse(allowed("bcrypt.dll", osfree.PE_ALLOWED))
+        self.assertTrue(allowed("bcrypt.dll", osfree.PE_PLATFORM_ALLOWED))
+        for name in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "avrt2.dll", "ole32x.dll",
+                     "bcryptprimitives.dll", "ncrypt.dll"):
             self.assertFalse(allowed(name, osfree.PE_PLATFORM_ALLOWED), name)
         # The platform list extends the run-time list; it never drops an entry.
         for pattern in osfree.PE_ALLOWED:

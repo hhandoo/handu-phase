@@ -21,10 +21,10 @@
    The run-time allow-lists hold the C and C++ run-time libraries only (and the sanitizer run-time
    DLL on Windows); libgcc_s is accepted on Linux. The platform allow-lists add only libraries
    the platform layer links today (on Windows: AVRT for MMCSS, OLE32 for the COM calls of the
-   WASAPI back end); a new operating-system library is added there in the same reviewed change
-   that links it. If no tool can read a binary, or the
-   tool output lists no imported library at all, the check fails with exit code 2 rather than
-   passing silently.
+   WASAPI back end, BCRYPT for the random temporary names of the project file-system layer); a
+   new operating-system library is added there in the same reviewed change that links it. If no
+   tool can read a binary, or the tool output lists no imported library at all, the check fails
+   with exit code 2 rather than passing silently.
 
 Exit codes: 0 no findings, 1 findings, 2 usage or configuration error (including a missing tool).
 
@@ -113,9 +113,10 @@ PE_PLATFORM_ALLOWED = PE_ALLOWED + [
     re.compile(p, re.IGNORECASE) for p in (
         r"avrt\.dll",                           # MMCSS thread registration (src/platform/win)
         r"ole32\.dll",                          # COM for the WASAPI back end (src/platform/win)
+        r"bcrypt\.dll",                         # BCryptGenRandom, project file system (src/platform/win)
     )
 ]
-ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # no Linux platform layer yet
+ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # the POSIX layer needs only the C and C++ run-time
 
 ALLOW_LISTS = {
     ("core", "pe"): (PE_ALLOWED, "PE run-time"),
