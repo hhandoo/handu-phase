@@ -350,6 +350,10 @@ add_test(NAME tools.hp-render.refuses-partial-overwrite
 set_tests_properties(tools.hp-render.refuses-partial-overwrite PROPERTIES
     FIXTURES_REQUIRED hp_render_partial
     WILL_FAIL TRUE)
+add_test(NAME tools.hp-render.output-files
+    COMMAND ${CMAKE_COMMAND} "-DHP_RENDER=$<TARGET_FILE:hp_render_cli>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hp_render_output"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/hp_render_output.cmake")
 add_test(NAME tools.hp-render.usage-error COMMAND hp_render_cli --graph mix)
 set_tests_properties(tools.hp-render.usage-error PROPERTIES WILL_FAIL TRUE)
 

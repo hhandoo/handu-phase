@@ -17,11 +17,12 @@
 #include "hp/audio/wav.hpp"
 #include "hp/render/offline.hpp"
 
+#include <cerrno>
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -240,37 +241,76 @@ std::string parse(int argc, char** argv, Options& o) {
     return {};
 }
 
+/// Creates `path` for writing only if nothing of that name exists (exclusive creation), so that
+/// an existing file, or a link planted under that name, is never truncated or written through.
+/// `existed` tells whether the name was taken.
+std::FILE* create_new(const std::filesystem::path& path, bool& existed) {
+    std::FILE* file = nullptr;
+#if defined(_WIN32)
+    const errno_t error = _wfopen_s(&file, path.c_str(), L"wbx");
+    existed = error == EEXIST;
+    return error == 0 ? file : nullptr;
+#else
+    file = std::fopen(path.c_str(), "wbx");
+    existed = file == nullptr && errno == EEXIST;
+    return file;
+#endif
+}
+
+/// AtomicFile-style output: the bytes go to a newly created FILE.partial, which then becomes FILE
+/// in one step. With `force` it replaces FILE (rename); without, it is linked in under the name
+/// FILE, which fails if FILE exists, so an existing file is never replaced even if it appears
+/// while the tool runs. File systems without hard links reserve the name by creating an empty
+/// FILE exclusively first, then rename over that file.
 bool write_file(const std::filesystem::path& path, const std::vector<std::byte>& bytes, bool force, std::string& error) {
     std::error_code ec;
-    if (!force && std::filesystem::exists(path, ec)) {
-        error = "output file exists (use --force to replace it)";
-        return false;
-    }
     std::filesystem::path partial = path;
     partial += ".partial";
-    // The temporary file is replaced too, so it gets the same protection as the output.
-    if (!force && std::filesystem::exists(partial, ec)) {
-        error = "temporary file FILE.partial exists (use --force to replace it)";
+    // The temporary file is replaced too, so it gets the same protection as the output. With
+    // --force a leftover is removed and a new file created in its place, never written through.
+    if (force) {
+        std::filesystem::remove(partial, ec);
+    }
+    bool existed = false;
+    std::FILE* file = create_new(partial, existed);
+    if (file == nullptr) {
+        error = existed ? "temporary file FILE.partial exists (use --force to replace it)"
+                        : "cannot create the output file";
         return false;
     }
-    {
-        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            error = "cannot create the output file";
-            return false;
-        }
-        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        file.flush();
-        if (!file) {
-            error = "cannot write the output file";
-            file.close();
+    const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    const bool closed = std::fclose(file) == 0;
+    if (!written || !closed) {
+        error = "cannot write the output file";
+        std::filesystem::remove(partial, ec);
+        return false;
+    }
+    if (force) {
+        std::filesystem::rename(partial, path, ec);
+    } else {
+        std::filesystem::create_hard_link(partial, path, ec);
+        if (!ec) {
             std::filesystem::remove(partial, ec);
-            return false;
+            return true; // FILE is complete; at worst FILE.partial is left behind
+        }
+        if (ec != std::errc::file_exists) {
+            // No hard links here: reserve the name, then replace the empty file just created.
+            std::FILE* placeholder = create_new(path, existed);
+            if (placeholder != nullptr) {
+                std::fclose(placeholder);
+                std::filesystem::rename(partial, path, ec);
+                if (ec) {
+                    std::error_code ignored;
+                    std::filesystem::remove(path, ignored);
+                }
+            } else if (existed) {
+                ec = std::make_error_code(std::errc::file_exists);
+            }
         }
     }
-    std::filesystem::rename(partial, path, ec);
     if (ec) {
-        error = "cannot move the output file into place";
+        error = ec == std::errc::file_exists ? "output file exists (use --force to replace it)"
+                                             : "cannot move the output file into place";
         std::filesystem::remove(partial, ec);
         return false;
     }
