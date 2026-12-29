@@ -9,7 +9,7 @@
 
 Deployment:
  1. `cmake --install BUILD --component runtime` into PACKAGE (and the same for every
-    --extra-build, used by the dry run for the Qt stand-in while the UI is not in the build);
+    --extra-build, used by the dry run for the Qt stand-in when a build has no UI);
  2. if an installed program imports Qt, windeployqt with the explicit options of
     deploy-allowlist.json (no translations, no software OpenGL, no shader compilers, no compiler
     run-time installer, no debugging, TLS, network-information or generic plugins);
