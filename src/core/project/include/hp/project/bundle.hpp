@@ -161,6 +161,9 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options = {});
 /// Replaces the document with `candidate` (a bundle path from OpenResult::candidates, or any
 /// loadable document in the bundle) after renaming the current document, if any, to
 /// "project.hdp.json.damaged-<n>". `aside` receives that name. The candidate must load.
+/// The candidate is first put in a complete temporary document next to the document, so a
+/// crash at any point leaves either the old document, or the candidate as the document, or no
+/// document but that temporary file, which open_project() restores (or lists) as usual.
 FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string& aside,
                           const LoadOptions& load = {});
 

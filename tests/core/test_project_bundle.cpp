@@ -412,6 +412,66 @@ TEST_CASE("a project opened read-only is not saved or snapshotted", "[project][b
     CHECK(fs.files() == files_before);
 }
 
+TEST_CASE("a crash at any step of a restore leaves a recoverable bundle", "[project][bundle][crash]") {
+    const std::string damaged = "{\"format\": \"handuphase.project\", \"schema\": 1, oops";
+    const std::string chosen = text_of(hp::test::make_generation(5, 3000));
+    // Candidates that open_project() would not find by itself (a snapshot, with no backup at
+    // all), one it would (a backup), and a complete temporary document.
+    const std::string temp_candidate = temp_name_for("project.hdp.json", 0x42);
+    for (const std::string candidate :
+         {std::string("snapshots/autosave-000001.hdp.json"), std::string("backups/project-000003.hdp.json"),
+          temp_candidate}) {
+        MemoryFs base;
+        REQUIRE(create_layout(base).ok());
+        base.put("project.hdp.json", damaged);
+        base.put(candidate, chosen);
+        std::size_t crashes = 0;
+        for (std::int64_t k = 0;; ++k) {
+            MemoryFs fs;
+            fs.assign_from(base);
+            fs.crash_after(k);
+            std::string aside;
+            const FsStatus st = restore_document(fs, candidate, aside);
+            INFO(candidate << ", crash after " << k << " steps");
+            if (!fs.crashed()) {
+                REQUIRE(st.ok());
+                CHECK(aside == "project.hdp.json.damaged-1");
+                CHECK(fs.get(aside) == damaged);
+                CHECK(fs.get("project.hdp.json") == chosen);
+                break;
+            }
+            ++crashes;
+            fs.restart();
+            // The damaged document is never lost.
+            CHECK((fs.get("project.hdp.json") == damaged || fs.get("project.hdp.json.damaged-1") == damaged));
+            const OpenResult r = open_locked(fs);
+            INFO(open_status_name(r.status));
+            if (r.usable()) {
+                CHECK(fs.get("project.hdp.json") == chosen);
+            } else {
+                // Nothing was lost: the document is still the damaged one, the user is asked
+                // again, and the choice is still there (as a listed candidate, or where it was).
+                REQUIRE(r.status == OpenStatus::needs_decision);
+                CHECK(fs.get("project.hdp.json") == damaged);
+                std::string retry = candidate;
+                for (const std::string& c : r.candidates) {
+                    if (fs.get(c) == chosen) {
+                        retry = c;
+                        break;
+                    }
+                }
+                REQUIRE(fs.get(retry) == chosen);
+                std::string again;
+                REQUIRE(restore_document(fs, retry, again).ok());
+                CHECK(fs.get("project.hdp.json") == chosen);
+                CHECK(open_locked(fs).status == OpenStatus::ok);
+            }
+            REQUIRE(k < 100);
+        }
+        CHECK(crashes >= 1);
+    }
+}
+
 TEST_CASE("links in the bundle are refused by the bundle layer", "[project][bundle]") {
     MemoryFs fs;
     REQUIRE(create_layout(fs).ok());

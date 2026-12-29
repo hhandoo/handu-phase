@@ -479,29 +479,55 @@ FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std
     }
     DirEntry e;
     st = fs.stat(layout::document, e);
-    if (st.ok()) {
-        for (std::uint64_t n = 1;; ++n) {
-            std::string name(layout::document);
-            name += layout::damaged_infix;
-            name += std::to_string(n);
-            DirEntry probe;
-            const FsStatus pst = fs.stat(name, probe);
-            if (pst.error == FsError::not_found) {
-                st = fs.rename(layout::document, name, /*replace=*/false);
-                if (!st.ok()) {
-                    return st;
-                }
-                aside = name;
-                break;
-            }
-            if (!pst.ok()) {
-                return pst;
-            }
-        }
-    } else if (st.error != FsError::not_found) {
+    if (st.error == FsError::not_found) {
+        return fs.write_atomic(layout::document, text);
+    }
+    if (!st.ok()) {
         return st;
     }
-    return fs.write_atomic(layout::document, text);
+    // The document exists and is moved aside, which leaves a moment without a document. A
+    // complete temporary document holding the candidate exists before that moment, so a crash
+    // in it leaves what open_project() recovers by itself (or lists as a candidate again):
+    //   1. the candidate as a complete temporary document (a root temporary is used as it is);
+    //   2. the document renamed to project.hdp.json.damaged-<n>;
+    //   3. the temporary document renamed to project.hdp.json.
+    std::string temp;
+    if (candidate.find('/') == std::string_view::npos && is_temp_name_for(candidate, layout::document)) {
+        temp = std::string(candidate);
+    } else {
+        const std::string digest = sha256_hex(text);
+        std::uint64_t bits = 0;
+        (void)std::from_chars(digest.data(), digest.data() + 16, bits, 16);
+        for (std::uint64_t attempt = 0;; ++attempt) {
+            temp = temp_name_for(layout::document, bits ^ attempt);
+            st = fs.create_exclusive(temp, text);
+            if (st.ok()) {
+                break;
+            }
+            if (st.error != FsError::exists || attempt == 64) {
+                return st;
+            }
+        }
+    }
+    for (std::uint64_t n = 1;; ++n) {
+        std::string name(layout::document);
+        name += layout::damaged_infix;
+        name += std::to_string(n);
+        DirEntry probe;
+        const FsStatus pst = fs.stat(name, probe);
+        if (pst.error == FsError::not_found) {
+            st = fs.rename(layout::document, name, /*replace=*/false);
+            if (!st.ok()) {
+                return st;
+            }
+            aside = name;
+            break;
+        }
+        if (!pst.ok()) {
+            return pst;
+        }
+    }
+    return fs.rename(temp, layout::document, /*replace=*/false);
 }
 
 FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string& holder) {

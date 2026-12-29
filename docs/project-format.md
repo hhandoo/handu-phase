@@ -155,7 +155,9 @@ save in another session, and the open reports `lock_not_held` and changes nothin
 3. A document this build cannot read because it is newer is left untouched.
 4. A damaged document, or several complete temporary documents, are never replaced
    automatically: the caller asks the user, and `restore_document()` moves the damaged document
-   aside as `project.hdp.json.damaged-N` before restoring the chosen candidate.
+   aside as `project.hdp.json.damaged-N` before restoring the chosen candidate. It first puts the
+   candidate in a complete temporary document, so a crash while the document is aside leaves
+   that file for step 2 (or, if several exist, for the user to choose again).
 
 Autosave writes numbered snapshots from a background thread (`AutosaveWriter`, newest request
 wins) on a schedule that waits for unsaved changes (`AutosaveSchedule`). After a crash,
