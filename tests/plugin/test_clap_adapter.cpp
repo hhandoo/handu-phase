@@ -719,7 +719,14 @@ TEST_CASE("the host carries out a CLAP plugin's requests while the engine render
         SECTION("state, parameter and callback requests from the audio thread") {
             const unsigned callbacks = hp_test_requests_count(requests::kCallbacks);
             hp_test_requests_send_from_process(requests::kCallback | requests::kStateDirty | requests::kParamsRescan);
-            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] { return listener.dirty == 1; }));
+            // The plugin sets the three flags one after another on the audio thread, so one tick
+            // may see some of them and the next tick the rest.
+            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] {
+                return listener.dirty == 1 && listener.params_changed == 1 &&
+                       hp_test_requests_count(requests::kCallbacks) == callbacks + 1;
+            }));
+            (void)host.tick();
+            CHECK(listener.dirty == 1); // each request is carried out once
             CHECK(listener.params_changed == 1);
             CHECK(hp_test_requests_count(requests::kCallbacks) == callbacks + 1);
         }
