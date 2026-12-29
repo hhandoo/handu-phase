@@ -65,6 +65,7 @@ bool GraphController::add_node(NodeId id, std::shared_ptr<Node> node, std::strin
     entry.name = std::move(name);
     entry.domain = domain;
     entries_.push_back(std::move(entry));
+    recompile_ = true;
     return true;
 }
 
@@ -75,11 +76,14 @@ bool GraphController::remove_node(NodeId id) {
     }
     entries_.erase(it);
     std::erase_if(edges_, [id](const std::pair<NodeId, NodeId>& e) { return e.first == id || e.second == id; });
+    std::erase(rejoined_, id);
+    recompile_ = true;
     return true;
 }
 
 void GraphController::connect(NodeId from, NodeId to) {
     edges_.emplace_back(from, to);
+    recompile_ = true;
 }
 
 bool GraphController::disconnect(NodeId from, NodeId to) {
@@ -88,6 +92,7 @@ bool GraphController::disconnect(NodeId from, NodeId to) {
         return false;
     }
     edges_.erase(it);
+    recompile_ = true;
     return true;
 }
 
@@ -99,7 +104,7 @@ CommitStatus GraphController::commit() {
     graph.version = version_ + 1;
     graph.nodes.reserve(entries_.size());
     for (Entry& e : entries_) {
-        if (e.phase == Phase::Live) {
+        if (e.phase != Phase::Detaching) {
             if (e.lease == nullptr) {
                 e.lease = make_lease(e.node);
             }
@@ -117,10 +122,18 @@ CommitStatus GraphController::commit() {
     engine_.publish(std::move(compiled.plan));
     version_ = graph.version;
     for (Entry& e : entries_) {
-        if (e.phase == Phase::Live) {
-            e.published = e.lease;
-        } else {
+        if (e.phase == Phase::Detaching) {
             e.stand_in_published = true;
+            continue;
+        }
+        e.published = e.lease;
+        if (e.phase == Phase::Rejoining) {
+            // The node is back in the plan: its restart is finished.
+            e.phase = Phase::Live;
+            e.stand_in.reset();
+            e.stand_in_published = false;
+            rejoined_.push_back(e.id);
+            ++restarts_completed_;
         }
     }
     recompile_ = false;
@@ -133,6 +146,12 @@ bool GraphController::request_restart(NodeId id) {
         return false;
     }
     if (e->phase == Phase::Detaching) {
+        return true;
+    }
+    if (e->phase == Phase::Rejoining) {
+        // Prepared again but not back in a plan yet (no plan holds it): prepare it once more, as
+        // part of the same restart.
+        e->node->prepare(format_.sample_rate, format_.max_block, format_.channels);
         return true;
     }
     if (!in_a_plan(*e)) {
@@ -158,7 +177,7 @@ GraphTick GraphController::tick() {
 
     bool needs_commit = recompile_;
     for (const Entry& e : entries_) {
-        if (e.phase == Phase::Detaching && !e.stand_in_published) {
+        if ((e.phase == Phase::Detaching && !e.stand_in_published) || e.phase == Phase::Rejoining) {
             needs_commit = true;
         }
     }
@@ -179,28 +198,27 @@ GraphTick GraphController::tick() {
             continue;
         }
         e.node->prepare(format_.sample_rate, format_.max_block, format_.channels);
-        e.phase = Phase::Live;
-        e.stand_in.reset();
-        e.stand_in_published = false;
-        result.restarted.push_back(e.id);
-        ++restarts_completed_;
+        // Finished by the commit that puts the node back; the stand-in plays until then.
+        e.phase = Phase::Rejoining;
         swapped = true;
     }
     if (swapped) {
         result.commit = commit();
         result.published = result.published || static_cast<bool>(result.commit);
     }
+    result.restarted.insert(result.restarted.end(), rejoined_.begin(), rejoined_.end());
+    rejoined_.clear();
     return result;
 }
 
 bool GraphController::restart_pending(NodeId id) const noexcept {
     const Entry* e = find(id);
-    return e != nullptr && e->phase == Phase::Detaching;
+    return e != nullptr && e->phase != Phase::Live;
 }
 
 std::size_t GraphController::restarts_pending() const noexcept {
     return static_cast<std::size_t>(
-        std::count_if(entries_.begin(), entries_.end(), [](const Entry& e) { return e.phase == Phase::Detaching; }));
+        std::count_if(entries_.begin(), entries_.end(), [](const Entry& e) { return e.phase != Phase::Live; }));
 }
 
 std::shared_ptr<Node> GraphController::node(NodeId id) const noexcept {

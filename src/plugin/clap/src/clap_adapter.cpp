@@ -197,10 +197,14 @@ clap_sectime to_sectime(double seconds) noexcept {
 ///
 /// A voice is tracked from its note-on until the plugin ends it (NOTE_END) or the host chokes it.
 /// A plugin that never sends NOTE_END would fill the table, so a full table makes room by
-/// forgetting the oldest released voice, or else the oldest voice.
+/// forgetting the oldest released voice, or else the oldest voice. The last kRetiredCapacity
+/// voices forgotten that way (or choked) are still known by id, so the NOTE_END a plugin sends
+/// for them is translated too. A NOTE_END with a generated id that is not known any more goes
+/// back with id -1, never with an id the host made up.
 class NoteTracker {
 public:
     static constexpr std::size_t kCapacity = 256;
+    static constexpr std::size_t kRetiredCapacity = 64;
     static constexpr std::int32_t kFirstGeneratedId = 0x4000'0000;
 
     struct Voice {
@@ -213,7 +217,12 @@ public:
         std::uint64_t age = 0;
     };
 
-    void clear() noexcept { count_ = 0; }
+    void clear() noexcept {
+        count_ = 0;
+        for (Voice& v : retired_) {
+            v.clap_id = -1;
+        }
+    }
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
     /// A note-on with concrete port, channel and key. Returns the id to send to the plugin.
@@ -232,7 +241,7 @@ public:
             id = generate();
         }
         if (count_ == kCapacity) {
-            erase(eviction_candidate());
+            retire(eviction_candidate());
         }
         Voice& v = voices_[count_++];
         v.clap_id = id;
@@ -263,7 +272,7 @@ public:
                 v.released = true;
             }
             if (event.type == plugin::EventType::NoteChoke) {
-                erase(i);
+                retire(i);
             } else {
                 ++i;
             }
@@ -295,6 +304,14 @@ public:
             }
         }
         if (best == count_) {
+            // A voice the host forgot (choked or evicted) that the plugin is ending now.
+            for (Voice& v : retired_) {
+                if (clap_id >= 0 && v.clap_id == clap_id) {
+                    out = v;
+                    v.clap_id = -1;
+                    return true;
+                }
+            }
             return false;
         }
         out = voices_[best];
@@ -337,8 +354,16 @@ private:
     }
 
     void erase(std::size_t index) noexcept { voices_[index] = voices_[--count_]; }
+    /// Forgets a voice the plugin has not ended yet, keeping its id for a later NOTE_END.
+    void retire(std::size_t index) noexcept {
+        retired_[retired_next_] = voices_[index];
+        retired_next_ = (retired_next_ + 1) % kRetiredCapacity;
+        erase(index);
+    }
 
     std::array<Voice, kCapacity> voices_{};
+    std::array<Voice, kRetiredCapacity> retired_{}; // clap_id -1: free
+    std::size_t retired_next_ = 0;
     std::size_t count_ = 0;
     std::int32_t next_ = kFirstGeneratedId;
     std::uint64_t clock_ = 0;
@@ -649,8 +674,10 @@ public:
             }
         }
         // Restarting means stopping the audio thread's processing first, which only the host
-        // can do. A request made while inactive is satisfied by the next activate().
-        if (restart_requested_.exchange(false, std::memory_order_acq_rel) && active_) {
+        // can do. An inactive plugin is reported too: its activation failed or has not happened,
+        // and the host's restart is the activation it asks for (activate() clears the request,
+        // so one still pending when the host activates the plugin is not reported again).
+        if (restart_requested_.exchange(false, std::memory_order_acq_rel)) {
             requests |= plugin::kHostRequestRestart;
         }
         if (process_requested_.exchange(false, std::memory_order_acq_rel)) {
@@ -961,14 +988,19 @@ private:
             out.key = n->key;
             out.value = std::isfinite(n->velocity) ? n->velocity : 0.0;
             NoteTracker::Voice voice;
-            if (event->type == CLAP_EVENT_NOTE_END &&
-                instance->notes_.note_end(n->note_id, n->port_index, n->channel, n->key, voice)) {
-                // Report the voice the way the source addressed it: its own id (or none) and the
-                // concrete port, channel and key.
-                out.note_id = voice.source_id;
-                out.port = voice.port;
-                out.channel = voice.channel;
-                out.key = voice.key;
+            if (event->type == CLAP_EVENT_NOTE_END) {
+                if (instance->notes_.note_end(n->note_id, n->port_index, n->channel, n->key, voice)) {
+                    // Report the voice the way the source addressed it: its own id (or none) and
+                    // the concrete port, channel and key.
+                    out.note_id = voice.source_id;
+                    out.port = voice.port;
+                    out.channel = voice.channel;
+                    out.key = voice.key;
+                } else if (n->note_id >= NoteTracker::kFirstGeneratedId) {
+                    // Possibly an id made up here for a voice no longer known: the source never
+                    // saw it, so the voice goes back addressed by port, channel and key only.
+                    out.note_id = -1;
+                }
             }
         } else if (event->type == CLAP_EVENT_MIDI && event->size >= sizeof(clap_event_midi_t)) {
             const auto* m = reinterpret_cast<const clap_event_midi_t*>(event);

@@ -568,9 +568,12 @@ TEST_CASE("host requests are handled on the main thread and reported to the host
         CHECK(hp_test_requests_count(requests::kFlushes) == before);
         instance->deactivate();
     }
-    SECTION("a restart is reported while active, and an activation satisfies it") {
+    SECTION("a restart is reported, and an activation satisfies it") {
+        // Inactive too: the host's restart is the activation the plugin asks for (an inactive
+        // plugin in a host is one whose activation failed, and nothing else would retry it).
         hp_test_requests_send(requests::kRestart);
-        CHECK(instance->main_thread_tick() == 0); // inactive: the next activate() is the restart
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestRestart);
+        CHECK(instance->main_thread_tick() == 0);
 
         REQUIRE(instance->activate(48000.0, 1, 64));
         CHECK(instance->latency() == 0);
@@ -886,6 +889,26 @@ TEST_CASE("note-ons without an id get a concrete one that note-offs and note end
         CHECK(out[0].key == 64);
         CHECK(out[1].note_id == 5);
         CHECK(out[1].key == 65);
+    }
+    SECTION("a note end for a voice the host choked is still translated back") {
+        plugin::Event choke = plugin::Event::note_off(1, 60);
+        choke.type = plugin::EventType::NoteChoke;
+        // The test synth ignores the choke and ends its voice at the following off, which the
+        // tracker no longer matches (passed on as is), with the id generated for the note-on.
+        const auto out = notes::run(*synth, {{plugin::Event::note_on(0, 60, 0.5), choke}, {plugin::Event::note_off(2, 60)}});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 3);
+        CHECK(seen[0].note_id >= 0);
+        CHECK(seen[1].type == CLAP_EVENT_NOTE_CHOKE);
+        CHECK(seen[1].note_id == seen[0].note_id);
+        CHECK(seen[2].type == CLAP_EVENT_NOTE_OFF);
+        CHECK(seen[2].note_id == -1);
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].type == plugin::EventType::NoteEnd);
+        CHECK(out[0].note_id == -1); // the source gave no id; never the generated one
+        CHECK(out[0].port == 0);
+        CHECK(out[0].channel == 0);
+        CHECK(out[0].key == 60);
     }
     SECTION("an off that matches no tracked voice is passed on unchanged") {
         (void)notes::run(*synth, {{plugin::Event::note_off(0, -1, 0.0, 9)}});

@@ -149,8 +149,10 @@ use the same interface.
   and the main loop's `PluginHost::tick()` carries them out. A restart goes through the
   engine's `GraphController`: a silent stand-in with the same connections and latency is
   published in the plugin's place, and once no plan the audio thread could still be using holds
-  the plugin, it is deactivated and activated again on the main thread and published back. The
-  audio thread never waits for any of this. A latency change compiles a new plan with new delay
+  the plugin, it is deactivated and activated again on the main thread and published back. If
+  the plan that brings it back does not compile, the stand-in keeps playing and every tick tries
+  again; the restart is reported only once the plugin is back. The audio thread never waits for
+  any of this. A latency change compiles a new plan with new delay
   compensation, a parameter rescan reads the parameter list again, and a "state changed" request
   is passed to a listener that the project layer implements to mark the document as changed.
 - **Note ids.** Every note-on reaches a CLAP plugin with a concrete note id (one is generated

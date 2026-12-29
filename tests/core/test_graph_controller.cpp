@@ -295,6 +295,95 @@ TEST_CASE("a restart finishes in one tick when no callback is running", "[engine
     CHECK_FALSE(graph.request_restart(99));
 }
 
+TEST_CASE("a restart whose plan with the node back fails to compile stays pending", "[engine][graph]") {
+    engine::PlanOptions options;
+    options.max_compensation_samples = 100;
+    engine::Engine eng;
+    GraphController graph(eng, test_format(), options);
+    auto dry = std::make_shared<PreparedNode>();
+    auto wet = std::make_shared<PreparedNode>();
+    REQUIRE(graph.add_node(1, dry, "dry"));
+    REQUIRE(graph.add_node(2, wet, "wet"));
+    REQUIRE(graph.add_node(3, std::make_shared<test::Mixer>(), "bus"));
+    graph.connect(1, 3);
+    graph.connect(2, 3);
+    graph.set_output(3);
+    REQUIRE(graph.commit());
+    const std::uint64_t version = graph.version();
+
+    REQUIRE(graph.request_restart(2));
+    wet->latency = 500; // what the node reports once prepared again: too much to compensate
+    engine::GraphTick tick = graph.tick();
+    CHECK(tick.restarted.empty());
+    CHECK(tick.commit.error == engine::CompileError::LatencyTooLarge);
+    CHECK(graph.version() == version + 1); // the stand-in plan only
+    CHECK(graph.restart_pending(2));
+    CHECK(graph.restarts_pending() == 1);
+    CHECK(wet->prepares == 2);
+
+    // Tried again on every tick, without preparing the node again; the stand-in keeps playing.
+    tick = graph.tick();
+    CHECK(tick.restarted.empty());
+    CHECK_FALSE(tick.published);
+    CHECK(graph.restart_pending(2));
+    CHECK(wet->prepares == 2);
+    std::vector<float> left(kBlock);
+    std::vector<float> right(kBlock);
+    float* out[] = {left.data(), right.data()};
+    eng.process(engine::BlockContext{kBlock, 0, 48000.0}, out, kChannels);
+    CHECK(left[0] == 1.0f); // dry only: the stand-in is silent
+
+    // A further request while it waits to rejoin is part of the same restart.
+    REQUIRE(graph.request_restart(2));
+    CHECK(wet->prepares == 3);
+
+    wet->latency = 50;
+    tick = graph.tick();
+    CHECK(tick.published);
+    CHECK(tick.restarted == std::vector<NodeId>{2});
+    CHECK_FALSE(graph.restart_pending(2));
+    CHECK(graph.restarts_completed() == 1);
+    CHECK(graph.version() == version + 2);
+    eng.process(engine::BlockContext{kBlock, kBlock, 48000.0}, out, kChannels);
+    CHECK(eng.plan_latency_seen() == 50);
+    CHECK(wet->prepares == 3);
+}
+
+TEST_CASE("edits reach the audio thread at the next tick", "[engine][graph]") {
+    engine::Engine eng;
+    GraphController graph(eng, test_format());
+    auto first = std::make_shared<PreparedNode>();
+    auto second = std::make_shared<PreparedNode>();
+    REQUIRE(graph.add_node(1, first, "first"));
+    REQUIRE(graph.add_node(2, second, "second"));
+    REQUIRE(graph.add_node(3, std::make_shared<test::Mixer>(), "bus"));
+    graph.connect(1, 3);
+    graph.set_output(3);
+    engine::GraphTick tick = graph.tick();
+    CHECK(tick.published);
+    const std::uint64_t version = graph.version();
+    CHECK_FALSE(graph.tick().published); // nothing changed
+
+    graph.connect(2, 3);
+    CHECK(graph.tick().published);
+    CHECK(graph.version() == version + 1);
+    // A removed node leaves the live plan at the next tick; once that frees the old plan, the
+    // controller and the plans hold no reference to it.
+    CHECK(graph.remove_node(2));
+    tick = graph.tick();
+    CHECK(tick.published);
+    (void)graph.tick();
+    CHECK(second.use_count() == 1);
+    CHECK(graph.disconnect(1, 3));
+    CHECK(graph.tick().published);
+    // A failed compile is reported once, not retried on every tick.
+    graph.connect(1, 3);
+    graph.connect(3, 1);
+    tick = graph.tick();
+    CHECK_FALSE(tick.commit);
+    CHECK_FALSE(graph.tick().published);
+}
+
 TEST_CASE("a recompile picks up a changed latency for delay compensation", "[engine][graph]") {
     engine::Engine eng;
     GraphController graph(eng, test_format());

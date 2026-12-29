@@ -13,7 +13,10 @@
 //              calls Node::prepare() on it (for a plugin: deactivate and activate again) and
 //              publishes a plan with the node back in place. The restart therefore takes at least
 //              one audio callback after the stand-in plan was published (none if no callback is
-//              running), and the main thread never blocks for it.
+//              running), and the main thread never blocks for it. It finishes (tick() reports it
+//              and restart_pending() turns false) only once the plan with the node back is
+//              published; while that plan fails to compile, the stand-in keeps playing and every
+//              tick() tries again.
 //   recompile  request_recompile() compiles a new plan on the next tick(), for example after a
 //              node's latency changed; latency compensation is computed again from
 //              Node::latency_samples().
@@ -77,6 +80,7 @@ public:
     [[nodiscard]] const GraphFormat& format() const noexcept { return format_; }
 
     // ---- editing; changes reach the audio thread at the next commit() or tick() ----
+    // (each edit asks the next tick() for a commit; call commit() to publish a batch at once)
 
     /// Prepares `node` for the controller's format and adds it. Returns false (and adds nothing)
     /// for a null node or an id that is already used.
@@ -86,11 +90,15 @@ public:
     void connect(NodeId from, NodeId to);
     /// Removes the edge from -> to; returns false if there is none.
     bool disconnect(NodeId from, NodeId to);
-    void set_output(NodeId id) noexcept { output_ = id; }
+    void set_output(NodeId id) noexcept {
+        output_ = id;
+        recompile_ = true;
+    }
 
     /// Compiles the current description and publishes it. On failure nothing is published and
     /// the previous plan keeps playing. Nodes that are being restarted are represented by their
-    /// stand-ins.
+    /// stand-ins; a restarted node that is prepared again and waiting to rejoin is put back, and
+    /// its restart finishes (it is reported by the next tick()) only when this plan is published.
     CommitStatus commit();
 
     // ---- host requests ----
@@ -119,6 +127,7 @@ private:
     enum class Phase : std::uint8_t {
         Live,      // the node itself is in the description
         Detaching, // a stand-in replaces it; waiting for every plan holding the node to be freed
+        Rejoining, // prepared again; the stand-in plays until a plan with the node is published
     };
 
     struct Entry {
@@ -145,6 +154,7 @@ private:
     NodeId output_ = 0;
     std::uint64_t version_ = 0;
     std::uint64_t restarts_completed_ = 0;
+    std::vector<NodeId> rejoined_; // restarts finished by commit(), reported by the next tick()
     bool recompile_ = false;
 };
 
