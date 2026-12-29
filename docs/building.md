@@ -226,6 +226,16 @@ cmake --build out/build/ui --target handuphase hp_ui_tests
 ctest --test-dir out/build/ui -L ui
 ```
 
+The CI job `windows-ui` installs Qt with `tools/ci/fetch_qt.py`, which downloads only the qtbase
+and qtdeclarative archives and the licence texts of their source tarballs, each pinned by SHA-256
+in `tools/ci/qt-6.12.1-msvc2022_64.json`, and needs the 7z program of 7-Zip. The same script gives
+a minimal local Qt (about 330 MB of downloads); use `<Qt>/6.12.1/msvc2022_64` as
+`CMAKE_PREFIX_PATH`:
+
+```
+python -I tools/ci/fetch_qt.py --manifest tools/ci/qt-6.12.1-msvc2022_64.json --out <Qt>
+```
+
 The executables are written to `<build>/ui/`. After each link the Qt libraries they load and the
 Windows, offscreen and style plug-ins are copied next to them, because they run with the
 restricted DLL search of every handuPHASE executable (application folder and system folder only).

@@ -294,21 +294,14 @@ jobs:
           $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
 
       # Installs only the qtbase and qtdeclarative archives (Core, Gui, Widgets, Test, Qml, Quick
-      # and their plug-ins); no add-on module is requested. Sets QT_ROOT_DIR.
-      # Known gap: the action is pinned by commit, but it installs its Python tools (aqtinstall
-      # "==3.3.*", py7zr "==1.1.0" and their dependencies) from PyPI without hashes. A
-      # hash-locked installer is listed as open in docs/roadmap.md (M2.5 status); until then this
-      # job runs with a read-only token and no secrets.
+      # and their plug-ins) and the licence texts of their source tarballs, from the files pinned
+      # by SHA-256 in tools/ci/qt-6.12.1-msvc2022_64.json. Every file is checked before anything
+      # is extracted; the runner's 7z unpacks the binary archives. No add-on module is requested
+      # and no package index is used. Sets QT_ROOT_DIR.
       - name: Install Qt
-        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
-        with:
-          version: "6.12.1"
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-          archives: qtbase qtdeclarative
-          cache: false
-          setup-python: false
+        run: |
+          python -I tools/ci/fetch_qt.py --manifest tools/ci/qt-6.12.1-msvc2022_64.json --out "$env:RUNNER_TEMP/Qt" --downloads "$env:RUNNER_TEMP/qt-downloads"
+          $rc = $LASTEXITCODE; "fetch_qt exit code: $rc"; exit $rc
 
       - name: Configure
         run: |

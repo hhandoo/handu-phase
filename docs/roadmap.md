@@ -46,9 +46,10 @@ substitute for RIG-B (one 3840x2160 monitor at 175 %, discrete GPU); they meet t
 - Screen-reader sessions with Narrator and NVDA, for the project owner; the accessibility tree is
   checked by the UI tests only.
 
-**Open:** the CI job `windows-ui` has not yet run on GitHub. It installs Qt with an action pinned
-by commit, but the action's Python tools come from PyPI without hashes; a hash-locked installer is
-still to be written.
+**Open:** the CI job `windows-ui` has not yet passed on GitHub. It installs Qt with
+`tools/ci/fetch_qt.py`, which downloads only the archives pinned by SHA-256 in
+`tools/ci/qt-6.12.1-msvc2022_64.json` and checks every digest before extracting anything; no
+package index is involved.
 
 ### M2.6 status
 

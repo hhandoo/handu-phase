@@ -57,7 +57,8 @@ For offline builds, see [building.md](building.md#offline-builds).
 
 Qt is used only by the UI application (`src/ui`, built with `HP_BUILD_UI=ON`; ADR 0001). It comes
 from the prebuilt Qt 6 packages of a pinned version (6.12.1 for M2: the local builds and the
-`windows-ui` CI job, which installs it with the SHA-pinned `jurplel/install-qt-action`), is
+`windows-ui` CI job, which installs it with `tools/ci/fetch_qt.py` from the archives pinned by
+SHA-256 in `tools/ci/qt-6.12.1-msvc2022_64.json`), is
 linked dynamically, and is never part of the core libraries, the scanner or the command-line
 tools. handuPHASE uses Qt under its `LGPL-3.0-only` licence option. Qt is not fetched by CMake
 and is not in the source dependency table above.

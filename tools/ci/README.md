@@ -19,6 +19,7 @@ treated as binary (`decode_text` in `hp_ci_common.py`).
 | `check_action_pins.py` | Every `uses:` in `.github/` names a full 40-character commit hash with a `# <tag>` comment; every `actions/checkout` step sets `persist-credentials: false` under `with:`; no `pull_request_target`; workflows declare top-level `permissions:` and never `write-all`; no `${{ }}` expressions inside `run:` scripts (values go through `env:`); no `secrets.` references. |
 | `check_osfree.py` | `src/core` includes only standard library, compiler intrinsics and project headers. With `--binary FILE` it also checks the libraries a built core test binary imports (dumpbin or llvm-readobj for PE, readelf or objdump for ELF) against an allow-list of C and C++ run-time libraries. With `--platform-binary FILE` it checks a platform-layer test binary against the platform allow-list: the run-time libraries plus the operating-system libraries the platform layer links (today `avrt.dll`, `ole32.dll` and `bcrypt.dll` on Windows). With `--ui-binary FILE` it checks a UI executable against the platform allow-list plus the allowed Qt modules (`Qt6<Module>.dll` and its debug name, for the modules of the Qt module policy in `docs/third-party.md`; OpenGL and Network may not be imported directly). |
 | `check_hardening.ps1` | Windows binaries: `dumpbin /headers /loadconfig` shows high-entropy ASLR, dynamic base, NX, Control Flow Guard, CET compatibility, a security cookie, CF instrumentation, the expected dependent load flag, and no writable and executable section. |
+| `fetch_qt.py` | CI helper, not a check: installs the prebuilt Qt archives and the licence texts of their source tarballs listed in a pinned manifest (`qt-<version>-<arch>.json`, every URL with its SHA-256) into `<out>/<version>/<arch>` and `<out>/<version>/Src/<module>/LICENSES`. HTTPS only (redirects too); every digest is checked before anything is extracted, and a mismatch stops the run. The `.7z` archives are listed and unpacked with the preinstalled 7z (absolute and `..` paths are refused, and the Qt prefix is found from `bin/Qt6Core.dll`); from the source tarballs only the files directly under `<top>/LICENSES/` are written, through tarfile's `data` filter. `--validate-only` checks the manifest only. Writes `QT_ROOT_DIR` to `GITHUB_ENV` when that is set. |
 | `export_msvc_env.ps1` | CI helper: loads the MSVC x64 developer environment (found with vswhere) into later GitHub Actions steps, optionally with the Visual Studio clang-cl first on `PATH`. |
 
 ## Name matching rules
@@ -41,6 +42,7 @@ Each line of the deny-list is one entry; blank lines and lines starting with `#`
 
 ## Tests
 
+The tests for `fetch_qt.py` are in `tests/tools/test_fetch_qt.py` (synthetic files, no network).
 The tests for these checks are in `tests/tools/test_checks.py`; each check is run on seeded
 violations that must fail (with synthetic names only, never entries of the real list):
 
