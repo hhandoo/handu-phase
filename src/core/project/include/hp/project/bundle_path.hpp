@@ -63,7 +63,7 @@ enum class PathError : std::uint8_t {
 // path on the machine that saved the project, plus a hint relative to the project folder. Both
 // come from an untrusted document, so they are restricted to forms that name an ordinary local
 // file and cannot make the application touch the network or a device just by opening it:
-//   * an external path is absolute, either POSIX ("/home/a/b.wav") or a Windows drive path
+//   * an external path is absolute, either POSIX ("/srv/audio/b.wav") or a Windows drive path
 //     (C:\a\b.wav or C:/a/b.wav); '/' and backslash both separate components;
 //   * no UNC or namespace prefix (\\server\share, //server, \\?\..., \\.\...),
 //     no drive-relative form ("C:a"), no path rooted without a drive (\a);

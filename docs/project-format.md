@@ -105,7 +105,7 @@ project and a hint relative to the project folder. Both come from an untrusted d
 `validate_external_path()` and `validate_path_hint()` restrict them to forms that name an ordinary
 local file:
 
-- the path is absolute: POSIX (`/home/a/b.wav`) or a Windows drive path (`C:\a\b.wav`,
+- the path is absolute: POSIX (`/srv/audio/b.wav`) or a Windows drive path (`C:\a\b.wav`,
   `C:/a/b.wav`); `/` and `\` both separate components;
 - no UNC or namespace prefix (`\\server\share`, `//server`, `\\?\`, `\\.\`), no drive-relative
   form (`C:a`), no path rooted without a drive (`\a`), no `/dev`, `/proc` or `/sys`;

@@ -89,7 +89,7 @@ TEST_CASE("Windows device names and short-name aliases are rejected on every sys
 }
 
 TEST_CASE("external media paths name an ordinary local file", "[project][paths]") {
-    for (const char* p : {"/library/samples/kick.wav", "/home/a/b c/\xC3\xA9t\xC3\xA9.flac", "C:\\Audio\\kick.wav",
+    for (const char* p : {"/library/samples/kick.wav", "/srv/audio/b c/\xC3\xA9t\xC3\xA9.flac", "C:\\Audio\\kick.wav",
                           "c:/Audio/kick.wav", "D:\\a/b\\c.wav", "/srv/time 12:30.wav", "/developer/x.wav",
                           "/a/..hidden/x.wav", "C:\\x~1.wav"}) {
         INFO(p);
