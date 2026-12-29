@@ -6,8 +6,10 @@
 // input is injected. The engine runs without an audio device.
 
 #include "accessibility.hpp"
+#include "block_pacer.hpp"
 #include "dense_view.hpp"
 #include "engine_runner.hpp"
+#include "frame_recorder.hpp"
 #include "frame_stats.hpp"
 #include "layout_store.hpp"
 #include "main_window.hpp"
@@ -37,6 +39,7 @@
 #include <QTest>
 #include <QToolButton>
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <functional>
@@ -96,6 +99,7 @@ private slots:
     void placeholderSignalIsDeterministic();
 
     void engineFeedsMeters();
+    void blockPacerCatchesUp();
     void muteAndSoloSilenceTracks();
 
     void accessibilityTree();
@@ -110,6 +114,8 @@ private slots:
     void noticesPlaceholderAndFile();
     void openProjectShowsTracks();
     void denseViewScrollAndZoom();
+    void denseViewFillsWindow();
+    void frameRecorderKeepsNoSamplesOutsideRecording();
     void measureWritesReport();
 };
 
@@ -238,6 +244,37 @@ void UiTests::engineFeedsMeters() {
     QTRY_VERIFY_WITH_TIMEOUT(runner.callbacks() > 50, 10000);
     runner.stop();
     QVERIFY(runner.track_meter(1).drain().blocks > 0);
+}
+
+void UiTests::blockPacerCatchesUp() {
+    using clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    // 512 frames at 48 kHz, woken only on a 15.625 ms timer tick (coarser than the period).
+    const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(512.0 / 48000.0));
+    BlockPacer<clock> pacer(period, 250ms);
+    const clock::time_point t0{};
+    pacer.start(t0);
+    const auto tick = std::chrono::duration_cast<clock::duration>(15625us);
+    std::uint64_t blocks = 0;
+    clock::time_point now = t0;
+    while (now - t0 < 10s) {
+        blocks += pacer.due(now);
+        // Sleep until the next deadline, rounded up to the next timer tick.
+        const auto wait = pacer.next() - t0;
+        now = t0 + ((wait + tick - clock::duration(1)) / tick) * tick;
+    }
+    // Every block whose deadline has passed was rendered: no time is lost.
+    const auto expected = static_cast<std::uint64_t>((now - t0 - tick) / period);
+    QVERIFY2(blocks + 2 >= expected && blocks <= expected + 3,
+             qPrintable(QStringLiteral("%1 blocks, %2 expected").arg(blocks).arg(expected)));
+    QCOMPARE(pacer.dropped(), std::uint64_t{0});
+    QCOMPARE(pacer.due(pacer.next() - clock::duration(1)), 0u); // nothing is due before the deadline
+
+    // A long stall (a debugger break) is dropped instead of rendered as a burst.
+    const clock::time_point late = pacer.next() + 2s;
+    QCOMPARE(pacer.due(late), 1u);
+    QCOMPARE(pacer.dropped(), std::uint64_t{1});
+    QCOMPARE(pacer.next(), late + period);
 }
 
 void UiTests::muteAndSoloSilenceTracks() {
@@ -469,6 +506,14 @@ void UiTests::layoutRejectedStateFallsBack() {
     QVERIFY(write_file(file, QJsonDocument(root).toJson()));
     QCOMPARE(w->restoreLayout(), QStringLiteral("rejected"));
     QCOMPARE(w->saveState(LayoutStore::kDockStateVersion), defaults);
+    // A dock state of the earlier layout (dock-state version 1, when the timeline was a dock) is
+    // refused too.
+    QJsonObject old_entry{{QStringLiteral("geometry"), QString::fromLatin1(w->saveGeometry().toBase64())},
+                          {QStringLiteral("state"), QString::fromLatin1(w->saveState(1).toBase64())}};
+    root.insert(QStringLiteral("layouts"), QJsonObject{{LayoutStore::screenKey(), old_entry}});
+    QVERIFY(write_file(file, QJsonDocument(root).toJson()));
+    QCOMPARE(w->restoreLayout(), QStringLiteral("rejected"));
+    QCOMPARE(w->saveState(LayoutStore::kDockStateVersion), defaults);
     // An entry for another screen configuration is not applied.
     root.insert(QStringLiteral("layouts"), QJsonObject{{QStringLiteral("other-screens"), entry}});
     QVERIFY(write_file(file, QJsonDocument(root).toJson()));
@@ -583,6 +628,57 @@ void UiTests::denseViewScrollAndZoom() {
     QVERIFY(view->timelineItem()->lastVertexCount() > 0);
 }
 
+void UiTests::denseViewFillsWindow() {
+    auto w = make_window(4);
+    w->resize(700, 480); // inside the offscreen platform's 800x600 screen
+    w->show();
+    QVERIFY(QTest::qWaitForWindowExposed(w.get()));
+    DenseView* view = w->denseView();
+    QCOMPARE(w->centralWidget(), static_cast<QWidget*>(view));
+    QTRY_VERIFY_WITH_TIMEOUT(view->height() > 0, 10000);
+    const QSize before = view->size();
+    // The space of a hidden dock goes to the timeline.
+    w->dock(QStringLiteral("mixerDock"))->hide();
+    QTRY_VERIFY_WITH_TIMEOUT(view->height() > before.height() + 100, 10000);
+    // The timeline grows with the window, in both directions.
+    const QSize hidden = view->size();
+    w->resize(780, 580);
+    QTRY_VERIFY_WITH_TIMEOUT(view->width() >= hidden.width() + 70 && view->height() >= hidden.height() + 90, 10000);
+}
+
+void UiTests::frameRecorderKeepsNoSamplesOutsideRecording() {
+    auto w = make_window(2);
+    w->show();
+    QVERIFY(QTest::qWaitForWindowExposed(w.get()));
+    DenseView* view = w->denseView();
+    FrameRecorder& rec = view->recorder();
+    const auto present_frames = [&](std::uint64_t count) {
+        const std::uint64_t target = rec.framesPresented() + count;
+        for (int i = 0; i < 2000 && rec.framesPresented() < target; ++i) {
+            view->scrollByPixels(1);
+            QTest::qWait(5);
+        }
+        return rec.framesPresented() >= target;
+    };
+    QVERIFY(present_frames(5));
+    QVERIFY(!rec.recording());
+    QVERIFY(rec.intervalsMs().empty());
+    QVERIFY(rec.workMs().empty());
+    QVERIFY(rec.firstFrameUptimeMs() > 0.0);
+
+    // While recording, at most `capacity` samples of each kind are kept.
+    rec.startRecording(3);
+    QVERIFY(present_frames(8));
+    rec.stopRecording();
+    QCOMPARE(rec.intervalsMs().size(), std::size_t{2}); // 3 presents
+    QVERIFY(rec.workMs().size() <= 3);
+    QVERIFY(rec.renderMs().size() <= 3);
+    QVERIFY(rec.samplesDropped() > 0);
+    const std::size_t kept = rec.intervalsMs().size();
+    QVERIFY(present_frames(3));
+    QCOMPARE(rec.intervalsMs().size(), kept);
+}
+
 void UiTests::measureWritesReport() {
     QTemporaryDir dir;
     auto w = make_window(4);
@@ -608,6 +704,8 @@ void UiTests::measureWritesReport() {
         QVERIFY2(fi.contains(QLatin1String(key)), key);
     }
     QCOMPARE(r.value(QStringLiteral("tracks")).toInt(), 4);
+    QCOMPARE(r.value(QStringLiteral("samples_over_capacity")).toInt(-1), 0);
+    QVERIFY(!w->denseView()->recorder().recording());
     QVERIFY(!w->engine()->playing()); // the run stops the transport
 }
 

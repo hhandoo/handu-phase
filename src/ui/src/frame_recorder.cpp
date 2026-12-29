@@ -12,9 +12,6 @@ namespace hp::ui {
 
 FrameRecorder::FrameRecorder(QObject* parent) : QObject(parent) {
     clock_.start();
-    swaps_ns_.reserve(1 << 16);
-    render_ms_.reserve(1 << 16);
-    work_ms_.reserve(1 << 16);
 }
 
 void FrameRecorder::attach(QQuickWindow* window) {
@@ -27,16 +24,40 @@ void FrameRecorder::attach(QQuickWindow* window) {
     connect(window, &QQuickWindow::frameSwapped, this, &FrameRecorder::onFrameSwapped, Qt::DirectConnection);
 }
 
-void FrameRecorder::reset() {
-    const std::lock_guard lock(mutex_);
-    swaps_ns_.clear();
-    render_ms_.clear();
-    work_ms_.clear();
+void FrameRecorder::startRecording(std::size_t capacity) {
+    {
+        const std::lock_guard lock(mutex_);
+        capacity_ = capacity;
+        dropped_ = 0;
+        swaps_ns_.clear();
+        render_ms_.clear();
+        work_ms_.clear();
+        swaps_ns_.reserve(capacity);
+        render_ms_.reserve(capacity);
+        work_ms_.reserve(capacity);
+        animating_ns_ = -1;
+        synced_ns_ = -1;
+        render_start_ns_ = -1;
+    }
+    recording_.store(true, std::memory_order_relaxed);
 }
 
-std::uint64_t FrameRecorder::framesPresented() const {
+void FrameRecorder::stopRecording() { recording_.store(false, std::memory_order_relaxed); }
+
+std::uint64_t FrameRecorder::samplesDropped() const {
     const std::lock_guard lock(mutex_);
-    return presented_;
+    return dropped_;
+}
+
+std::uint64_t FrameRecorder::framesPresented() const { return presented_.load(std::memory_order_relaxed); }
+
+void FrameRecorder::pushSample(std::vector<double>& v, double value) {
+    // mutex_ is held by the caller.
+    if (v.size() < capacity_) {
+        v.push_back(value); // within the reserved capacity: no reallocation
+    } else {
+        ++dropped_;
+    }
 }
 
 std::vector<double> FrameRecorder::intervalsMs() const {
@@ -71,6 +92,9 @@ double FrameRecorder::firstFrameUptimeMs() const {
 }
 
 void FrameRecorder::onAfterAnimating() {
+    if (!recording()) {
+        return;
+    }
     const std::lock_guard lock(mutex_);
     animating_ns_ = clock_.nsecsElapsed();
 }
@@ -78,39 +102,53 @@ void FrameRecorder::onAfterAnimating() {
 void FrameRecorder::onAfterSynchronizing() {
     // Runs while the GUI thread waits for the synchronisation, so the frame started by the last
     // afterAnimating is the one being synchronised.
+    if (!recording()) {
+        return;
+    }
     const std::lock_guard lock(mutex_);
     synced_ns_ = animating_ns_;
     animating_ns_ = -1;
 }
 
 void FrameRecorder::onBeforeRendering() {
+    if (!recording()) {
+        return;
+    }
     const std::lock_guard lock(mutex_);
     render_start_ns_ = clock_.nsecsElapsed();
 }
 
 void FrameRecorder::onAfterRendering() {
+    if (!recording()) {
+        return;
+    }
     const std::lock_guard lock(mutex_);
     if (render_start_ns_ >= 0) {
         const std::int64_t now = clock_.nsecsElapsed();
-        render_ms_.push_back(static_cast<double>(now - render_start_ns_) / 1.0e6);
+        pushSample(render_ms_, static_cast<double>(now - render_start_ns_) / 1.0e6);
         render_start_ns_ = -1;
         if (synced_ns_ >= 0) {
-            work_ms_.push_back(static_cast<double>(now - synced_ns_) / 1.0e6);
+            pushSample(work_ms_, static_cast<double>(now - synced_ns_) / 1.0e6);
             synced_ns_ = -1;
         }
     }
 }
 
 void FrameRecorder::onFrameSwapped() {
-    bool first = false;
-    {
+    presented_.fetch_add(1, std::memory_order_relaxed);
+    const bool first = !first_signalled_;
+    if (first) {
+        first_signalled_ = true;
+        const double uptime = process_uptime_ms();
         const std::lock_guard lock(mutex_);
-        swaps_ns_.push_back(clock_.nsecsElapsed());
-        ++presented_;
-        if (!first_signalled_) {
-            first_signalled_ = true;
-            first_frame_uptime_ms_ = process_uptime_ms();
-            first = true;
+        first_frame_uptime_ms_ = uptime;
+    }
+    if (recording()) {
+        const std::lock_guard lock(mutex_);
+        if (swaps_ns_.size() < capacity_) {
+            swaps_ns_.push_back(clock_.nsecsElapsed());
+        } else {
+            ++dropped_;
         }
     }
     if (first) {

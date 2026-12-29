@@ -3,6 +3,8 @@
 
 #include "engine_runner.hpp"
 
+#include "block_pacer.hpp"
+
 #include "timeline_model.hpp"
 
 #include "hp/engine/engine.hpp"
@@ -176,24 +178,25 @@ void EngineRunner::run() {
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::duration_cast<clock::duration>(
         std::chrono::duration<double>(static_cast<double>(block_) / sample_rate_));
-    auto next = clock::now();
+    // A late wake-up is made up by rendering the blocks that are due; only a lag of more than
+    // 250 ms (a debugger break, a suspended machine) is dropped.
+    BlockPacer<clock> pacer(period, std::chrono::milliseconds(250));
+    pacer.start(clock::now());
     while (!quit_.load(std::memory_order_relaxed)) {
-        if (playing_.load(std::memory_order_relaxed)) {
-            render_one();
-        } else {
-            const std::int64_t seek = seek_.exchange(-1, std::memory_order_relaxed);
-            if (seek >= 0) {
-                position_.store(seek, std::memory_order_relaxed);
+        const std::uint32_t due = pacer.due(clock::now());
+        for (std::uint32_t i = 0; i < due && !quit_.load(std::memory_order_relaxed); ++i) {
+            if (playing_.load(std::memory_order_relaxed)) {
+                render_one();
+            } else {
+                const std::int64_t seek = seek_.exchange(-1, std::memory_order_relaxed);
+                if (seek >= 0) {
+                    position_.store(seek, std::memory_order_relaxed);
+                }
             }
         }
         // Waiting happens between callbacks, as it would inside a device driver; process() itself
         // never waits.
-        next += period;
-        const auto now = clock::now();
-        if (next < now) {
-            next = now; // fell behind (for example after a debugger break): do not catch up
-        }
-        std::this_thread::sleep_until(next);
+        std::this_thread::sleep_until(pacer.next());
     }
 }
 

@@ -40,13 +40,6 @@ MainWindow::MainWindow(MainWindowOptions options, QWidget* parent)
     setWindowTitle(tr("handuPHASE"));
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks);
 
-    // Every part of the window is a dock; the central widget is an empty, hidden placeholder.
-    auto* central = new QWidget(this);
-    central->setObjectName(QStringLiteral("centralPlaceholder"));
-    central->setMaximumSize(0, 0);
-    setCentralWidget(central);
-    central->hide();
-
     transport_ = new TransportBar(this);
     track_model_ = new TrackListModel(this);
     track_list_ = new QListView(this);
@@ -67,14 +60,16 @@ MainWindow::MainWindow(MainWindowOptions options, QWidget* parent)
     mixer_scroll->setWidget(mixer_panel_);
     mixer_scroll->setWidgetResizable(true);
 
+    // The timeline (the dense view) is the central widget, so it takes all the space the docks
+    // around it leave: it grows with the window and gets the room of any dock that is hidden.
     dense_ = new DenseView(this);
+    setCentralWidget(dense_);
 
     addDock(QStringLiteral("transportDock"), tr("Transport"), transport_, Qt::TopDockWidgetArea);
     addDock(QStringLiteral("tracksDock"), tr("Tracks"), track_list_, Qt::LeftDockWidgetArea);
-    addDock(QStringLiteral("timelineDock"), tr("Timeline"), dense_, Qt::RightDockWidgetArea);
     addDock(QStringLiteral("mixerDock"), tr("Mixer"), mixer_scroll, Qt::BottomDockWidgetArea);
-    resizeDocks({dock(QStringLiteral("tracksDock")), dock(QStringLiteral("timelineDock"))}, {180, 900}, Qt::Horizontal);
-    resizeDocks({dock(QStringLiteral("timelineDock")), dock(QStringLiteral("mixerDock"))}, {420, 260}, Qt::Vertical);
+    resizeDocks({dock(QStringLiteral("tracksDock"))}, {180}, Qt::Horizontal);
+    resizeDocks({dock(QStringLiteral("mixerDock"))}, {260}, Qt::Vertical);
 
     connect(transport_, &TransportBar::playRequested, this, &MainWindow::play);
     connect(transport_, &TransportBar::stopRequested, this, &MainWindow::stop);

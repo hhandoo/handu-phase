@@ -20,6 +20,7 @@ set(HP_NOTICES_FILE "" CACHE FILEPATH "Notices text to embed in the UI (optional
 add_library(hp_ui STATIC
     src/accessibility.cpp
     src/accessibility.hpp
+    src/block_pacer.hpp
     src/dense_view.cpp
     src/dense_view.hpp
     src/engine_runner.cpp

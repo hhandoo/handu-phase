@@ -18,6 +18,10 @@ namespace hp::ui {
 
 DenseView::DenseView(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("denseView"));
+    // The view is the main window's central widget, so it carries the name a dock title gave it
+    // before; the window container below is named too, for when it has focus.
+    setAccessibleName(tr("Timeline"));
+    setAccessibleDescription(tr("Waveforms of every track with level meters"));
     window_ = new QQuickWindow;
     window_->setColor(QColor(0x1B, 0x1D, 0x22));
     recorder_.attach(window_);

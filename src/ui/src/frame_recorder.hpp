@@ -7,6 +7,9 @@
 //   * the frame's work time: from afterAnimating (GUI thread, start of the frame: animations,
 //     polish, then synchronisation) to afterRendering of the same frame. It excludes the wait for
 //     the display in the present call, so it says how long the frame took to make.
+// Per-frame samples are kept only between startRecording() and stopRecording(), and at most
+// `capacity` of each kind (reserved up front, so recording never reallocates); outside a recording
+// only the count of presented frames and the time of the first one are kept.
 
 #pragma once
 
@@ -15,6 +18,8 @@
 #include <QElapsedTimer>
 #include <QObject>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -31,8 +36,14 @@ public:
     /// Starts recording the frames of `window` (GUI thread, once).
     void attach(QQuickWindow* window);
 
-    /// Forgets every recorded frame (any thread).
-    void reset();
+    /// Forgets every recorded frame and records the samples of at most `capacity` frames from
+    /// now on (GUI thread).
+    void startRecording(std::size_t capacity);
+    /// Stops recording; the samples recorded so far stay readable (any thread).
+    void stopRecording();
+    [[nodiscard]] bool recording() const noexcept { return recording_.load(std::memory_order_relaxed); }
+    /// Samples not kept because the capacity was reached, all kinds together (any thread).
+    [[nodiscard]] std::uint64_t samplesDropped() const;
 
     /// Frames presented since attach() (any thread).
     [[nodiscard]] std::uint64_t framesPresented() const;
@@ -59,6 +70,10 @@ private:
     void onAfterRendering();
     void onFrameSwapped();
 
+    void pushSample(std::vector<double>& v, double value);
+
+    std::atomic<bool> recording_{false};
+    std::atomic<std::uint64_t> presented_{0};
     mutable std::mutex mutex_; // render thread versus GUI thread only; never the audio thread
     QElapsedTimer clock_;
     std::vector<std::int64_t> swaps_ns_;
@@ -67,8 +82,9 @@ private:
     std::int64_t animating_ns_ = -1; // GUI thread: start of the frame being prepared
     std::int64_t synced_ns_ = -1;    // start of the frame that was synchronised last
     std::int64_t render_start_ns_ = -1;
-    std::uint64_t presented_ = 0;
-    bool first_signalled_ = false;
+    std::size_t capacity_ = 0;
+    std::uint64_t dropped_ = 0;
+    bool first_signalled_ = false; // render thread only
     double first_frame_uptime_ms_ = -1.0;
 };
 

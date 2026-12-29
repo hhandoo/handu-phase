@@ -252,6 +252,10 @@ jobs:
 
       # Installs only the qtbase and qtdeclarative archives (Core, Gui, Widgets, Test, Qml, Quick
       # and their plug-ins); no add-on module is requested. Sets QT_ROOT_DIR.
+      # Known gap: the action is pinned by commit, but it installs its Python tools (aqtinstall
+      # "==3.3.*", py7zr "==1.1.0" and their dependencies) from PyPI without hashes. A
+      # hash-locked installer is listed as open in docs/roadmap.md (M2.5 status); until then this
+      # job runs with a read-only token and no secrets.
       - name: Install Qt
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:

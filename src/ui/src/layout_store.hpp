@@ -37,7 +37,7 @@ enum class RestoreResult {
 class LayoutStore {
 public:
     static constexpr int kFormatVersion = 1;
-    static constexpr int kDockStateVersion = 1; ///< passed to QMainWindow::saveState()
+    static constexpr int kDockStateVersion = 2; ///< passed to QMainWindow::saveState()
     static constexpr qint64 kMaxFileBytes = 1 << 20;
     static constexpr int kMaxLayouts = 8;
 

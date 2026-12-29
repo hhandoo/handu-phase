@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -78,7 +79,9 @@ void MeasureDriver::start() {
 }
 
 void MeasureDriver::beginMeasuring() {
-    window_->denseView()->recorder().reset();
+    // Room for every frame of the run at up to 1000 frames per second; the recorder keeps no
+    // samples outside a measurement.
+    window_->denseView()->recorder().startRecording(static_cast<std::size_t>(options_.seconds * 1000.0) + 1024);
     measuring_ = true;
     QTimer::singleShot(static_cast<int>(options_.seconds * 1000.0), this, &MeasureDriver::finish);
     window_->denseView()->timelineItem()->invalidate();
@@ -111,7 +114,8 @@ void MeasureDriver::finish() {
     finished_ = true;
     window_->stop();
     DenseView* view = window_->denseView();
-    const FrameRecorder& rec = view->recorder();
+    FrameRecorder& rec = view->recorder();
+    rec.stopRecording();
     const FrameStats frames = rec.stats(100.0);
     const FrameStats render = compute_frame_stats(rec.renderMs(), 100.0);
     const std::vector<double> work_ms = rec.workMs();
@@ -154,6 +158,7 @@ void MeasureDriver::finish() {
     report_.insert(QStringLiteral("tracks"), static_cast<qint64>(window_->model().tracks.size()));
     report_.insert(QStringLiteral("duration_s"), options_.seconds);
     report_.insert(QStringLiteral("frames_presented_total"), static_cast<qint64>(rec.framesPresented()));
+    report_.insert(QStringLiteral("samples_over_capacity"), static_cast<qint64>(rec.samplesDropped()));
     report_.insert(QStringLiteral("frame_interval"), stats_json(frames));
     report_.insert(QStringLiteral("render_thread_time"), stats_json(render));
     report_.insert(QStringLiteral("frame_work_time"), stats_json(work));

@@ -131,8 +131,10 @@ thread never waits for the UI. No other library or process uses Qt.
 
 What exists (M2.5, `src/ui`, Windows, `HP_BUILD_UI=ON`):
 
-- **Shell.** `MainWindow` is a Qt Widgets main window made of four docks (transport, track list,
-  mixer, timeline) with menus and keyboard shortcuts. Every interactive control has an accessible
+- **Shell.** `MainWindow` is a Qt Widgets main window with the timeline as its central widget and
+  three docks around it (transport, track list, mixer), with menus and keyboard shortcuts. The
+  timeline takes whatever space the docks leave, so it grows with the window and gets the room
+  of a hidden dock. Every interactive control has an accessible
   name that says what it acts on ("Mute Kick", "Volume Kick"); the fader reports its value in
   decibels and the position display its time through custom accessible interfaces, and the tab
   order runs transport, track list, mixer strips, timeline.
@@ -144,7 +146,9 @@ What exists (M2.5, `src/ui`, Windows, `HP_BUILD_UI=ON`):
   list.
 - **Engine connection.** `EngineRunner` builds a render plan from the tracks (a placeholder source
   per track, each with a `MeterTap`, into a master bus with its own meter) and calls
-  `Engine::process()` from its own thread at the pace of the sample rate, as a device would. Its
+  `Engine::process()` from its own thread at the pace of the sample rate, as a device would (a
+  late wake-up is made up by rendering every block that is due, so the position keeps to the
+  clock even with a coarse system timer). Its
   output is discarded: no device is opened. Gain, mute and solo reach it through atomics; levels
   come back through the meter rings, which the GUI thread drains 60 times a second.
 - **Projects.** A project folder is opened read-only through `hp::platform::open_bundle_folder`
@@ -153,9 +157,10 @@ What exists (M2.5, `src/ui`, Windows, `HP_BUILD_UI=ON`):
 - **Layout persistence.** Window geometry and dock state are saved per screen configuration to a
   versioned JSON file in the per-user application data folder with an atomic replace; a damaged,
   oversized or unknown-version file, or a state Qt refuses, leaves the default layout.
-- **Measurement.** A frame recorder time stamps every presented frame and the work of each frame;
-  `handuphase --measure` drives the view programmatically and writes the statistics and the
-  cold-start time as JSON.
+- **Measurement.** During `handuphase --measure`, a frame recorder time stamps every presented
+  frame and the work of each frame into buffers reserved for the length of the run (outside a
+  measurement it keeps only a frame count and the time of the first frame); the measure mode
+  drives the view programmatically and writes the statistics and the cold-start time as JSON.
 - **Licences.** Help shows an About box and a display-only licence page for the notices file of
   the installation (`share/handuphase/NOTICES.txt`).
 

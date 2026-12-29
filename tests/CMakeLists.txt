@@ -393,10 +393,11 @@ if(TARGET hp_ui)
     hp_ui_deploy_runtime(hp_ui_tests)
     set(_hp_ui_test_functions
         renderListTimeline renderListCullsLanes renderListMeters frameStatistics
-        placeholderSignalIsDeterministic engineFeedsMeters muteAndSoloSilenceTracks
+        placeholderSignalIsDeterministic engineFeedsMeters blockPacerCatchesUp muteAndSoloSilenceTracks
         accessibilityTree faderValueInterface layoutRoundTrip layoutCorruptFallsBack
         layoutUnknownVersionFallsBack layoutRejectedStateFallsBack layoutKeepsOtherScreens
-        noticesPlaceholderAndFile openProjectShowsTracks denseViewScrollAndZoom measureWritesReport)
+        noticesPlaceholderAndFile openProjectShowsTracks denseViewScrollAndZoom denseViewFillsWindow
+        frameRecorderKeepsNoSamplesOutsideRecording measureWritesReport)
     foreach(fn IN LISTS _hp_ui_test_functions)
         add_test(NAME ui.${fn} COMMAND hp_ui_tests ${fn})
         set_tests_properties(ui.${fn} PROPERTIES
