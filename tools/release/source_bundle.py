@@ -19,8 +19,9 @@ Layout inside the archive (PREFIX is handuPHASE-<version>-<12 hex digits of the 
 
 Determinism: the archives ignore local line-ending settings (core.autocrlf); entries are sorted by path; every entry gets the same time stamp (SOURCE_DATE_EPOCH,
 or the commit time), owner 0/0 without names, and mode 0644 (0755 for files git records as
-executable); the tar is PAX format; gzip stores no file name and time 0. The same inputs give a
-byte-identical file.
+executable); the tar is PAX format; gzip stores no file name and time 0. The same inputs give the
+same tar stream and MANIFEST.sha256 on any machine, and a byte-identical .tar.gz with the same
+Python and zlib build; the compressed bytes can differ between zlib builds.
 
 Qt's sources are not included: they are published from the Qt project's own source archive of
 the exact version (docs/release.md).

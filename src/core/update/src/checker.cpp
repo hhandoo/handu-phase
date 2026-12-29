@@ -68,6 +68,12 @@ CheckResult run_check(IUpdateProbe& probe, project::IBundleFileSystem& settings,
                       const CheckRequest& request) {
     CheckResult result;
     const LoadResult loaded = load_state(settings);
+    const bool unreadable = !loaded.status.ok() && !loaded.damaged &&
+                            loaded.status.error != project::FsError::not_found;
+    if (unreadable && request.trigger == Trigger::automatic && request.enabled) {
+        result.decision = Decision::state_unreadable;
+        return result;
+    }
     result.decision = policy.begin(request.trigger, request.enabled, loaded.state, request.now);
     if (result.decision != Decision::allowed) {
         return result;

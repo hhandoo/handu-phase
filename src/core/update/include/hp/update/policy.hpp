@@ -44,6 +44,7 @@ enum class Decision : std::uint8_t {
     already_this_run,  ///< automatic check after a check in this run
     too_soon,          ///< automatic check within kMinimumInterval of the last one
     in_flight,         ///< another check of this run has not finished
+    state_unreadable,  ///< automatic check while the stored state cannot be read (see run_check)
 };
 
 [[nodiscard]] std::string_view decision_name(Decision d) noexcept;

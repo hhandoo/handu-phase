@@ -423,6 +423,19 @@ class NetcheckTest(unittest.TestCase):
         r = self.run_netcheck("--seconds", "8", "--expect-sockets", "--", sys.executable, "-I", "-c", parent)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_too_few_processes_fail_the_run(self) -> None:
+        quiet_child = "import time; time.sleep(1.0)"
+        parent = textwrap.dedent(f"""
+            import subprocess, sys
+            sys.exit(subprocess.call([sys.executable, '-I', '-c', {quiet_child!r}]))
+        """)
+        r = self.run_netcheck("--seconds", "8", "--min-processes", "2", "--", sys.executable, "-I", "-c", parent)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_netcheck("--seconds", "8", "--min-processes", "2", "--", sys.executable, "-I", "-c",
+                              "import time; time.sleep(0.5)")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("expected at least 2 process(es)", r.stdout)
+
     def test_a_program_that_outlives_the_limit_is_stopped(self) -> None:
         r = self.run_netcheck("--seconds", "1", "--expect-exit", "0", "--", sys.executable, "-I", "-c",
                               "import time; time.sleep(30)")

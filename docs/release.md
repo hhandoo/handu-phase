@@ -109,7 +109,11 @@ owner.
 `netcheck.py` starts a program and samples `GetExtendedTcpTable` and `GetExtendedUdpTable` (IPv4
 and IPv6, all states including listening) every 20 ms, for the program and every process it
 starts, until the program exits or the time limit is reached. No administrator rights are needed.
-The dry run applies it to `hp-render` (rendering to a file), `hp-scanner`, `hp-timing-harness
+The dry run applies it to `hp-render` (rendering to a file), `hp-scanner` during a real scan
+(the scanner test that probes ten fixture modules, among them crashing and hanging ones, runs
+under the sampler with `--min-processes 3`, so the scanner processes it starts are watched while
+they load and describe plugins; the test starts the build's `hp-scanner.exe`, which the dry run
+first checks is byte-identical to the packaged one), `hp-timing-harness
 --simulate` (no audio device is opened) and, with Qt, the Qt stand-in on the offscreen platform. A
 socket that is opened and closed between two samples is not seen, and name resolution done by a
 system service on the program's behalf leaves no row for the program; the packet capture below
@@ -163,7 +167,11 @@ of the commit, never the working tree), `third_party/<name>-<commit>/` for every
 (`git archive` of the pinned commit from the build's source tree, whose HEAD must be the pin),
 `BUNDLE.json` and `MANIFEST.sha256`. Entries are sorted, all times are the commit time, owners are
 0/0 without names, modes are 0644 or 0755, local line-ending settings are ignored, and the gzip
-header has no name and time, so the bundle is byte-identical on every run with the same inputs.
+header has no name and time. The tar stream inside the bundle and `MANIFEST.sha256` are therefore
+the same on every run and machine with the same inputs, and the `.tar.gz` file is byte-identical
+on reruns with the same Python and zlib build. The compressed bytes can differ between zlib builds
+(a Windows and a Linux run of the same test input gave files of different sizes), so compare
+releases by the manifest or the uncompressed tar, not by the hash of the `.tar.gz`.
 
 The Qt sources are not in the bundle. A release that ships Qt publishes the Qt project's own source
 archive of the exact version next to it (the LGPL duty in [third-party.md](third-party.md)); the

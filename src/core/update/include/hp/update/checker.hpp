@@ -96,6 +96,10 @@ struct CheckRequest {
 /// through `probe` (following at most kMaxRedirects redirects), decodes the answer and stores
 /// the new state (the time of this attempt, and the reported version if the answer was valid).
 /// A failed attempt is stored as well, so that failures do not cause extra requests.
+/// If the state file exists but cannot be read (any error other than not_found, or a damaged
+/// file), an automatic check is not run (Decision::state_unreadable): the once-a-day limit
+/// cannot be checked, and the save would most likely fail too, so every start would otherwise
+/// send a request. A manual check still runs.
 [[nodiscard]] CheckResult run_check(IUpdateProbe& probe, project::IBundleFileSystem& settings,
                                     RunPolicy& policy, const CheckRequest& request);
 

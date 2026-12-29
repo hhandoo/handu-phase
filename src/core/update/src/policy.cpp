@@ -12,6 +12,7 @@ std::string_view decision_name(Decision d) noexcept {
     case Decision::already_this_run: return "already_this_run";
     case Decision::too_soon: return "too_soon";
     case Decision::in_flight: return "in_flight";
+    case Decision::state_unreadable: return "state_unreadable";
     }
     return "unknown";
 }

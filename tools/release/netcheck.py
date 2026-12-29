@@ -4,22 +4,25 @@
 """SEC-001 (b): a program run must open no network sockets (Windows, no administrator rights).
 
   python -I tools/release/netcheck.py [--seconds N] [--interval-ms MS] [--expect-sockets]
-                                      [--expect-exit CODE] [--cwd DIR] -- PROGRAM [ARGS...]
+                                      [--expect-exit CODE] [--min-processes N] [--cwd DIR]
+                                      -- PROGRAM [ARGS...]
 
 Starts PROGRAM, then samples the operating system's TCP and UDP tables (GetExtendedTcpTable and
 GetExtendedUdpTable, IPv4 and IPv6, every state including listening sockets) every MS
 milliseconds until the program exits or N seconds have passed (the program is then stopped). Any
 row owned by the program or by a process it started (followed through the process snapshot) is a
 finding. The run passes when no socket was seen; with --expect-sockets it passes only when at least
-one was seen (used by the self-test that proves the sampler detects sockets).
+one was seen (used by the self-test that proves the sampler detects sockets). With
+--min-processes the run also fails unless at least N processes (PROGRAM included) were seen, which
+proves that the child processes doing the work ran while the sampler watched.
 
 Limits: a socket that opens and closes between two samples is not seen, and traffic without a
 socket table entry (for example name resolution done by a system service on the program's
 behalf) is not visible here. A packet capture closes these gaps but needs administrator rights;
 the procedure is in docs/release.md and is BLOCKED on machines without them.
 
-Exit codes: 0 pass, 1 findings (or no socket with --expect-sockets, or an unexpected exit code),
-2 usage error or not Windows.
+Exit codes: 0 pass, 1 findings (or no socket with --expect-sockets, an unexpected exit code or
+fewer processes than --min-processes), 2 usage error or not Windows.
 """
 
 from __future__ import annotations
@@ -183,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval-ms", type=int, default=20)
     parser.add_argument("--expect-sockets", action="store_true")
     parser.add_argument("--expect-exit", type=int, default=None)
+    parser.add_argument("--min-processes", type=int, default=None)
     parser.add_argument("--cwd", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -214,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
         failed = bool(result["findings"])
     if args.expect_exit is not None and (result["stopped"] or result["exit_code"] != args.expect_exit):
         print(f"{NAME}: expected exit code {args.expect_exit}")
+        failed = True
+    if args.min_processes is not None and result["processes"] < args.min_processes:
+        print(f"{NAME}: expected at least {args.min_processes} process(es)")
         failed = True
     print(f"{NAME}: {'FAIL' if failed else 'PASS'}")
     return 1 if failed else 0

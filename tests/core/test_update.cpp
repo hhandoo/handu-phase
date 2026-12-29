@@ -450,6 +450,61 @@ TEST_CASE("update: the check is off by default and failures count as attempts", 
     CHECK(bad.log_line().find("<script>") == std::string::npos);
 }
 
+TEST_CASE("update: an unreadable state file stops automatic checks, not manual ones", "[update][check]") {
+    ScriptedProbe probe;
+    probe.next = body_result(R"({"tag_name":"v1.0.0"})");
+    CheckRequest request;
+    request.trigger = Trigger::automatic;
+    request.enabled = true;
+    request.current = Version{0, 1, 0};
+    request.now = kNow;
+
+    // Every read and write fails (an unreadable, unwritable settings folder): without the rule,
+    // each start would send a request because the last check could never be read or stored.
+    hp::test::MemoryFs broken;
+    broken.crash_after(0);
+    (void)broken.create_folder("x");
+    REQUIRE(broken.crashed());
+    for (int start = 0; start < 3; ++start) {
+        RunPolicy policy;
+        const CheckResult r = run_check(probe, broken, policy, request);
+        CHECK(r.outcome == Outcome::not_run);
+        CHECK(r.decision == Decision::state_unreadable);
+        CHECK_FALSE(policy.checked_this_run());
+        CHECK(r.log_line() == "update check: not_run (state_unreadable)");
+    }
+    CHECK(probe.calls == 0);
+
+    // A folder where the file should be cannot be replaced either.
+    hp::test::MemoryFs folder;
+    folder.put_folder(std::string(kStateFileName));
+    RunPolicy policy;
+    CHECK(run_check(probe, folder, policy, request).decision == Decision::state_unreadable);
+    CHECK(probe.calls == 0);
+
+    // Automatic checks that are off still report "disabled".
+    request.enabled = false;
+    CHECK(run_check(probe, broken, policy, request).decision == Decision::disabled);
+
+    // "Check now" still sends its one request.
+    request.trigger = Trigger::manual;
+    const CheckResult manual = run_check(probe, broken, policy, request);
+    CHECK(manual.decision == Decision::allowed);
+    CHECK(manual.outcome == Outcome::newer_available);
+    CHECK(probe.calls == 1);
+    CHECK_FALSE(manual.save_status.ok());
+
+    // A damaged or oversized file is still ignored: the check runs and replaces it.
+    hp::test::MemoryFs damaged;
+    damaged.put(std::string(kStateFileName), std::string(kMaxStateBytes + 1, 'x'));
+    request.trigger = Trigger::automatic;
+    request.enabled = true;
+    RunPolicy fresh;
+    CHECK(run_check(probe, damaged, fresh, request).outcome == Outcome::newer_available);
+    CHECK(probe.calls == 2);
+    CHECK(load_state(damaged).state.last_check == kNow);
+}
+
 TEST_CASE("update: a background check runs off the calling thread", "[update][check][threads]") {
     hp::test::MemoryFs fs;
     RunPolicy policy;

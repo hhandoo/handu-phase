@@ -181,9 +181,23 @@ def main(argv: list[str] | None = None) -> int:
                    [*py, str(TOOLS / "netcheck.py"), "--seconds", seconds, "--expect-exit", "0", "--cwd", str(work),
                     "--", str(package / "hp-render.exe"), "--graph", "mix", "--frames", "4800000", "--workers", "2",
                     "--force", "--quiet", "--out", "netcheck.wav"], "netcheck-hp-render.log")
-        report.run("SEC-001b: hp-scanner opens no socket (started without a parent, exits)",
-                   [*py, str(TOOLS / "netcheck.py"), "--seconds", seconds, "--cwd", str(work), "--",
-                    str(package / "hp-scanner.exe")], "netcheck-hp-scanner.log")
+        # The scanner only works when a host starts it with its pipes, so the check runs the
+        # scanner test that scans ten fixture modules (good, crashing, hanging, ...): every
+        # hp-scanner process it starts is a child under the sampler. The test starts the build's
+        # hp-scanner.exe, so it must be the same file as the packaged one.
+        scan_step = "SEC-001b: hp-scanner opens no socket during a real scan of fixture plugins"
+        scan_tests = build / "tests" / "hp_scanner_win_tests.exe"
+        built_scanner = build / "src" / "scanner" / "hp-scanner.exe"
+        if not scan_tests.is_file():
+            report.add(scan_step, "FAIL", f"{scan_tests} not found (build with the tests on)")
+        elif not built_scanner.is_file() or not _same_bytes(built_scanner, package / "hp-scanner.exe"):
+            report.add(scan_step, "FAIL", "the packaged hp-scanner.exe differs from the one the test starts")
+        else:
+            report.run(scan_step,
+                       [*py, str(TOOLS / "netcheck.py"), "--seconds", str(max(args.netcheck_seconds, 60)),
+                        "--expect-exit", "0", "--min-processes", "3", "--cwd", str(work), "--", str(scan_tests),
+                        "the scanner attributes every result to its module and a rescan is fast"],
+                       "netcheck-hp-scanner.log")
         harness = build / "src" / "tools" / "hp-timing-harness.exe"
         if harness.is_file():
             report.run("SEC-001b: hp-timing-harness --simulate opens no socket",
