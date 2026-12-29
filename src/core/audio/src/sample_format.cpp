@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace hp::audio {
 
@@ -216,6 +217,14 @@ std::uint32_t choose_exclusive_period(std::uint32_t requested, std::uint32_t min
         return min_frames;
     }
     return std::max(requested, min_frames);
+}
+
+std::uint64_t block_budget_ticks(std::uint64_t period_budget_ticks, std::uint32_t block) noexcept {
+    const std::uint64_t count = std::uint64_t{block} + 1;
+    if (period_budget_ticks > std::numeric_limits<std::uint64_t>::max() / count) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return period_budget_ticks * count;
 }
 
 std::string_view rate_family(std::uint32_t rate) noexcept {

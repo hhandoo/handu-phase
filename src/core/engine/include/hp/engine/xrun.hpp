@@ -68,6 +68,12 @@ struct XrunCounts {
     }
 };
 
+/// Events counted after `baseline` was taken, for a snapshot `now` of the same counter: the event
+/// counts are differences. The maxima and last_event_sample_time cannot be split that way and are
+/// those of `now`. Use this instead of XrunCounter::reset() to measure an interval while the
+/// audio thread is running.
+[[nodiscard]] XrunCounts counts_since(const XrunCounts& now, const XrunCounts& baseline) noexcept;
+
 /// Counts events with relaxed atomics, so any thread may read a snapshot while the audio thread
 /// reports. The fields of one snapshot are read separately and may be from slightly different
 /// moments.
@@ -79,7 +85,7 @@ public:
     void deadline_miss(std::int64_t sample_time, std::uint64_t over_by_ticks) noexcept override;
 
     [[nodiscard]] XrunCounts counts() const noexcept;
-    /// Not to be called while the audio thread may report.
+    /// Not to be called while the audio thread may report (see counts_since()).
     void reset() noexcept;
 
 private:

@@ -8,6 +8,7 @@
 //   epoch.hpp       epoch-based deferred reclamation and an atomically published pointer
 //   fixed_pool.hpp  fixed-capacity object pool (lock-free)
 //   fpenv.hpp       flush-to-zero / denormals-are-zero scope guard
+//   callback_gate.hpp  lets foreign-thread callbacks use an owner until it shuts down
 //   cpu.hpp         cache-line size, spin-wait hint
 //
 // Core library: C++20 standard library and compiler intrinsics only, no operating-system or UI
@@ -15,6 +16,7 @@
 
 #pragma once
 
+#include "hp/rt/callback_gate.hpp"
 #include "hp/rt/cpu.hpp"
 #include "hp/rt/epoch.hpp"
 #include "hp/rt/fixed_pool.hpp"

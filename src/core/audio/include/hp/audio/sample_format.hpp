@@ -84,6 +84,12 @@ void read_interleaved(const void* src, SampleFormat format, std::uint32_t src_ch
 /// below the minimum are raised to it.
 [[nodiscard]] std::uint32_t choose_exclusive_period(std::uint32_t requested, std::uint32_t min_frames) noexcept;
 
+/// Deadline budget, counted from the audio thread's wake-up, of the block with index `block` (0 for
+/// the first) when one wake-up fills the device buffer in several blocks of at most one period
+/// each, as after an underrun: block n is due one period after block n - 1, so it gets
+/// (n + 1) * `period_budget_ticks`. Saturates instead of overflowing.
+[[nodiscard]] std::uint64_t block_budget_ticks(std::uint64_t period_budget_ticks, std::uint32_t block) noexcept;
+
 /// Standard rates the back ends negotiate (44.1 and 48 kHz families).
 inline constexpr std::array<std::uint32_t, 6> kStandardRates{44100, 48000, 88200, 96000, 176400, 192000};
 

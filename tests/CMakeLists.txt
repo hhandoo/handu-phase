@@ -72,7 +72,8 @@ if(TARGET hp::platform_win)
     add_executable(hp_platform_win_tests
         platform/test_platform_win.cpp
         platform/test_wasapi.cpp)
-    target_include_directories(hp_platform_win_tests PRIVATE core)
+    # The WASAPI tests reach the stream's session-notification sink through the internal header.
+    target_include_directories(hp_platform_win_tests PRIVATE core "${PROJECT_SOURCE_DIR}/src/platform/win/src")
     target_link_libraries(hp_platform_win_tests PRIVATE hp::platform_win hp::render Catch2::Catch2WithMain)
     target_compile_definitions(hp_platform_win_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     hp_target_defaults(hp_platform_win_tests)
@@ -350,5 +351,24 @@ add_test(NAME tools.hp-render.refuses-partial-overwrite
 set_tests_properties(tools.hp-render.refuses-partial-overwrite PROPERTIES
     FIXTURES_REQUIRED hp_render_partial
     WILL_FAIL TRUE)
+add_test(NAME tools.hp-render.output-files
+    COMMAND ${CMAKE_COMMAND} "-DHP_RENDER=$<TARGET_FILE:hp_render_cli>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hp_render_output"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/hp_render_output.cmake")
 add_test(NAME tools.hp-render.usage-error COMMAND hp_render_cli --graph mix)
 set_tests_properties(tools.hp-render.usage-error PROPERTIES WILL_FAIL TRUE)
+
+# hp-timing-harness smoke checks with the simulated device (no audio device is opened): a run on
+# an idle machine passes, and a run whose device thread stalls once fails with a late start. The
+# period is long enough (21 ms) for a loaded test machine to keep up.
+if(TARGET hp_timing_harness)
+    set(HP_HARNESS_SIMULATE --simulate --runs 1 --seconds 2 --edits 4 --period 1024 --workers 1)
+    add_test(NAME tools.hp-timing-harness.simulate COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE})
+    add_test(NAME tools.hp-timing-harness.simulate-stall
+        COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE} --simulate-stall 200)
+    set_tests_properties(tools.hp-timing-harness.simulate-stall PROPERTIES
+        PASS_REGULAR_EXPRESSION "late starts [1-9][0-9]*,.* -> FAIL")
+    set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall PROPERTIES
+        TIMEOUT 60
+        RUN_SERIAL TRUE)
+endif()

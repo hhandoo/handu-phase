@@ -131,7 +131,7 @@ struct RenderBlock {
     std::int64_t stream_frame = 0;   ///< frames rendered by this stream before this block
     double sample_rate = 0.0;
     std::uint64_t wake_ticks = 0;    ///< clock at audio-thread wake-up (0 if not measured)
-    std::uint64_t budget_ticks = 0;  ///< time available for this block, in the same clock
+    std::uint64_t budget_ticks = 0;  ///< time after wake_ticks by which this block is due, same clock
     bool first_block = false;        ///< first block since start()
     bool device_underrun = false;    ///< the device ran out of data since the previous block
 };

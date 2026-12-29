@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 
@@ -89,7 +90,10 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
 
     if (xrun_ != nullptr && clock_now_ != nullptr && info.budget_ticks != 0 && info.start_ticks != 0) {
         const std::uint64_t end = clock_now_(clock_context_);
-        const std::uint64_t deadline = info.start_ticks + info.budget_ticks;
+        // Saturating: a budget that would pass the end of the tick range has no deadline.
+        const std::uint64_t deadline = info.budget_ticks > std::numeric_limits<std::uint64_t>::max() - info.start_ticks
+                                           ? std::numeric_limits<std::uint64_t>::max()
+                                           : info.start_ticks + info.budget_ticks;
         if (end > deadline) {
             xrun_->deadline_miss(ctx.sample_time, end - deadline);
         }

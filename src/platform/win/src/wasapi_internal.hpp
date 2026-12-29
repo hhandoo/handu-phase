@@ -121,6 +121,11 @@ HRESULT activate_client(IMMDevice* device, ComPtr<IAudioClient>& client, ComPtr<
 
 class SessionEvents;
 
+/// For tests: called by a session notification after it has passed the gate and before it uses
+/// the stream, so a test can hold a notification there while the stream is destroyed. Null
+/// otherwise; notifications are not on the audio thread.
+inline std::atomic<void (*)()> session_notification_hook{nullptr};
+
 class WasapiStream final : public audio::IAudioStream {
 public:
     WasapiStream(const WasapiOptions& options, audio::IRenderCallback& callback);
@@ -143,6 +148,10 @@ public:
 
     /// Any thread (audio thread, session-notification thread). Never blocks or allocates.
     void post(audio::StreamEventKind kind, audio::DisconnectReason reason, HRESULT code) noexcept;
+
+    /// The session-notification sink registered by initialize(), or null. For tests, which call
+    /// it the way the audio service does.
+    [[nodiscard]] IAudioSessionEvents* session_events() const noexcept;
 
 private:
     audio::OpenResult initialize_shared(IMMDevice* device, const audio::StreamRequest& request,

@@ -16,7 +16,20 @@ void store_max(std::atomic<std::uint64_t>& target, std::uint64_t value) noexcept
     }
 }
 
+std::uint64_t minus(std::uint64_t now, std::uint64_t baseline) noexcept {
+    return now > baseline ? now - baseline : 0;
+}
+
 } // namespace
+
+XrunCounts counts_since(const XrunCounts& now, const XrunCounts& baseline) noexcept {
+    XrunCounts c = now;
+    c.late_starts = minus(now.late_starts, baseline.late_starts);
+    c.timeline_discontinuities = minus(now.timeline_discontinuities, baseline.timeline_discontinuities);
+    c.device_discontinuities = minus(now.device_discontinuities, baseline.device_discontinuities);
+    c.deadline_misses = minus(now.deadline_misses, baseline.deadline_misses);
+    return c;
+}
 
 void XrunCounter::late_start(std::int64_t sample_time, std::uint64_t late_by_ticks) noexcept {
     late_starts_.fetch_add(1, std::memory_order_relaxed);
