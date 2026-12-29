@@ -4,8 +4,9 @@
 """Check that the core libraries stay free of operating-system, UI toolkit and platform code.
 
 1. Sources. Every #include and __has_include in src/core must name either a project header
-   ("hp/..." or <hp/...>), a C++20 standard library header, or a compiler intrinsics header from
-   the allow-lists below. '#include MACRO' and '#pragma comment(lib, ...)' are rejected because
+   ("hp/..." or <hp/...>), a C++20 standard library header, a compiler intrinsics header, or a
+   header of a reviewed header-only third-party library that is itself OS-free (nlohmann/json),
+   from the allow-lists below. '#include MACRO' and '#pragma comment(lib, ...)' are rejected because
    they cannot be checked.
 2. Binaries (optional, repeatable). The shared libraries that a built binary imports must all be
    on the allow-list for its kind and format:
@@ -20,10 +21,10 @@
    The run-time allow-lists hold the C and C++ run-time libraries only (and the sanitizer run-time
    DLL on Windows); libgcc_s is accepted on Linux. The platform allow-lists add only libraries
    the platform layer links today (on Windows: AVRT for MMCSS, OLE32 for the COM calls of the
-   WASAPI back end); a new operating-system library is added there in the same reviewed change
-   that links it. If no tool can read a binary, or the
-   tool output lists no imported library at all, the check fails with exit code 2 rather than
-   passing silently.
+   WASAPI back end, BCRYPT for the random temporary names of the project file-system layer); a
+   new operating-system library is added there in the same reviewed change that links it. If no
+   tool can read a binary, or the tool output lists no imported library at all, the check fails
+   with exit code 2 rather than passing silently.
 
 Exit codes: 0 no findings, 1 findings, 2 usage or configuration error (including a missing tool).
 
@@ -67,6 +68,13 @@ immintrin.h xmmintrin.h emmintrin.h pmmintrin.h tmmintrin.h smmintrin.h nmmintri
 x86intrin.h intrin.h arm_neon.h arm_acle.h
 """.split())
 
+# Headers of reviewed, header-only, OS-free third-party libraries (the project file format uses
+# nlohmann/json; see docs/third-party.md). Adding an entry requires review that the library
+# makes no operating-system calls.
+THIRD_PARTY_HEADERS = frozenset("""
+nlohmann/json.hpp nlohmann/json_fwd.hpp
+""".split())
+
 INCLUDE_RE = re.compile(r"^\s*#\s*include\s*(?P<spec><[^>]*>|\"[^\"]*\"|\S+)")
 HAS_INCLUDE_RE = re.compile(r"__has_include\s*\(\s*(?P<spec><[^>]*>|\"[^\"]*\")\s*\)")
 PRAGMA_LIB_RE = re.compile(r"^\s*#\s*pragma\s+comment\s*\(\s*lib\b")
@@ -105,9 +113,10 @@ PE_PLATFORM_ALLOWED = PE_ALLOWED + [
     re.compile(p, re.IGNORECASE) for p in (
         r"avrt\.dll",                           # MMCSS thread registration (src/platform/win)
         r"ole32\.dll",                          # COM for the WASAPI back end (src/platform/win)
+        r"bcrypt\.dll",                         # BCryptGenRandom, project file system (src/platform/win)
     )
 ]
-ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # no Linux platform layer yet
+ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # the POSIX layer needs only the C and C++ run-time
 
 ALLOW_LISTS = {
     ("core", "pe"): (PE_ALLOWED, "PE run-time"),
@@ -126,9 +135,10 @@ def check_include(spec: str) -> str | None:
         return "quoted includes in core must name a project header under hp/"
     if spec.startswith("<") and spec.endswith(">"):
         name = spec[1:-1].strip()
-        if name.startswith("hp/") or name in STANDARD_HEADERS or name in INTRINSIC_HEADERS:
+        if (name.startswith("hp/") or name in STANDARD_HEADERS or name in INTRINSIC_HEADERS
+                or name in THIRD_PARTY_HEADERS):
             return None
-        return "not a standard library, intrinsics or project header"
+        return "not a standard library, intrinsics, reviewed third-party or project header"
     return "computed include cannot be checked"
 
 
