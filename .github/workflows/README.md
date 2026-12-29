@@ -16,7 +16,7 @@ longer fuzz runs):
   plugin and scanner test binaries. AddressSanitizer builds do not set `/DEPENDENTLOADFLAG`, so the
   hardening check skips only that flag for them.
 - **windows-ui** (windows-2025): installs Qt 6.12.1 for MSVC (only the `qtbase` and `qtdeclarative`
-  archives and the licence texts of their source tarballs, with `tools/ci/fetch_qt.py` from the
+  archives and the licence texts of their source tarballs (plus the qtsvg source tarball, whose LICENSES folder holds texts that the qtbase licence data cites), with `tools/ci/fetch_qt.py` from the
   files pinned by SHA-256 in `tools/ci/qt-6.12.1-msvc2022_64.json`), builds `handuphase.exe` and
   `hp_ui_tests.exe` with `HP_BUILD_UI=ON` (MSVC release), runs the UI tests (ctest label `ui`) on
   the offscreen platform, checks the imports of both executables against the UI allow-list

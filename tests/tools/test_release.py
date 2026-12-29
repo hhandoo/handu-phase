@@ -396,7 +396,6 @@ class SourceBundleTest(FakeProject):
         self.assertTrue(any("hash differs" in p for p in source_bundle.verify(tampered)))
 
 
-@unittest.skipUnless(sys.platform == "win32", "the socket sampler uses the Windows socket tables")
 class DryRunTrimTest(Temp):
     def test_trim_keeps_the_report_and_the_logs(self) -> None:
         out = self.tmp / "out"
@@ -414,6 +413,7 @@ class DryRunTrimTest(Temp):
                                  "logs/deploy.log"]))
 
 
+@unittest.skipUnless(sys.platform == "win32", "the socket sampler uses the Windows socket tables")
 class NetcheckTest(unittest.TestCase):
     def run_netcheck(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-I", str(RELEASE / "netcheck.py"), *args], capture_output=True,

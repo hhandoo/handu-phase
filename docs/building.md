@@ -227,9 +227,9 @@ ctest --test-dir out/build/ui -L ui
 ```
 
 The CI job `windows-ui` installs Qt with `tools/ci/fetch_qt.py`, which downloads only the qtbase
-and qtdeclarative archives and the licence texts of their source tarballs, each pinned by SHA-256
+and qtdeclarative archives and the licence texts of their source tarballs (plus the qtsvg source tarball, whose LICENSES folder holds texts that the qtbase licence data cites), each pinned by SHA-256
 in `tools/ci/qt-6.12.1-msvc2022_64.json`, and needs the 7z program of 7-Zip. The same script gives
-a minimal local Qt (about 330 MB of downloads); use `<Qt>/6.12.1/msvc2022_64` as
+a minimal local Qt (about 335 MB of downloads); use `<Qt>/6.12.1/msvc2022_64` as
 `CMAKE_PREFIX_PATH`:
 
 ```

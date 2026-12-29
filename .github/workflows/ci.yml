@@ -294,7 +294,7 @@ jobs:
           $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
 
       # Installs only the qtbase and qtdeclarative archives (Core, Gui, Widgets, Test, Qml, Quick
-      # and their plug-ins) and the licence texts of their source tarballs, from the files pinned
+      # and their plug-ins) and the licence texts of their source tarballs (plus the qtsvg source tarball, whose LICENSES folder holds texts that the qtbase licence data cites), from the files pinned
       # by SHA-256 in tools/ci/qt-6.12.1-msvc2022_64.json. Every file is checked before anything
       # is extracted; the runner's 7z unpacks the binary archives. No add-on module is requested
       # and no package index is used. Sets QT_ROOT_DIR.
