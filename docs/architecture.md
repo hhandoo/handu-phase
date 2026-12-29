@@ -153,6 +153,10 @@ use the same interface.
   audio thread never waits for any of this. A latency change compiles a new plan with new delay
   compensation, a parameter rescan reads the parameter list again, and a "state changed" request
   is passed to a listener that the project layer implements to mark the document as changed.
+- **Note ids.** Every note-on reaches a CLAP plugin with a concrete note id (one is generated
+  when the source has none), and note-offs, chokes and expressions sent with wildcards reach each
+  voice they address with its concrete id, port, channel and key. The plugin's note-end events
+  are reported back the way the source addressed the note.
 - **Missing plugins** become placeholder nodes that keep the saved state and channel layout,
   output silence and are written back unchanged when the project is saved.
 - **Safe loading.** Every executable restricts the library search path before it does anything

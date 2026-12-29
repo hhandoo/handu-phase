@@ -8,6 +8,7 @@
 #include <clap/clap.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -184,6 +185,165 @@ clap_sectime to_sectime(double seconds) noexcept {
     return static_cast<clap_sectime>(seconds * static_cast<double>(CLAP_SECTIME_FACTOR));
 }
 
+/// Note ids for one instance (audio thread, real-time: fixed capacity, no allocation).
+///
+/// Every note-on reaches the plugin with a concrete note id: the source's id if it gave one,
+/// otherwise one generated here from the upper half of the id range (kFirstGeneratedId and up,
+/// skipping ids of sounding voices). A note-off, choke or expression addressed with wildcards
+/// (-1 for id, port, channel or key) is sent once per tracked voice it matches, with that voice's
+/// concrete id, port, channel and key; one that matches no tracked voice is passed on unchanged.
+/// A NOTE_END from the plugin is translated back to the source's id (-1 if the source gave none)
+/// and the voice's concrete port, channel and key, and ends the voice.
+///
+/// A voice is tracked from its note-on until the plugin ends it (NOTE_END) or the host chokes it.
+/// A plugin that never sends NOTE_END would fill the table, so a full table makes room by
+/// forgetting the oldest released voice, or else the oldest voice.
+class NoteTracker {
+public:
+    static constexpr std::size_t kCapacity = 256;
+    static constexpr std::int32_t kFirstGeneratedId = 0x4000'0000;
+
+    struct Voice {
+        std::int32_t clap_id = -1;
+        std::int32_t source_id = -1;
+        std::int16_t port = 0;
+        std::int16_t channel = 0;
+        std::int16_t key = 0;
+        bool released = false;
+        std::uint64_t age = 0;
+    };
+
+    void clear() noexcept { count_ = 0; }
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+
+    /// A note-on with concrete port, channel and key. Returns the id to send to the plugin.
+    std::int32_t note_on(const plugin::Event& event) noexcept {
+        std::int32_t id = event.note_id;
+        if (id >= 0) {
+            // A reused source id names a new voice; forget the old one.
+            for (std::size_t i = 0; i < count_;) {
+                if (voices_[i].clap_id == id) {
+                    erase(i);
+                } else {
+                    ++i;
+                }
+            }
+        } else {
+            id = generate();
+        }
+        if (count_ == kCapacity) {
+            erase(eviction_candidate());
+        }
+        Voice& v = voices_[count_++];
+        v.clap_id = id;
+        v.source_id = event.note_id;
+        v.port = event.port;
+        v.channel = event.channel;
+        v.key = event.key;
+        v.released = false;
+        v.age = ++clock_;
+        return id;
+    }
+
+    /// Calls emit(voice) for every tracked voice that `event` addresses (see matches()). Note-offs
+    /// skip voices already released and mark the others released; chokes end them. Returns the
+    /// number of voices matched.
+    template <class Emit>
+    std::size_t address(const plugin::Event& event, Emit&& emit) noexcept {
+        std::size_t matched = 0;
+        for (std::size_t i = 0; i < count_;) {
+            Voice& v = voices_[i];
+            if (!matches(v, event) || (event.type == plugin::EventType::NoteOff && v.released)) {
+                ++i;
+                continue;
+            }
+            ++matched;
+            emit(static_cast<const Voice&>(v));
+            if (event.type == plugin::EventType::NoteOff) {
+                v.released = true;
+            }
+            if (event.type == plugin::EventType::NoteChoke) {
+                erase(i);
+            } else {
+                ++i;
+            }
+        }
+        return matched;
+    }
+
+    /// A NOTE_END from the plugin. Copies the voice it ends into `out`, forgets it and returns
+    /// true; false if no tracked voice matches.
+    bool note_end(std::int32_t clap_id, std::int16_t port, std::int16_t channel, std::int16_t key,
+                  Voice& out) noexcept {
+        std::size_t best = count_;
+        for (std::size_t i = 0; i < count_; ++i) {
+            const Voice& v = voices_[i];
+            if (clap_id >= 0) {
+                if (v.clap_id == clap_id) {
+                    best = i;
+                    break;
+                }
+                continue;
+            }
+            // No id: the oldest voice on that key, released ones first.
+            if ((port >= 0 && v.port != port) || (channel >= 0 && v.channel != channel) || (key >= 0 && v.key != key)) {
+                continue;
+            }
+            if (best == count_ || (v.released && !voices_[best].released) ||
+                (v.released == voices_[best].released && v.age < voices_[best].age)) {
+                best = i;
+            }
+        }
+        if (best == count_) {
+            return false;
+        }
+        out = voices_[best];
+        erase(best);
+        return true;
+    }
+
+private:
+    /// CLAP matching: every field that is not a wildcard must be equal. The event's note id is
+    /// the source's, so it is compared with the voice's source id.
+    static bool matches(const Voice& v, const plugin::Event& e) noexcept {
+        return (e.note_id < 0 || v.source_id == e.note_id) && (e.port < 0 || v.port == e.port) &&
+               (e.channel < 0 || v.channel == e.channel) && (e.key < 0 || v.key == e.key);
+    }
+
+    std::int32_t generate() noexcept {
+        for (;;) {
+            const std::int32_t id = next_;
+            next_ = next_ == std::numeric_limits<std::int32_t>::max() ? kFirstGeneratedId : next_ + 1;
+            bool used = false;
+            for (std::size_t i = 0; i < count_ && !used; ++i) {
+                used = voices_[i].clap_id == id;
+            }
+            if (!used) {
+                return id; // at most kCapacity ids are in use, so this ends
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t eviction_candidate() const noexcept {
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < count_; ++i) {
+            const Voice& v = voices_[i];
+            const Voice& b = voices_[best];
+            if ((v.released && !b.released) || (v.released == b.released && v.age < b.age)) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    void erase(std::size_t index) noexcept { voices_[index] = voices_[--count_]; }
+
+    std::array<Voice, kCapacity> voices_{};
+    std::size_t count_ = 0;
+    std::int32_t next_ = kFirstGeneratedId;
+    std::uint64_t clock_ = 0;
+};
+
 class ClapInstance final : public plugin::PluginInstance {
 public:
     ClapInstance(std::shared_ptr<ClapModule> module, plugin::PluginDescriptor descriptor, const HostOptions& options)
@@ -279,6 +439,7 @@ public:
         // This activation is the restart an earlier request asked for; a request the plugin
         // makes during activate() stays.
         restart_requested_.store(false, std::memory_order_relaxed);
+        notes_.clear();
         if (!plugin_->activate(plugin_, sample_rate, std::max<std::uint32_t>(min_frames, 1), max_frames)) {
             return false;
         }
@@ -293,6 +454,7 @@ public:
         }
         plugin_->deactivate(plugin_);
         active_ = false;
+        notes_.clear();
     }
     [[nodiscard]] bool is_active() const noexcept override { return active_; }
 
@@ -320,6 +482,7 @@ public:
             const AudioScope audio;
             plugin_->reset(plugin_);
         }
+        notes_.clear(); // the plugin has no voices left
     }
 
     plugin::ProcessStatus process(const plugin::ProcessContext& context) noexcept override {
@@ -333,13 +496,7 @@ public:
 
         in_event_count_ = 0;
         for (const plugin::Event& event : context.in_events) {
-            if (in_event_count_ == in_events_.size()) {
-                ++dropped_in_events_;
-                continue;
-            }
-            if (convert_event(event, context.frames, in_events_[in_event_count_])) {
-                ++in_event_count_;
-            }
+            convert_input(event, context.frames);
         }
         out_target_ = context.out_events;
 
@@ -515,6 +672,7 @@ public:
 
     // Diagnostics for tests and the plugin manager.
     [[nodiscard]] std::uint64_t dropped_input_events() const noexcept { return dropped_in_events_; }
+    [[nodiscard]] std::size_t tracked_notes() const noexcept { return notes_.size(); }
 
 private:
     struct StateWriter {
@@ -643,6 +801,63 @@ private:
         }
     }
 
+    /// Audio thread. Appends one converted event to the process call's input list.
+    void push_input(const ClapEvent& event) noexcept {
+        if (in_event_count_ == in_events_.size()) {
+            ++dropped_in_events_;
+            return;
+        }
+        in_events_[in_event_count_++] = event;
+    }
+
+    /// Audio thread. Converts one host event into one or more CLAP events, with note ids made
+    /// concrete by the note tracker (see NoteTracker). Parameter and MIDI events pass unchanged.
+    void convert_input(const plugin::Event& event, std::uint32_t frames) noexcept {
+        ClapEvent out;
+        if (!convert_event(event, frames, out)) {
+            return;
+        }
+        switch (event.type) {
+        case plugin::EventType::NoteOn:
+            if (in_event_count_ == in_events_.size()) {
+                ++dropped_in_events_; // not sent, so not tracked either
+                return;
+            }
+            out.note.note_id = notes_.note_on(event);
+            push_input(out);
+            return;
+        case plugin::EventType::NoteOff:
+        case plugin::EventType::NoteChoke:
+        case plugin::EventType::NoteExpression: {
+            const bool expression = event.type == plugin::EventType::NoteExpression;
+            const std::size_t matched = notes_.address(event, [&](const NoteTracker::Voice& voice) {
+                ClapEvent concrete = out;
+                if (expression) {
+                    concrete.expression.note_id = voice.clap_id;
+                    concrete.expression.port_index = voice.port;
+                    concrete.expression.channel = voice.channel;
+                    concrete.expression.key = voice.key;
+                } else {
+                    concrete.note.note_id = voice.clap_id;
+                    concrete.note.port_index = voice.port;
+                    concrete.note.channel = voice.channel;
+                    concrete.note.key = voice.key;
+                }
+                push_input(concrete);
+            });
+            if (matched == 0) {
+                push_input(out); // no tracked voice: the plugin matches the wildcards itself
+            }
+            return;
+        }
+        case plugin::EventType::NoteEnd:
+        case plugin::EventType::ParamValue:
+        case plugin::EventType::Midi:
+            push_input(out);
+            return;
+        }
+    }
+
     static bool convert_event(const plugin::Event& event, std::uint32_t frames, ClapEvent& out) noexcept {
         out = ClapEvent{};
         clap_event_header_t& header = out.header;
@@ -657,8 +872,8 @@ private:
             // CLAP addresses notes by (port, channel, key, note_id), where -1 is a wildcard. A
             // note-on must name a concrete port, channel (0..15) and key (0..127): one without is
             // invalid, and some plugins misbehave on it, so it is not passed on. Off, choke and
-            // end events may use wildcards ("every voice on channel 3"), and note_id -1 means
-            // "no note id" everywhere; both are passed through unchanged.
+            // expression events may use wildcards ("every voice on channel 3"); convert_input()
+            // replaces them with the concrete values of the voices they address.
             if (event.type == plugin::EventType::NoteOn &&
                 (event.port < 0 || event.channel < 0 || event.channel > 15 || event.key < 0 || event.key > 127)) {
                 return false;
@@ -745,6 +960,16 @@ private:
             out.channel = n->channel;
             out.key = n->key;
             out.value = std::isfinite(n->velocity) ? n->velocity : 0.0;
+            NoteTracker::Voice voice;
+            if (event->type == CLAP_EVENT_NOTE_END &&
+                instance->notes_.note_end(n->note_id, n->port_index, n->channel, n->key, voice)) {
+                // Report the voice the way the source addressed it: its own id (or none) and the
+                // concrete port, channel and key.
+                out.note_id = voice.source_id;
+                out.port = voice.port;
+                out.channel = voice.channel;
+                out.key = voice.key;
+            }
         } else if (event->type == CLAP_EVENT_MIDI && event->size >= sizeof(clap_event_midi_t)) {
             const auto* m = reinterpret_cast<const clap_event_midi_t*>(event);
             out.type = plugin::EventType::Midi;
@@ -945,6 +1170,7 @@ private:
     std::size_t in_event_count_ = 0;
     plugin::EventBuffer* out_target_ = nullptr;
     std::uint64_t dropped_in_events_ = 0;
+    NoteTracker notes_; // audio thread while processing; cleared on (de)activation and reset
 
     std::atomic<bool> callback_requested_{false};
     std::atomic<bool> restart_requested_{false};

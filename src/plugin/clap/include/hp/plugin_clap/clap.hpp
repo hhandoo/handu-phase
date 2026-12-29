@@ -16,6 +16,11 @@
 //                 inactive plugin, and returns the rest as hp::plugin::kHostRequest* bits for
 //                 the host (restart, process, latency, parameter rescan, state dirty), which
 //                 hp::plugin::PluginHost carries out
+//   note ids      every note-on reaches the plugin with a concrete note id (generated when the
+//                 source has none); note-offs, chokes and expressions addressed with wildcards are
+//                 sent to each matching voice with its concrete id, port, channel and key, and
+//                 the plugin's NOTE_END events are reported with the source's id and the voice's
+//                 concrete port, channel and key. Parameter events are passed unchanged.
 //
 // Every value read from the plugin is bounded: strings are cut to the hp::plugin limits and
 // checked as UTF-8, port and parameter counts are capped, and state is limited to
