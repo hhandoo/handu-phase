@@ -47,6 +47,7 @@ add_executable(hp_core_tests
     core/test_sha256.cpp
     core/test_skeleton.cpp
     core/test_timing.cpp
+    core/test_update.cpp
     fuzz/fuzz_targets.cpp
     fuzz/fuzz_targets.hpp)
 target_include_directories(hp_core_tests PRIVATE core fuzz)
@@ -81,6 +82,31 @@ if(TARGET hp::platform_win)
     catch_discover_tests(hp_platform_win_tests
         DISCOVERY_MODE PRE_TEST
         TEST_PREFIX "platform.win.")
+endif()
+
+# SEC-001 (a): the Windows UpdateProbe against a loopback server. The probe source is compiled
+# here again with HP_UPDATE_PROBE_TESTING, which adds the loopback endpoint; the library that
+# programs link (hp::update_probe_win) has no such entry point.
+if(TARGET hp::update_probe_win)
+    add_executable(hp_update_probe_tests
+        "${PROJECT_SOURCE_DIR}/src/platform/win/src/update_probe.cpp"
+        "${PROJECT_SOURCE_DIR}/src/platform/win/src/update_probe_internal.hpp"
+        core/support/temp_dir.hpp
+        platform/test_update_probe_win.cpp)
+    target_include_directories(hp_update_probe_tests PRIVATE
+        core
+        "${PROJECT_SOURCE_DIR}/src/platform/win/include"
+        "${PROJECT_SOURCE_DIR}/src/platform/win/src")
+    target_link_libraries(hp_update_probe_tests PRIVATE
+        hp::update hp::platform_fs winhttp ws2_32 Catch2::Catch2WithMain)
+    target_compile_definitions(hp_update_probe_tests PRIVATE
+        HP_UPDATE_PROBE_TESTING UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    hp_target_defaults(hp_update_probe_tests)
+    set_target_properties(hp_update_probe_tests PROPERTIES FOLDER "tests")
+    catch_discover_tests(hp_update_probe_tests
+        DISCOVERY_MODE PRE_TEST
+        TEST_PREFIX "platform.win.update."
+        PROPERTIES TIMEOUT 120)
 endif()
 
 # ---- test plugins -------------------------------------------------------------------------------
@@ -295,10 +321,12 @@ endif()
 
 # Fuzz targets. With HP_FUZZ (clang) they link libFuzzer; otherwise they link a driver that
 # replays the seed corpus plus a fixed number of random mutations, and run as ctest tests.
-set(HP_FUZZ_TARGETS document json bundle_path)
+set(HP_FUZZ_TARGETS document json bundle_path update_response)
 set(HP_FUZZ_CORPUS_document document)
 set(HP_FUZZ_CORPUS_json document)
 set(HP_FUZZ_CORPUS_bundle_path bundle_path)
+set(HP_FUZZ_CORPUS_update_response update_response)
+set(HP_FUZZ_LIBRARY_update_response hp::update)
 if(HP_FUZZ AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     message(FATAL_ERROR "HP_FUZZ needs clang (libFuzzer)")
 endif()
@@ -310,7 +338,11 @@ foreach(target IN LISTS HP_FUZZ_TARGETS)
     else()
         add_executable(hp_fuzz_${target} fuzz/fuzz_${target}.cpp fuzz/replay_main.cpp)
     endif()
-    target_link_libraries(hp_fuzz_${target} PRIVATE hp::project)
+    if(DEFINED HP_FUZZ_LIBRARY_${target})
+        target_link_libraries(hp_fuzz_${target} PRIVATE ${HP_FUZZ_LIBRARY_${target}})
+    else()
+        target_link_libraries(hp_fuzz_${target} PRIVATE hp::project)
+    endif()
     hp_target_defaults(hp_fuzz_${target})
     set_target_properties(hp_fuzz_${target} PROPERTIES FOLDER "tests/fuzz")
     set(corpus "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${HP_FUZZ_CORPUS_${target}}")
