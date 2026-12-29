@@ -3,7 +3,8 @@
 
 version = 1
 
-# Files that cannot carry an SPDX header comment (Markdown, JSON) are covered here.
+# Files that cannot carry an SPDX header comment (Markdown, JSON, fuzz corpus inputs) are
+# covered here.
 # Source files (C++, CMake, scripts) carry their own SPDX headers.
 
 [[annotations]]
@@ -16,6 +17,7 @@ path = [
     "docs/**",
     ".github/**",
     "tools/**.md",
+    "tests/fuzz/corpus/**",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 The handuPHASE contributors"

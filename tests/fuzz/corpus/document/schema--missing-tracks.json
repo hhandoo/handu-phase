@@ -1,0 +1,28 @@
+{
+  "format": "handuphase.project",
+  "schema": 1,
+  "minReader": 1,
+  "writer": "handuPHASE 0.0.0",
+  "project": {
+    "id": "prj1",
+    "name": "Corpus",
+    "sampleRate": 48000,
+    "ticksPerQuarter": 960,
+    "tempo": {
+      "bpm": 120.0,
+      "numerator": 4,
+      "denominator": 4
+    },
+    "media": [
+      {
+        "id": "med1",
+        "location": "bundle",
+        "path": "media/recorded/take.wav",
+        "size": 1000,
+        "lengthSamples": "48000",
+        "sampleRate": 48000,
+        "sha256": ""
+      }
+    ]
+  }
+}

@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 The handuPHASE contributors
+
+// Tests for the bundle save procedure and open-with-recovery, on the in-memory file system.
+// The crash-consistency test stops a save after every possible number of primitive steps and
+// checks that opening the bundle afterwards always yields the old or the new document.
+
+#include "hp/project/bundle.hpp"
+#include "hp/project/sha256.hpp"
+#include "hp/test/memory_fs.hpp"
+#include "hp/test/project_fixtures.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+
+using namespace hp::project;
+using hp::test::MemoryFs;
+
+namespace {
+
+std::string text_of(const Project& p) {
+    const SerializeResult s = serialize_document(p);
+    REQUIRE(s.ok());
+    return s.text;
+}
+
+void put_file_states(MemoryFs& fs, std::uint64_t seed) {
+    std::string sha;
+    REQUIRE(put_state(fs, hp::test::file_state_bytes(seed), sha).ok());
+}
+
+std::size_t count_temps(const MemoryFs& fs) {
+    std::size_t n = 0;
+    for (const std::string& f : fs.files()) {
+        const std::size_t slash = f.rfind('/');
+        if (is_temp_name(slash == std::string::npos ? f : f.substr(slash + 1))) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("a new bundle gets the full layout and a first save", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    for (const char* folder : {"media", "media/recorded", "media/imported", "state", "snapshots", "backups",
+                               "renders", "cache"}) {
+        DirEntry e;
+        REQUIRE(fs.stat(folder, e).ok());
+        CHECK(e.kind == EntryKind::folder);
+    }
+    const Project p = hp::test::make_project(1);
+    put_file_states(fs, 1);
+    const SaveResult saved = save_project(fs, p);
+    REQUIRE(saved.ok());
+    CHECK(saved.backup.empty()); // nothing to back up yet
+    CHECK(fs.get("project.hdp.json") == text_of(p));
+
+    const OpenResult opened = open_project(fs);
+    REQUIRE(opened.status == OpenStatus::ok);
+    CHECK(opened.missing_state.empty());
+    CHECK(text_of(opened.load.project) == text_of(p));
+}
+
+TEST_CASE("each save keeps the previous document as a numbered backup", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    SaveOptions options;
+    options.keep_backups = 3;
+    std::vector<std::string> texts;
+    for (std::uint64_t g = 0; g < 6; ++g) {
+        const Project p = hp::test::make_generation(g, 2000);
+        texts.push_back(text_of(p));
+        REQUIRE(save_project(fs, p, options).ok());
+    }
+    std::vector<NumberedFile> backups;
+    REQUIRE(list_numbered(fs, "backups", "project-", ".hdp.json", backups).ok());
+    REQUIRE(backups.size() == 3);
+    CHECK(backups[0].path == "backups/project-000003.hdp.json");
+    CHECK(backups[2].path == "backups/project-000005.hdp.json");
+    CHECK(fs.get(backups[2].path) == texts[4]); // newest backup is the previous document
+    CHECK(fs.get("project.hdp.json") == texts[5]);
+    CHECK(count_temps(fs) == 0);
+}
+
+TEST_CASE("a project whose file-based state is missing is not saved", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    const SaveResult r = save_project(fs, hp::test::make_project(2));
+    CHECK_FALSE(r.ok());
+    CHECK_FALSE(fs.has("project.hdp.json"));
+    put_file_states(fs, 2);
+    CHECK(save_project(fs, hp::test::make_project(2)).ok());
+    // A state file that disappears later is reported on open, not fatal.
+    for (const std::string& f : fs.files()) {
+        if (f.rfind("state/", 0) == 0) {
+            REQUIRE(fs.remove_file(f).ok());
+        }
+    }
+    const OpenResult opened = open_project(fs);
+    CHECK(opened.status == OpenStatus::ok);
+    CHECK(opened.missing_state.size() == 1);
+}
+
+TEST_CASE("state files are content-addressed and written once", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    std::string a;
+    std::string b;
+    REQUIRE(put_state(fs, "same bytes", a).ok());
+    const auto steps = fs.steps_taken();
+    REQUIRE(put_state(fs, "same bytes", b).ok());
+    CHECK(a == b);
+    CHECK(fs.steps_taken() == steps); // nothing written the second time
+    CHECK(fs.get("state/" + a + ".bin") == "same bytes");
+    // A link at the state file's name is refused, never written through.
+    fs.put_link("state/" + sha256_hex("other") + ".bin");
+    std::string c;
+    CHECK(put_state(fs, "other", c).error == FsError::link);
+}
+
+TEST_CASE("a crash at any step of a save leaves the old or the new document", "[project][bundle][crash]") {
+    MemoryFs base;
+    REQUIRE(create_layout(base).ok());
+    const Project old_project = hp::test::make_generation(1, 4000);
+    const Project new_project = hp::test::make_generation(2, 4000);
+    REQUIRE(save_project(base, old_project).ok());
+    const std::string old_text = text_of(old_project);
+    const std::string new_text = text_of(new_project);
+
+    std::size_t crashes = 0;
+    std::size_t saw_old = 0;
+    std::size_t saw_new = 0;
+    for (std::int64_t k = 0;; ++k) {
+        MemoryFs fs;
+        fs.assign_from(base);
+        fs.crash_after(k);
+        const SaveResult r = save_project(fs, new_project);
+        if (!fs.crashed()) {
+            REQUIRE(r.ok());
+            CHECK(fs.get("project.hdp.json") == new_text);
+            break;
+        }
+        ++crashes;
+        fs.restart();
+        const OpenResult opened = open_project(fs);
+        INFO("crash after " << k << " steps: " << open_status_name(opened.status));
+        REQUIRE(opened.status == OpenStatus::ok);
+        const std::string now = fs.get("project.hdp.json");
+        REQUIRE((now == old_text || now == new_text));
+        (now == old_text ? saw_old : saw_new) += 1;
+        CHECK(count_temps(fs) == 0); // recovery cleaned up
+        REQUIRE(k < 1000);
+    }
+    CHECK(crashes >= 8); // backup (4 steps), document (4 steps), plus folder and pruning
+    CHECK(saw_old > 0);
+}
+
+TEST_CASE("a crash during the first save of a new bundle is recovered", "[project][bundle][crash]") {
+    const Project p = hp::test::make_generation(7, 3000);
+    const std::string text = text_of(p);
+    std::size_t recovered = 0;
+    for (std::int64_t k = 0;; ++k) {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.crash_after(k);
+        (void)save_project(fs, p);
+        if (!fs.crashed()) {
+            break;
+        }
+        fs.restart();
+        const OpenResult opened = open_project(fs);
+        INFO("crash after " << k << " steps: " << open_status_name(opened.status));
+        if (opened.status == OpenStatus::not_found) {
+            // Crashed before the temporary file was complete: there is no document yet.
+            CHECK_FALSE(fs.has("project.hdp.json"));
+        } else {
+            // Crashed after the temporary file was complete but before the rename: recovery
+            // finishes the rename.
+            REQUIRE(opened.status == OpenStatus::recovered);
+            CHECK(fs.get("project.hdp.json") == text);
+            CHECK(count_temps(fs) == 0);
+            ++recovered;
+        }
+        REQUIRE(k < 100);
+    }
+    CHECK(recovered == 1);
+}
+
+TEST_CASE("a missing document is restored from a complete temporary file or a backup", "[project][bundle]") {
+    const std::string gen1 = text_of(hp::test::make_generation(1, 2000));
+    const std::string gen2 = text_of(hp::test::make_generation(2, 2000));
+
+    SECTION("one complete temporary file") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("backups/project-000001.hdp.json", gen1);
+        fs.put(temp_name_for("project.hdp.json", 0xabc), gen2);
+        fs.put(temp_name_for("project.hdp.json", 0xdef), gen2.substr(0, 100)); // torn, ignored
+        const OpenResult r = open_project(fs);
+        REQUIRE(r.status == OpenStatus::recovered);
+        CHECK(r.recovered_from == temp_name_for("project.hdp.json", 0xabc));
+        CHECK(fs.get("project.hdp.json") == gen2);
+        CHECK(count_temps(fs) == 0);
+    }
+    SECTION("only backups") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("backups/project-000001.hdp.json", gen1);
+        fs.put("backups/project-000002.hdp.json", gen2);
+        fs.put("backups/project-000003.hdp.json", "{ damaged");
+        const OpenResult r = open_project(fs);
+        REQUIRE(r.status == OpenStatus::recovered);
+        CHECK(r.recovered_from == "backups/project-000002.hdp.json"); // newest that loads
+        CHECK(fs.get("project.hdp.json") == gen2);
+    }
+    SECTION("two complete temporary files are ambiguous") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put(temp_name_for("project.hdp.json", 1), gen1);
+        fs.put(temp_name_for("project.hdp.json", 2), gen2);
+        const OpenResult r = open_project(fs);
+        CHECK(r.status == OpenStatus::needs_decision);
+        CHECK(r.candidates.size() == 2);
+        CHECK_FALSE(fs.has("project.hdp.json"));
+    }
+    SECTION("nothing at all") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        CHECK(open_project(fs).status == OpenStatus::not_found);
+    }
+}
+
+TEST_CASE("a damaged or newer document is never replaced automatically", "[project][bundle]") {
+    const std::string gen1 = text_of(hp::test::make_generation(1, 2000));
+
+    SECTION("damaged") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", "{\"format\": \"handuphase.project\", \"schema\": 1, oops");
+        fs.put("backups/project-000004.hdp.json", gen1);
+        const OpenResult r = open_project(fs);
+        REQUIRE(r.status == OpenStatus::needs_decision);
+        REQUIRE(r.candidates.size() == 1);
+        CHECK(fs.get("project.hdp.json").find("oops") != std::string::npos); // untouched
+
+        std::string aside;
+        REQUIRE(restore_document(fs, r.candidates.front(), aside).ok());
+        CHECK(aside == "project.hdp.json.damaged-1");
+        CHECK(fs.get(aside).find("oops") != std::string::npos); // kept for the user
+        CHECK(fs.get("project.hdp.json") == gen1);
+        CHECK(open_project(fs).status == OpenStatus::ok);
+    }
+    SECTION("newer version") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        DecodeResult d = decode_json(gen1);
+        REQUIRE(d.ok());
+        d.value["schema"] = 50;
+        d.value["minReader"] = 40;
+        const std::string newer = canonical_text(d.value);
+        fs.put("project.hdp.json", newer);
+        fs.put("backups/project-000001.hdp.json", gen1);
+        fs.put(temp_name_for("project.hdp.json", 9), "partial");
+        const OpenResult r = open_project(fs);
+        CHECK(r.status == OpenStatus::newer_version);
+        CHECK(fs.get("project.hdp.json") == newer);
+        CHECK(count_temps(fs) == 1); // nothing touched, not even stale files
+    }
+    SECTION("restoring requires a candidate that loads") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", "broken");
+        fs.put("backups/project-000001.hdp.json", "also broken");
+        std::string aside;
+        CHECK_FALSE(restore_document(fs, "backups/project-000001.hdp.json", aside).ok());
+        CHECK(fs.get("project.hdp.json") == "broken");
+        CHECK_FALSE(restore_document(fs, "project.hdp.json", aside).ok());
+        CHECK_FALSE(restore_document(fs, "../elsewhere.json", aside).ok());
+    }
+}
+
+TEST_CASE("links in the bundle are refused by the bundle layer", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    fs.put_link("project.hdp.json");
+    const OpenResult r = open_project(fs);
+    CHECK(r.status == OpenStatus::io_error);
+    CHECK(r.fs.error == FsError::link);
+    CHECK(save_project(fs, hp::test::make_generation(1, 1000), SaveOptions{product_maxima(), 0}).status.error ==
+          FsError::link);
+}
+
+TEST_CASE("the lock file is exclusive", "[project][bundle]") {
+    MemoryFs fs;
+    std::string holder;
+    REQUIRE(acquire_lock(fs, "session A", holder).ok());
+    CHECK(acquire_lock(fs, "session B", holder).error == FsError::exists);
+    CHECK(holder == "session A");
+    REQUIRE(release_lock(fs).ok());
+    CHECK(acquire_lock(fs, "session B", holder).ok());
+}

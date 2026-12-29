@@ -90,12 +90,69 @@ command line with `-D`.
 | `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
 | `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet, and verify every pin (CI runs one configure with it `ON`) |
 | `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a dependency tree is not at its pinned commit or not clean |
+| `HP_FUZZ` | `OFF` | Build the project-format fuzz targets as libFuzzer binaries (clang on Linux, not clang-cl); otherwise they are corpus-replay tests |
+| `HP_BUILD_FUZZERS` | `OFF` | Build coverage-guided libFuzzer executables for the scanner-protocol and scan-cache decoders; needs Clang or clang-cl (see below) |
+| `HP_KILL_TEST_ITERATIONS` | `100` | Number of kills in the `kill.project_save` ctest test |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
 entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
 includes stack protection, stack-clash and control-flow protection, standard-library assertions,
 position-independent executables, full RELRO and a non-executable stack; `_FORTIFY_SOURCE=3` is
 added to optimised builds without sanitizers.
+
+## Kill test and project-format fuzzing
+
+The kill test needs Python 3.10 or newer; without it the test is not registered. To run more
+kills than ctest does, call the harness directly, for example:
+
+```
+python -I tests/kill/kill_test.py out/build/win-msvc-release/tests/hp_kill_child.exe --iterations 1000
+```
+
+It creates its bundle under the system's temporary folder (`--folder` chooses another parent
+folder) and prints the seed, so a failure can be repeated with `--seed`.
+
+Fuzz targets with libFuzzer need clang with its sanitizer run-times:
+
+```
+cmake -S . -B out/build/fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DHP_FUZZ=ON "-DHP_SANITIZERS=address;undefined"
+cmake --build out/build/fuzz --target hp_fuzz_document
+out/build/fuzz/tests/hp_fuzz_document -max_total_time=600 new-corpus tests/fuzz/corpus/document
+```
+
+In other builds the same targets replay the seed corpus plus a fixed number of random mutations
+(`hp_fuzz_<target> --mutate=N --seed=S <files or folders>`); a failing input is written to
+`hp-fuzz-failure.bin` in the current folder.
+
+## Scanner decoder fuzzing
+
+The decoders that read data from the scanner process (the scanner protocol and the scan cache)
+have libFuzzer targets in `tests/fuzz`. Every test run replays a fixed, seeded mutation run
+through them inside `hp_core_tests`; for coverage-guided fuzzing, build with Clang or clang-cl
+and `HP_BUILD_FUZZERS=ON`, write the seed corpus and start the fuzzer:
+
+```sh
+cmake --preset win-clangcl-release -B out/build/fuzz -DHP_BUILD_FUZZERS=ON
+cmake --build out/build/fuzz --target hp_fuzz_scan_protocol hp_fuzz_scan_cache
+mkdir out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache --write-seeds=out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache out/build/fuzz/corpus -max_total_time=120
+```
+
+On Linux, use a Clang preset; adding `-DHP_SANITIZERS=address;undefined` also checks memory and
+undefined behaviour while fuzzing.
+
+## Plugin tests
+
+The plugin tests use only plugins built from `tests/plugins`; no third-party plugin is loaded.
+On Windows, `hp_scanner_win_tests` starts `hp-scanner.exe` against copies of them in temporary
+folders: crash, hang and slow-start attribution, the rescan of an unchanged folder, and the
+planted-library matrix, which plants a second copy of a plugin dependency in the scanner's
+current directory, in a folder on `PATH` and next to the scanner executable and checks that only
+the copy in the plugin's own folder is ever loaded. The test plugins are linked without
+`/DEPENDENTLOADFLAG` (target property `HP_NO_DEPENDENT_LOAD_FLAG`) so that, like third-party
+plugins, they depend on the loader's run-time search flags alone.
 
 ## Offline builds
 
@@ -146,3 +203,34 @@ reports and logs, because they often contain your account name.
 The scripts in `tools/ci` run in CI and can be run locally; see `tools/ci/README.md`. For example,
 the name and personal-path check reads its list of names from a file named by the
 `HP_NAME_DENYLIST` environment variable and is run with `python -I tools/ci/check_names.py`.
+
+## Command-line tools
+
+`hp-render` renders one of the built-in test graphs to a WAV file without any audio device. The
+output is the same, byte for byte, for every block size, number of helper threads and supported
+compiler, and the tool prints its FNV-1a 64-bit hash:
+
+```
+hp-render --list
+hp-render --graph mix --seconds 10 --out mix.wav
+hp-render --graph impulse --frames 4096 --format int16 --out impulse.wav --expect-hash 93a8e2172ed146fe
+```
+
+Formats are `float32` (default), `int16`, `int24` and `int32`; `--rate`, `--channels`, `--block`,
+`--max-block` and `--workers` set the render parameters. The tool writes to a temporary file and
+renames it (`FILE.partial`), and it replaces neither an existing output file nor an existing
+`FILE.partial` unless `--force` is given. Exit codes: 0 on
+success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for any other error.
+
+`hp-timing-harness` (Windows) measures dropouts during live graph edits: it plays digital silence
+through the device manager while publishing graph edits, and fails a run on any late callback,
+missed deadline, discontinuity, underrun or stream loss. Its results count only on the prepared
+reference machine; it has not been run there yet. `--simulate` replaces the device by a timer
+thread to check the harness itself; such runs are not measurements.
+
+## Audio device tests
+
+The Windows platform tests open the default output device in shared mode and play one second of
+digital silence; they skip when there is no output device, as on CI runners. Tests that use
+exclusive mode, which silences every other application on the device, run only when the
+environment variable `HP_ALLOW_EXCLUSIVE_TEST` is set to `1`, and skip otherwise.

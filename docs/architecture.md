@@ -74,7 +74,27 @@ includes in these targets and checks their binary imports.
   non-real-time thread. Nodes are scheduled with dependency counters across worker threads;
   every mix point sums its inputs in a fixed order so that results do not depend on thread
   timing. Block size is a per-call parameter, and event lookup uses absolute sample time.
-- **Model, DSP, file format, plugin interface:** planned libraries with the same no-OS rule.
+  The engine also accounts for over- and underruns (late callback starts, missed deadlines,
+  timeline and device discontinuities), reports latency (device hints, plan latency, user
+  offset), and provides a loopback calibrator that measures the real round trip with short
+  quiet pulses (never above -40 dBFS).
+- **Audio** (`hp_audio`): the device interfaces that every audio back end implements, sample
+  formats and conversion, WAV encoding, and the device manager. The device manager runs on a
+  non-real-time thread: it opens the device, reacts to device events (removal, return, a new
+  default device, a changed sample rate, another application taking the device in exclusive
+  mode), retries with back-off and periodic polling, and falls back from exclusive to shared
+  mode when exclusive mode is refused. It is tested against a scripted back end, without
+  hardware.
+- **Render** (`hp_render`): simple deterministic nodes and offline rendering of a graph to a
+  WAV file, used by `hp-render` and by the bit-exact render tests. Float multiply-add
+  contraction is disabled in every build so that render hashes are the same for every
+  supported compiler.
+- **Plugin interface** (`hp_plugin_api`): the format-neutral instance interface, events,
+  placeholders for missing plugins and `PluginNode`, which hosts an instance as an engine node.
+- **Scan** (`hp_scan`): the bounded scanner protocol and its decoder, the fingerprint cache and the
+  scan driver, which talks to the scanner process through a small channel interface so that it
+  can be tested without an operating system.
+- **Model, DSP:** planned libraries with the same no-OS rule.
   The model is persistent and immutable with structural sharing, so the engine compiler and
   autosave can take a snapshot in constant time, and undo is built from command records.
 
@@ -86,6 +106,15 @@ the update probe. Windows is implemented first; Linux and macOS back ends follow
 events (a device added, removed or changed) are handled on a non-real-time device-manager
 thread. On an audio back-end error the callback outputs silence and raises a flag; the device
 manager reopens the device while the engine keeps its graph and transport.
+
+The Windows audio back end (`src/platform/win`) uses WASAPI in shared and exclusive mode. Both
+modes are event driven, register the render thread with the pro-audio scheduling class, fill the
+device buffer with silence before starting, and negotiate the buffer size (the low-latency shared
+period where the device offers one; the aligned period in exclusive mode). Exclusive mode tries
+32-bit float, 32-bit, 24-bit and 16-bit integer formats in that order. Device notifications and
+stream errors are copied into bounded queues and read by the device manager; the system's
+callback threads never do more than that. Exclusive mode must be enabled explicitly by the
+application; it is never chosen by default.
 
 ### UI layer
 
@@ -119,7 +148,23 @@ use the same interface.
   output silence and are written back unchanged when the project is saved.
 - **Safe loading.** Every executable restricts the library search path before it does anything
   else, and plugins are loaded only by absolute path with a restricted search for their own
-  dependencies.
+  dependencies: the plugin's own folder and the system folder, never the current directory, the
+  application folder or `PATH`. A planted-library test matrix with in-tree test plugins checks
+  each of these cases.
+
+The scanner protocol is a stream of frames, each a 32-bit little-endian payload length, a type
+byte and the payload, at most 64 KiB. The application sends `Probe` (a path) and `Quit`; the
+scanner sends `Hello` when it starts, then for each probe `Begin`, `Heartbeat` every 250 ms while
+the module loads, one `Plugin` per plugin found and `End` with a result code. Heartbeats come
+from their own thread, so they show that the process is alive and responsive; a plugin that
+hangs while loading is caught by the per-module deadline. No heartbeat of a probe follows its
+`End`, and the application ignores one from an earlier probe if it sees it. A crash or timeout
+before `Begin` is retried once in a new process; after `Begin` it is recorded against the module.
+Before each probe the module's cache entry is saved as "in progress", so a module that takes the
+whole application down is found and marked on the next scan. The cache stores path, size, time
+stamp and SHA-256 of every module; a module whose size and time stamp are unchanged is not opened
+at all, and one whose time stamp changed but whose hash did not is not probed again. Recorded
+failures are not retried unless the user asks for it.
 
 ### Project folder bundle
 
@@ -143,7 +188,7 @@ the project folder, refuses links that point out of it and creates files exclusi
 are untrusted input: size, depth and count limits apply before anything reaches the engine, and
 every parser has a fuzz target. Files are named so that they stay valid when a project moves
 between operating systems. The exact folder and file names may still change before the format is
-declared stable.
+declared stable. [project-format.md](project-format.md) describes the format as implemented.
 
 ## Threads
 
@@ -167,10 +212,19 @@ counted, never waited on.
 | Path | Contents |
 |---|---|
 | `src/core/` | OS-free core libraries |
-| `tests/` | Unit tests (Catch2) |
+| `src/core/` | OS-free core libraries |
+| `src/platform/common/` | Declarations every platform layer implements (the project file-system layer) |
+| `src/platform/win/` | Windows platform layer: clocks, worker threads, WASAPI audio, project file-system layer, restricted library loading, scanner process launcher |
+| `src/platform/posix/` | POSIX platform layer (project file-system layer) |
+| `src/plugin/clap/` | CLAP adapter for the plugin interface |
+| `src/scanner/` | `hp-scanner`, the plugin scanner process (Windows) |
+| `src/tools/` | Command-line tools: `hp-render` (offline renderer) and the timing harness |
+| `tests/` | Unit and integration tests (Catch2) |
+| `tests/plugins/` | In-tree CLAP test plugins: well-behaved, crashing, hanging, slow and refusing variants, and a plugin with a dependency for the planted-library tests |
+| `tests/kill/` | Kill test for project saving |
+| `tests/fuzz/` | Fuzz targets for the decoders of untrusted input, and the seed corpus of the project-format targets |
 | `cmake/` | Build helpers: dependencies, warnings, hardening, sanitizers |
 | `tools/ci/` | Repository checks used by CI |
 | `docs/` | This documentation |
 
-Platform back ends, the UI application, the scanner and the command-line renderer will get their
-own top-level folders under `src/` as they are added.
+The UI application will get its own top-level folder under `src/` when it is added.

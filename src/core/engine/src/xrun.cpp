@@ -8,11 +8,25 @@
 
 namespace hp::engine {
 
+namespace {
+
+void store_max(std::atomic<std::uint64_t>& target, std::uint64_t value) noexcept {
+    std::uint64_t seen = target.load(std::memory_order_relaxed);
+    while (value > seen && !target.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+    }
+}
+
+} // namespace
+
 void XrunCounter::late_start(std::int64_t sample_time, std::uint64_t late_by_ticks) noexcept {
     late_starts_.fetch_add(1, std::memory_order_relaxed);
-    std::uint64_t seen = max_late_.load(std::memory_order_relaxed);
-    while (late_by_ticks > seen && !max_late_.compare_exchange_weak(seen, late_by_ticks, std::memory_order_relaxed)) {
-    }
+    store_max(max_late_, late_by_ticks);
+    last_event_.store(sample_time, std::memory_order_relaxed);
+}
+
+void XrunCounter::deadline_miss(std::int64_t sample_time, std::uint64_t over_by_ticks) noexcept {
+    deadline_.fetch_add(1, std::memory_order_relaxed);
+    store_max(max_over_, over_by_ticks);
     last_event_.store(sample_time, std::memory_order_relaxed);
 }
 
@@ -32,7 +46,9 @@ XrunCounts XrunCounter::counts() const noexcept {
     c.late_starts = late_starts_.load(std::memory_order_relaxed);
     c.timeline_discontinuities = timeline_.load(std::memory_order_relaxed);
     c.device_discontinuities = device_.load(std::memory_order_relaxed);
+    c.deadline_misses = deadline_.load(std::memory_order_relaxed);
     c.max_late_ticks = max_late_.load(std::memory_order_relaxed);
+    c.max_over_ticks = max_over_.load(std::memory_order_relaxed);
     c.last_event_sample_time = last_event_.load(std::memory_order_relaxed);
     return c;
 }
@@ -41,7 +57,9 @@ void XrunCounter::reset() noexcept {
     late_starts_.store(0, std::memory_order_relaxed);
     timeline_.store(0, std::memory_order_relaxed);
     device_.store(0, std::memory_order_relaxed);
+    deadline_.store(0, std::memory_order_relaxed);
     max_late_.store(0, std::memory_order_relaxed);
+    max_over_.store(0, std::memory_order_relaxed);
     last_event_.store(-1, std::memory_order_relaxed);
 }
 

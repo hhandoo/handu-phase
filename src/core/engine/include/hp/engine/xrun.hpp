@@ -3,10 +3,12 @@
 
 // hp_engine: xrun accounting.
 //
-// Two kinds of trouble are counted per audio callback:
+// Three kinds of trouble are counted per audio callback:
 //   late start     the callback started later than expected: the interval since the
 //                  start of the previous callback that rendered frames exceeds late_factor times
 //                  the duration of that block (zero-frame callbacks are not timed).
+//   deadline miss  the callback took longer than its budget (the engine measures this when it is
+//                  given a clock and a budget, see EngineConfig and CallbackInfo).
 //   discontinuity  the stream skipped or repeated samples: either the timeline position does not
 //                  follow on from the previous block (Timeline), or the device back end reported
 //                  lost or glitched data (Device).
@@ -40,6 +42,12 @@ public:
     /// Real-time. A gap in the stream. For Device events both positions are the current one.
     virtual void discontinuity(Discontinuity kind, std::int64_t expected_sample_time,
                                std::int64_t actual_sample_time) noexcept = 0;
+    /// Real-time. The callback for `sample_time` ran `over_by_ticks` longer than its budget. The
+    /// default implementation ignores the event.
+    virtual void deadline_miss(std::int64_t sample_time, std::uint64_t over_by_ticks) noexcept {
+        (void)sample_time;
+        (void)over_by_ticks;
+    }
 };
 
 /// Snapshot of an XrunCounter.
@@ -47,13 +55,17 @@ struct XrunCounts {
     std::uint64_t late_starts = 0;
     std::uint64_t timeline_discontinuities = 0;
     std::uint64_t device_discontinuities = 0;
+    std::uint64_t deadline_misses = 0;
     std::uint64_t max_late_ticks = 0;          ///< largest late_by_ticks seen
+    std::uint64_t max_over_ticks = 0;          ///< largest over_by_ticks seen
     std::int64_t last_event_sample_time = -1;  ///< timeline position of the latest event, -1 if none
 
     [[nodiscard]] std::uint64_t discontinuities() const noexcept {
         return timeline_discontinuities + device_discontinuities;
     }
-    [[nodiscard]] std::uint64_t total() const noexcept { return late_starts + discontinuities(); }
+    [[nodiscard]] std::uint64_t total() const noexcept {
+        return late_starts + deadline_misses + discontinuities();
+    }
 };
 
 /// Counts events with relaxed atomics, so any thread may read a snapshot while the audio thread
@@ -64,6 +76,7 @@ public:
     void late_start(std::int64_t sample_time, std::uint64_t late_by_ticks) noexcept override;
     void discontinuity(Discontinuity kind, std::int64_t expected_sample_time,
                        std::int64_t actual_sample_time) noexcept override;
+    void deadline_miss(std::int64_t sample_time, std::uint64_t over_by_ticks) noexcept override;
 
     [[nodiscard]] XrunCounts counts() const noexcept;
     /// Not to be called while the audio thread may report.
@@ -73,7 +86,9 @@ private:
     std::atomic<std::uint64_t> late_starts_{0};
     std::atomic<std::uint64_t> timeline_{0};
     std::atomic<std::uint64_t> device_{0};
+    std::atomic<std::uint64_t> deadline_{0};
     std::atomic<std::uint64_t> max_late_{0};
+    std::atomic<std::uint64_t> max_over_{0};
     std::atomic<std::int64_t> last_event_{-1};
 };
 

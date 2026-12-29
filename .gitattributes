@@ -18,3 +18,7 @@
 *.wav binary
 *.flac binary
 *.zip binary
+
+# Fuzz corpus inputs are exact bytes (invalid UTF-8, control characters, CR and trailing
+# spaces are the point): never convert them.
+tests/fuzz/corpus/** -text -eol

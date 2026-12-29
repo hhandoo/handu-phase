@@ -238,6 +238,12 @@ class CheckSpdxTest(TempRepoCase):
         js = self.write("CMakePresets.json", "{}\n")
         self.assertExit(run_check("check_spdx.py", self.root, md, js), 0)
 
+    def test_fuzz_corpus_is_exempt_but_other_tests_are_not(self) -> None:
+        corpus = self.write("tests/fuzz/corpus/bundle_path/valid--x.txt", "media/x.wav")
+        self.assertExit(run_check("check_spdx.py", self.root, corpus), 0)
+        other = self.write("tests/fuzz/x.txt", "media/x.wav")
+        self.assertExit(run_check("check_spdx.py", self.root, other), 1)
+
 
 class CheckBannedApisTest(TempRepoCase):
     def check(self, body: str) -> subprocess.CompletedProcess[str]:
@@ -412,6 +418,7 @@ class CheckOsFreeSourcesTest(TempRepoCase):
     def test_standard_and_project_includes_pass(self) -> None:
         body = ("#include \"hp/rt/rt.hpp\"\n#include <hp/timing/timing.hpp>\n#include <vector>\n"
                 "#include <atomic>\n#include <cstdint>\n#include <immintrin.h>\n"
+                "#include <nlohmann/json.hpp>\n#include <nlohmann/json_fwd.hpp>\n"
                 "#if __has_include(<version>)\n#endif\n")
         self.assertExit(self.check(body), 0)
 
@@ -425,6 +432,8 @@ class CheckOsFreeSourcesTest(TempRepoCase):
             "#include <QObject>\n",
             "#include <CoreAudio/CoreAudio.h>\n",
             "#include <stdio.h>\n",
+            "#include <nlohmann/detail/input/input_adapters.hpp>\n",
+            "#include \"nlohmann/json.hpp\"\n",
             "#include \"platform/win/file.hpp\"\n",
             "#define H <windows.h>\n#include H\n",
             "#if __has_include(<sys/mman.h>)\n#endif\n",
@@ -511,7 +520,7 @@ class CheckOsFreeBinaryTest(TempRepoCase):
                          str(self.root / "fake.exe"), "--readobj", str(self.fake_reader(*dlls)))
 
     def test_platform_binary_may_import_platform_libraries(self) -> None:
-        self.assertExit(self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll",
+        self.assertExit(self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll", "ole32.dll",
                                       "VCRUNTIME140.dll"), 0)
 
     def test_seeded_core_binary_with_platform_library_fails(self) -> None:
@@ -520,7 +529,7 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         self.assertIn("'AVRT.dll', which is not on the PE run-time allow-list", result.stdout)
 
     def test_seeded_platform_binary_with_foreign_library_fails(self) -> None:
-        for dll in ("USER32.dll", "ole32.dll", "Qt6Core.dll", "WINMM.dll"):
+        for dll in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "WINMM.dll"):
             with self.subTest(dll=dll):
                 result = self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll", dll)
                 self.assertExit(result, 1)
@@ -559,7 +568,13 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         self.assertFalse(allowed("AVRT.dll", osfree.PE_ALLOWED))
         self.assertTrue(allowed("AVRT.dll", osfree.PE_PLATFORM_ALLOWED))
         self.assertTrue(allowed("avrt.dll", osfree.PE_PLATFORM_ALLOWED))
-        for name in ("USER32.dll", "ole32.dll", "Qt6Core.dll", "avrt2.dll"):
+        self.assertFalse(allowed("ole32.dll", osfree.PE_ALLOWED))
+        self.assertTrue(allowed("ole32.dll", osfree.PE_PLATFORM_ALLOWED))
+        self.assertTrue(allowed("OLE32.dll", osfree.PE_PLATFORM_ALLOWED))
+        self.assertFalse(allowed("bcrypt.dll", osfree.PE_ALLOWED))
+        self.assertTrue(allowed("bcrypt.dll", osfree.PE_PLATFORM_ALLOWED))
+        for name in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "avrt2.dll", "ole32x.dll",
+                     "bcryptprimitives.dll", "ncrypt.dll"):
             self.assertFalse(allowed(name, osfree.PE_PLATFORM_ALLOWED), name)
         # The platform list extends the run-time list; it never drops an entry.
         for pattern in osfree.PE_ALLOWED:
