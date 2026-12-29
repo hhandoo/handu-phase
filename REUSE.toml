@@ -17,6 +17,7 @@ path = [
     "docs/**",
     ".github/**",
     "tools/**.md",
+    "tools/release/deploy-allowlist.json",
     "tests/fuzz/corpus/**",
 ]
 precedence = "aggregate"

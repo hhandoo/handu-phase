@@ -21,3 +21,5 @@ if(MSVC)
     target_link_options(hp_scanner PRIVATE /SUBSYSTEM:CONSOLE)
 endif()
 hp_target_defaults(hp_scanner)
+# Shipped next to the application (tools/release/deploy.py installs the "runtime" component).
+install(TARGETS hp_scanner RUNTIME DESTINATION "." COMPONENT runtime)

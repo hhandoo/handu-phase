@@ -1,0 +1,71 @@
+{
+  "comment": "Every file a Windows package may contain (tools/release/deploy.py). A file that matches no entry, or matches a forbidden pattern, fails the deployment. Paths are relative to the package root, with forward slashes, compared case-insensitively. Changing this list is a reviewed change (docs/release.md, docs/third-party.md).",
+  "documents": ["LICENSE.txt", "NOTICES.txt", "sbom.cdx.json"],
+  "programs": {
+    "hp-render.exe": {"required": true, "network_imports": []},
+    "hp-scanner.exe": {"required": true, "network_imports": []},
+    "handuPHASE.exe": {"required": false, "network_imports": ["winhttp.dll"]},
+    "hp-qt-standin.exe": {"required": false, "network_imports": [], "dry_run_only": true}
+  },
+  "compiler_runtime": [
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll"
+  ],
+  "qt_files": {
+    "Qt6Core.dll": "Core",
+    "Qt6Gui.dll": "Gui",
+    "Qt6Widgets.dll": "Widgets",
+    "Qt6Svg.dll": "Svg",
+    "Qt6Qml.dll": "Qml",
+    "Qt6QmlMeta.dll": "QmlMeta",
+    "Qt6QmlModels.dll": "QmlModels",
+    "Qt6QmlWorkerScript.dll": "QmlWorkerScript",
+    "Qt6Quick.dll": "Quick",
+    "Qt6QuickWidgets.dll": "QuickWidgets",
+    "Qt6QuickControls2.dll": "QuickControls2",
+    "Qt6QuickControls2Basic.dll": "QuickControls2Basic",
+    "Qt6QuickControls2BasicStyleImpl.dll": "QuickControls2BasicStyleImpl",
+    "Qt6QuickControls2Impl.dll": "QuickControls2Impl",
+    "Qt6QuickTemplates2.dll": "QuickTemplates2",
+    "Qt6OpenGL.dll": "OpenGL",
+    "Qt6Network.dll": "Network",
+    "platforms/qwindows.dll": "QWindowsIntegrationPlugin",
+    "styles/qmodernwindowsstyle.dll": "QModernWindowsStylePlugin",
+    "imageformats/qgif.dll": "QGifPlugin",
+    "imageformats/qico.dll": "QICOPlugin",
+    "imageformats/qjpeg.dll": "QJpegPlugin",
+    "imageformats/qsvg.dll": "QSvgPlugin",
+    "iconengines/qsvgicon.dll": "QSvgIconPlugin"
+  },
+  "forbidden": [
+    "Qt6Charts*", "Qt6Graphs*", "Qt6DataVisualization*", "Qt6Quick3D*", "Qt63D*", "Qt6QuickTimeline*",
+    "Qt6VirtualKeyboard*", "Qt6CanvasPainter*", "Qt6Multimedia*", "Qt6InsightTracker*", "Qt6NetworkAuth*",
+    "Qt6QmlCompiler*", "Qt6QmlDebug*", "Qt6Designer*", "Qt6Help*", "Qt6WebEngine*",
+    "qmltooling/*", "tls/*", "networkinformation/*", "generic/*", "platforminputcontexts/*",
+    "platforms/qdirect2d.dll", "platforms/qminimal.dll", "platforms/qoffscreen.dll",
+    "sqldrivers/*", "multimedia/*", "translations/*", "*.qm",
+    "opengl32sw.dll", "d3dcompiler_*.dll", "dxcompiler.dll", "dxil.dll",
+    "libssl*", "libcrypto*", "*.pdb", "Qt6*d.dll", "*/*d.dll", "vc_redist*", "*.lib", "*.exp", "qt.conf"
+  ],
+  "network_dlls": [
+    "ws2_32.dll", "wsock32.dll", "mswsock.dll", "winhttp.dll", "wininet.dll", "urlmon.dll", "httpapi.dll",
+    "webio.dll", "websocket.dll", "dnsapi.dll", "iphlpapi.dll", "netapi32.dll", "winhttpcom.dll", "dhcpcsvc.dll"
+  ],
+  "windeployqt": [
+    "--release",
+    "--no-translations",
+    "--no-system-d3d-compiler",
+    "--no-system-dxc-compiler",
+    "--no-opengl-sw",
+    "--no-compiler-runtime",
+    "--no-ffmpeg",
+    "--no-quick-import",
+    "--skip-plugin-types", "generic,networkinformation,tls,qmltooling,platforminputcontexts,sqldrivers",
+    "--exclude-plugins", "qdirect2d,qminimal,qoffscreen"
+  ]
+}
