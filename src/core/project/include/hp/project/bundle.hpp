@@ -15,6 +15,8 @@
 // Open order:
 //   1. the document is read (size-checked first) and loaded;
 //   2. if it loads, stale temporary files are removed;
+//   (steps 2 and 3 change the bundle, so they run only while the caller holds the bundle lock:
+//   without it a temporary file may belong to a save that another session is running;)
 //   3. if it is missing, the only complete temporary document or else the newest valid backup
 //      is put in its place, and the result says so;
 //   4. a document this build cannot read (newer format, or damaged) is never replaced
@@ -133,6 +135,10 @@ struct OpenOptions {
     LoadOptions load;
     bool recover = true;              ///< allow the automatic steps 2 and 3
     bool verify_state_hashes = false; ///< also hash every state file (size is always checked)
+    /// The owner text this session passed to acquire_lock(). Steps 2 and 3 run only if the
+    /// lock file holds exactly this text (see holds_lock()); otherwise open_project() changes
+    /// nothing, as with `recover = false`, and sets OpenResult::lock_not_held.
+    std::string lock_owner;
 };
 
 struct OpenResult {
@@ -143,6 +149,7 @@ struct OpenResult {
     std::vector<std::string> candidates; ///< needs_decision: loadable documents, best first
     std::vector<std::string> removed;    ///< stale temporary files removed
     std::vector<std::string> missing_state; ///< state files that are missing or do not match
+    bool lock_not_held = false; ///< recovery was allowed but skipped: the lock is not ours
 
     [[nodiscard]] bool usable() const noexcept {
         return status == OpenStatus::ok || status == OpenStatus::recovered;
@@ -158,8 +165,11 @@ FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std
                           const LoadOptions& load = {});
 
 /// Removes stale temporary files in the bundle's own folders (the project folder, state/,
-/// backups/ and snapshots/). Only call this while no save is running.
-FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::vector<std::string>& removed);
+/// backups/ and snapshots/). Refuses with FsError::access_denied unless the bundle lock is held
+/// by `lock_owner` (see holds_lock()), because a temporary file may belong to a save that
+/// another session is running.
+FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::string_view lock_owner,
+                                  std::vector<std::string>& removed);
 
 // ---- lock ---------------------------------------------------------------------------------------
 
@@ -167,5 +177,8 @@ FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::vector<std::string
 /// Fails with FsError::exists if another session holds it; `holder` then receives its text.
 FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string& holder);
 FsStatus release_lock(IBundleFileSystem& fs);
+/// True if the lock file exists and holds exactly `owner` (which must not be empty). Owner
+/// texts must therefore be unique per session.
+[[nodiscard]] bool holds_lock(IBundleFileSystem& fs, std::string_view owner);
 
 } // namespace hp::project

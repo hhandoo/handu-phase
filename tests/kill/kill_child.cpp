@@ -81,7 +81,18 @@ int run_write(IBundleFileSystem& fs, std::uint64_t bytes, std::uint64_t first) {
 }
 
 int run_verify(IBundleFileSystem& fs, std::uint64_t bytes) {
-    const OpenResult r = open_project(fs);
+    // Recovery may only change the bundle while this session holds the lock. The writer never
+    // takes it, so a killed writer leaves none behind.
+    constexpr std::string_view owner = "hp_kill_child verify";
+    std::string holder;
+    if (!acquire_lock(fs, owner, holder).ok()) {
+        std::printf("corrupt lock held by %s\n", holder.c_str());
+        return 1;
+    }
+    OpenOptions options;
+    options.lock_owner = std::string(owner);
+    const OpenResult r = open_project(fs, options);
+    (void)release_lock(fs);
     if (!r.usable()) {
         std::printf("corrupt %s %s\n", std::string(open_status_name(r.status)).c_str(), r.load.message.c_str());
         return 1;

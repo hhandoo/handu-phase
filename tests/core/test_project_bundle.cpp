@@ -42,6 +42,19 @@ std::size_t count_temps(const MemoryFs& fs) {
     return n;
 }
 
+constexpr std::string_view kSession = "test session";
+
+/// Opens as the session that holds the bundle lock, so that recovery may change the bundle.
+OpenResult open_locked(MemoryFs& fs) {
+    if (!holds_lock(fs, kSession)) {
+        std::string holder;
+        REQUIRE(acquire_lock(fs, kSession, holder).ok());
+    }
+    OpenOptions options;
+    options.lock_owner = std::string(kSession);
+    return open_project(fs, options);
+}
+
 } // namespace
 
 TEST_CASE("a new bundle gets the full layout and a first save", "[project][bundle]") {
@@ -237,7 +250,7 @@ TEST_CASE("a crash at any step of a save leaves the old or the new document", "[
         }
         ++crashes;
         fs.restart();
-        const OpenResult opened = open_project(fs);
+        const OpenResult opened = open_locked(fs);
         INFO("crash after " << k << " steps: " << open_status_name(opened.status));
         REQUIRE(opened.status == OpenStatus::ok);
         const std::string now = fs.get("project.hdp.json");
@@ -263,7 +276,7 @@ TEST_CASE("a crash during the first save of a new bundle is recovered", "[projec
             break;
         }
         fs.restart();
-        const OpenResult opened = open_project(fs);
+        const OpenResult opened = open_locked(fs);
         INFO("crash after " << k << " steps: " << open_status_name(opened.status));
         if (opened.status == OpenStatus::not_found) {
             // Crashed before the temporary file was complete: there is no document yet.
@@ -291,7 +304,7 @@ TEST_CASE("a missing document is restored from a complete temporary file or a ba
         fs.put("backups/project-000001.hdp.json", gen1);
         fs.put(temp_name_for("project.hdp.json", 0xabc), gen2);
         fs.put(temp_name_for("project.hdp.json", 0xdef), gen2.substr(0, 100)); // torn, ignored
-        const OpenResult r = open_project(fs);
+        const OpenResult r = open_locked(fs);
         REQUIRE(r.status == OpenStatus::recovered);
         CHECK(r.recovered_from == temp_name_for("project.hdp.json", 0xabc));
         CHECK(fs.get("project.hdp.json") == gen2);
@@ -303,7 +316,7 @@ TEST_CASE("a missing document is restored from a complete temporary file or a ba
         fs.put("backups/project-000001.hdp.json", gen1);
         fs.put("backups/project-000002.hdp.json", gen2);
         fs.put("backups/project-000003.hdp.json", "{ damaged");
-        const OpenResult r = open_project(fs);
+        const OpenResult r = open_locked(fs);
         REQUIRE(r.status == OpenStatus::recovered);
         CHECK(r.recovered_from == "backups/project-000002.hdp.json"); // newest that loads
         CHECK(fs.get("project.hdp.json") == gen2);
@@ -408,6 +421,61 @@ TEST_CASE("links in the bundle are refused by the bundle layer", "[project][bund
     CHECK(r.fs.error == FsError::link);
     CHECK(save_project(fs, hp::test::make_generation(1, 1000), SaveOptions{product_maxima(), 0}).status.error ==
           FsError::link);
+}
+
+TEST_CASE("recovery changes nothing unless this session holds the lock", "[project][bundle]") {
+    const std::string gen1 = text_of(hp::test::make_generation(1, 2000));
+    const std::string gen2 = text_of(hp::test::make_generation(2, 2000));
+    const std::string in_flight = temp_name_for("project.hdp.json", 0x5a5a);
+    const std::string backup_temp = "backups/" + temp_name_for("project-000003.hdp.json", 0x77);
+
+    SECTION("another session is saving") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        std::string holder;
+        REQUIRE(acquire_lock(fs, "session A", holder).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put(in_flight, gen2);          // session A's save, written but not yet renamed
+        fs.put(backup_temp, gen1.substr(0, 10));
+
+        OpenOptions options;
+        options.lock_owner = "session B";
+        const OpenResult r = open_project(fs, options);
+        CHECK(r.status == OpenStatus::ok);
+        CHECK(r.lock_not_held);
+        CHECK(r.removed.empty());
+        CHECK(fs.has(in_flight)); // session A can still finish its save
+        CHECK(fs.has(backup_temp));
+        REQUIRE(fs.rename(in_flight, "project.hdp.json", true).ok());
+
+        std::vector<std::string> removed;
+        CHECK(remove_stale_temporaries(fs, "session B", removed).error == FsError::access_denied);
+        CHECK(remove_stale_temporaries(fs, "", removed).error == FsError::access_denied);
+        CHECK(fs.has(backup_temp));
+        CHECK(removed.empty());
+    }
+    SECTION("no session holds the lock") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put(in_flight, gen2); // a document that is missing, with one complete temporary file
+        const OpenResult r = open_project(fs);
+        CHECK(r.status == OpenStatus::needs_decision);
+        CHECK(r.lock_not_held);
+        CHECK(r.candidates == std::vector<std::string>{in_flight});
+        CHECK_FALSE(fs.has("project.hdp.json")); // not renamed into place
+        CHECK(fs.has(in_flight));
+    }
+    SECTION("this session holds the lock") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put(backup_temp, "torn");
+        const OpenResult r = open_locked(fs);
+        CHECK(r.status == OpenStatus::ok);
+        CHECK_FALSE(r.lock_not_held);
+        CHECK(r.removed == std::vector<std::string>{backup_temp});
+        CHECK(count_temps(fs) == 0);
+    }
 }
 
 TEST_CASE("the lock file is exclusive", "[project][bundle]") {

@@ -145,7 +145,9 @@ A save writes, in order: new plugin state files; a copy of the current document 
 the new document through AtomicFile; then removes the oldest backups. A crash at any point
 leaves the previous or the new document.
 
-Opening a project:
+Opening a project (steps 1 and 2 change the bundle, so they run only while the caller holds the
+bundle lock, passed as `OpenOptions::lock_owner`; without it a temporary file may belong to a
+save in another session, and the open reports `lock_not_held` and changes nothing):
 
 1. If the document loads, stale temporary files are removed.
 2. If the document is missing, one complete temporary document is renamed into place, or else

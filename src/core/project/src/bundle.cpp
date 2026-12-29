@@ -305,7 +305,11 @@ SaveResult save_project(IBundleFileSystem& fs, const Project& project, const Sav
     return save_document_text(fs, serialized.text, options);
 }
 
-FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::vector<std::string>& removed) {
+FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::string_view lock_owner,
+                                  std::vector<std::string>& removed) {
+    if (!holds_lock(fs, lock_owner)) {
+        return FsStatus::failure(FsError::access_denied, 0, "the bundle lock is not held by this session");
+    }
     for (const std::string_view folder :
          {std::string_view{}, layout::state, layout::backups, layout::snapshots}) {
         std::vector<DirEntry> entries;
@@ -354,6 +358,9 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
         }
     }
     std::sort(temps.begin(), temps.end());
+    // Steps 2 and 3 remove and rename files that a save in another session may be using.
+    const bool may_change = options.recover && holds_lock(fs, options.lock_owner);
+    result.lock_not_held = options.recover && !may_change;
 
     if (have_document) {
         FsStatus st;
@@ -365,8 +372,8 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
         }
         if (result.load.ok()) {
             result.status = OpenStatus::ok;
-            if (options.recover) {
-                result.fs = remove_stale_temporaries(fs, result.removed);
+            if (may_change) {
+                result.fs = remove_stale_temporaries(fs, options.lock_owner, result.removed);
             }
             check_state_files(fs, result.load.project, options.verify_state_hashes, result);
             return result;
@@ -412,7 +419,7 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
 
     // The document is missing: an interrupted first save, or a file system that lost the
     // rename. Restore automatically only when the choice is unambiguous.
-    if (!options.recover) {
+    if (!may_change) {
         result.candidates = good_temps;
         result.candidates.insert(result.candidates.end(), good_backups.begin(), good_backups.end());
         result.status = result.candidates.empty() ? OpenStatus::not_found : OpenStatus::needs_decision;
@@ -450,7 +457,7 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
         return result;
     }
     result.status = OpenStatus::recovered;
-    result.fs = remove_stale_temporaries(fs, result.removed);
+    result.fs = remove_stale_temporaries(fs, options.lock_owner, result.removed);
     check_state_files(fs, result.load.project, options.verify_state_hashes, result);
     return result;
 }
@@ -508,6 +515,14 @@ FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string
 
 FsStatus release_lock(IBundleFileSystem& fs) {
     return fs.remove_file(layout::lock);
+}
+
+bool holds_lock(IBundleFileSystem& fs, std::string_view owner) {
+    if (owner.empty()) {
+        return false;
+    }
+    std::string holder;
+    return fs.read_file(layout::lock, 4096, holder).ok() && holder == owner;
 }
 
 } // namespace hp::project
