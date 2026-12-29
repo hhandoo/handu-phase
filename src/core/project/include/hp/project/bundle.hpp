@@ -69,7 +69,8 @@ struct NumberedFile {
 };
 
 /// Files "<folder>/<prefix><6+ digits><suffix>", oldest first. Links and other non-files are
-/// ignored.
+/// ignored, and so are names with more than 6 digits and a leading zero (not a form that
+/// numbered_path() writes), so that each number belongs to one name.
 FsStatus list_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
                        std::string_view suffix, std::vector<NumberedFile>& out);
 
@@ -164,8 +165,10 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options = {});
 /// The candidate is first put in a complete temporary document next to the document, so a
 /// crash at any point leaves either the old document, or the candidate as the document, or no
 /// document but that temporary file, which open_project() restores (or lists) as usual.
-FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string& aside,
-                          const LoadOptions& load = {});
+/// Refuses with FsError::access_denied unless the bundle lock is held by `lock_owner`, because
+/// a candidate may be the temporary document of a save that another session is running.
+FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string_view lock_owner,
+                          std::string& aside, const LoadOptions& load = {});
 
 /// Removes stale temporary files in the bundle's own folders (the project folder, state/,
 /// backups/ and snapshots/). Refuses with FsError::access_denied unless the bundle lock is held
@@ -179,6 +182,15 @@ FsStatus remove_stale_temporaries(IBundleFileSystem& fs, std::string_view lock_o
 /// Creates the lock file exclusively with `owner` (free text, for example process and host).
 /// Fails with FsError::exists if another session holds it; `holder` then receives its text.
 FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string& holder);
+/// Replaces a lock left behind by a session that no longer runs (a crash keeps its lock file).
+/// Whether `stale_holder` (the text acquire_lock() reported) is stale is the caller's decision,
+/// for example because the user confirms it or its process is known to have ended; the lock is
+/// taken over only if it still holds exactly that text. Fails with FsError::exists, `holder`
+/// receiving the current text, if another session holds or took the lock in the meantime.
+/// `owner` must not be empty or equal to `stale_holder`. A crash while a lock is being created
+/// can leave it empty; an empty `stale_holder` takes over such a lock.
+FsStatus take_over_lock(IBundleFileSystem& fs, std::string_view stale_holder, std::string_view owner,
+                        std::string& holder);
 FsStatus release_lock(IBundleFileSystem& fs);
 /// True if the lock file exists and holds exactly `owner` (which must not be empty). Owner
 /// texts must therefore be unique per session.

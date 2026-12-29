@@ -35,7 +35,9 @@ std::string join(std::string_view folder, std::string_view name) {
     return p;
 }
 
-/// Number in "<prefix><digits><suffix>", or nullopt.
+/// Number in "<prefix><digits><suffix>", or nullopt. The digits must be the form that
+/// numbered_path() writes (6 digits, or more without a leading zero), so that no two names of
+/// a series carry the same number.
 std::optional<std::uint64_t> parse_numbered(std::string_view name, std::string_view prefix,
                                             std::string_view suffix) {
     if (name.size() <= prefix.size() + suffix.size() || name.substr(0, prefix.size()) != prefix ||
@@ -43,7 +45,7 @@ std::optional<std::uint64_t> parse_numbered(std::string_view name, std::string_v
         return std::nullopt;
     }
     const std::string_view digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
-    if (digits.size() < 6 || digits.size() > 18) {
+    if (digits.size() < 6 || digits.size() > 18 || (digits.size() > 6 && digits.front() == '0')) {
         return std::nullopt;
     }
     std::uint64_t n = 0;
@@ -52,6 +54,14 @@ std::optional<std::uint64_t> parse_numbered(std::string_view name, std::string_v
         return std::nullopt;
     }
     return n;
+}
+
+/// 64 bits for a temporary name, from a digest of `text` (the file system has no random source).
+std::uint64_t bits_of(std::string_view text) {
+    const std::string digest = sha256_hex(text);
+    std::uint64_t bits = 0;
+    (void)std::from_chars(digest.data(), digest.data() + 16, bits, 16);
+    return bits;
 }
 
 /// Reads and loads a document; `status` receives file-system errors.
@@ -462,9 +472,13 @@ OpenResult open_project(IBundleFileSystem& fs, const OpenOptions& options) {
     return result;
 }
 
-FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string& aside,
-                          const LoadOptions& load) {
+FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std::string_view lock_owner,
+                          std::string& aside, const LoadOptions& load) {
     aside.clear();
+    // The renames below would take a temporary document from under a save in another session.
+    if (!holds_lock(fs, lock_owner)) {
+        return FsStatus::failure(FsError::access_denied, 0, "the bundle lock is not held by this session");
+    }
     if (candidate == layout::document) {
         return FsStatus::failure(FsError::invalid_path, 0, "candidate is the document itself");
     }
@@ -495,9 +509,7 @@ FsStatus restore_document(IBundleFileSystem& fs, std::string_view candidate, std
     if (candidate.find('/') == std::string_view::npos && is_temp_name_for(candidate, layout::document)) {
         temp = std::string(candidate);
     } else {
-        const std::string digest = sha256_hex(text);
-        std::uint64_t bits = 0;
-        (void)std::from_chars(digest.data(), digest.data() + 16, bits, 16);
+        const std::uint64_t bits = bits_of(text);
         for (std::uint64_t attempt = 0;; ++attempt) {
             temp = temp_name_for(layout::document, bits ^ attempt);
             st = fs.create_exclusive(temp, text);
@@ -537,6 +549,44 @@ FsStatus acquire_lock(IBundleFileSystem& fs, std::string_view owner, std::string
         (void)fs.read_file(layout::lock, 4096, holder);
     }
     return st;
+}
+
+FsStatus take_over_lock(IBundleFileSystem& fs, std::string_view stale_view, std::string_view owner,
+                        std::string& holder) {
+    const std::string stale_holder(stale_view); // `holder` may be what `stale_view` refers to
+    holder.clear();
+    if (owner.empty() || owner == stale_holder) {
+        return FsStatus::failure(FsError::invalid_path, 0, "the new owner text must be new and not empty");
+    }
+    FsStatus st = fs.read_file(layout::lock, 4096, holder);
+    if (st.error == FsError::not_found) {
+        return acquire_lock(fs, owner, holder);
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    if (holder != stale_holder) {
+        return FsStatus::failure(FsError::exists, 0, "the lock has another holder");
+    }
+    // Move the lock aside under a temporary name before checking it again: of two sessions
+    // taking over at once only one rename succeeds, and a lock that another session put there
+    // in between is put back. A crash leaves the moved file for remove_stale_temporaries().
+    const std::string moved = temp_name_for(layout::lock, bits_of(owner));
+    st = fs.rename(layout::lock, moved, /*replace=*/false);
+    if (st.error == FsError::not_found) {
+        (void)fs.read_file(layout::lock, 4096, holder);
+        return FsStatus::failure(FsError::exists, 0, "the lock was taken over by another session");
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    st = fs.read_file(moved, 4096, holder);
+    if (!st.ok() || holder != stale_holder) {
+        (void)fs.rename(moved, layout::lock, /*replace=*/false);
+        return st.ok() ? FsStatus::failure(FsError::exists, 0, "the lock has another holder") : st;
+    }
+    (void)fs.remove_file(moved);
+    return acquire_lock(fs, owner, holder);
 }
 
 FsStatus release_lock(IBundleFileSystem& fs) {

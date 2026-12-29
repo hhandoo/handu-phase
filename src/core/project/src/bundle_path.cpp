@@ -223,14 +223,35 @@ PathError validate_external_path(std::string_view path) noexcept {
         if (const PathError e = check_external_name(name, windows); e != PathError::none) {
             return e;
         }
-        if (first && !windows && (name == "dev" || name == "proc" || name == "sys")) {
-            return PathError::device_path;
+        // Compared without regard to case: a case-insensitive volume resolves "/DEV" as "/dev".
+        if (first && !windows) {
+            if (iequals(name, "dev") || iequals(name, "proc") || iequals(name, "sys")) {
+                return PathError::device_path;
+            }
+            if (iequals(name, "net") || iequals(name, "network")) {
+                return PathError::network_path; // automounter folders
+            }
         }
         if (end == path.size()) {
             return PathError::none;
         }
         start = end + 1;
     }
+}
+
+PathError validate_external_path_on(std::string_view path, ExternalPathStyle host) noexcept {
+    if (const PathError e = validate_external_path(path); e != PathError::none) {
+        return e;
+    }
+    const bool drive = is_ascii_letter(path[0]); // a valid path is a drive path or starts with '/'
+    if (host == ExternalPathStyle::windows) {
+        // "/a" is rooted on whatever drive is current there, as "\a" is.
+        return drive ? PathError::none : PathError::not_absolute;
+    }
+    // "C:/a" is a relative path there. A POSIX-form path needs no further rules: POSIX has no
+    // stream syntax and strips no trailing dots, and the portable checks already treated '\\'
+    // as a separator.
+    return drive ? PathError::not_absolute : PathError::none;
 }
 
 PathError validate_path_hint(std::string_view hint) noexcept {

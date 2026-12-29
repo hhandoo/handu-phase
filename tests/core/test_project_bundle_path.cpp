@@ -117,6 +117,10 @@ TEST_CASE("external media paths name an ordinary local file", "[project][paths]"
         {"/dev/zero", PathError::device_path},
         {"/proc/self/mem", PathError::device_path},
         {"/sys/kernel/x", PathError::device_path},
+        {"/DEV/zero", PathError::device_path}, // case-insensitive volumes
+        {"/Proc/self/mem", PathError::device_path},
+        {"/net/host/x.wav", PathError::network_path}, // automounter
+        {"/Network/Servers/x.wav", PathError::network_path},
         {"/", PathError::empty_component},
         {"C:\\", PathError::empty_component},
         {"/a//b.wav", PathError::empty_component},
@@ -138,6 +142,34 @@ TEST_CASE("external media paths name an ordinary local file", "[project][paths]"
         INFO(c.path);
         CHECK(validate_external_path(c.path) == c.expected);
     }
+}
+
+TEST_CASE("an external path is resolved only in the form its system uses", "[project][paths]") {
+    using S = ExternalPathStyle;
+    struct Case {
+        const char* path;
+        PathError on_windows;
+        PathError on_posix;
+    };
+    const Case cases[] = {
+        {"C:\\Audio\\kick.wav", PathError::none, PathError::not_absolute}, // relative on POSIX
+        {"c:/Audio/kick.wav", PathError::none, PathError::not_absolute},
+        {"/srv/audio/kick.wav", PathError::not_absolute, PathError::none}, // current drive on Windows
+        {"/Windows/x.wav", PathError::not_absolute, PathError::none},
+        {"/a/b.wav:stream", PathError::not_absolute, PathError::none},     // a stream on Windows
+        {"/a/b.wav.", PathError::not_absolute, PathError::none},           // another file on Windows
+        {"/srv/time 12:30.wav", PathError::not_absolute, PathError::none},
+        {"C:\\a\\b.wav:stream", PathError::forbidden_character, PathError::forbidden_character},
+        {"/DEV/zero", PathError::device_path, PathError::device_path},     // portable checks first
+        {"//server/x.wav", PathError::network_path, PathError::network_path},
+    };
+    for (const Case& c : cases) {
+        INFO(c.path);
+        CHECK(validate_external_path_on(c.path, S::windows) == c.on_windows);
+        CHECK(validate_external_path_on(c.path, S::posix) == c.on_posix);
+    }
+    CHECK(validate_external_path_on(kNativeExternalPathStyle == S::windows ? "C:\\a.wav" : "/a.wav",
+                                    kNativeExternalPathStyle) == PathError::none);
 }
 
 TEST_CASE("external path hints are relative and only climb at the start", "[project][paths]") {
