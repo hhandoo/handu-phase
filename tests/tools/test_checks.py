@@ -511,7 +511,7 @@ class CheckOsFreeBinaryTest(TempRepoCase):
                          str(self.root / "fake.exe"), "--readobj", str(self.fake_reader(*dlls)))
 
     def test_platform_binary_may_import_platform_libraries(self) -> None:
-        self.assertExit(self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll",
+        self.assertExit(self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll", "ole32.dll",
                                       "VCRUNTIME140.dll"), 0)
 
     def test_seeded_core_binary_with_platform_library_fails(self) -> None:
@@ -520,7 +520,7 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         self.assertIn("'AVRT.dll', which is not on the PE run-time allow-list", result.stdout)
 
     def test_seeded_platform_binary_with_foreign_library_fails(self) -> None:
-        for dll in ("USER32.dll", "ole32.dll", "Qt6Core.dll", "WINMM.dll"):
+        for dll in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "WINMM.dll"):
             with self.subTest(dll=dll):
                 result = self.run_kind("--platform-binary", "KERNEL32.dll", "AVRT.dll", dll)
                 self.assertExit(result, 1)
@@ -559,7 +559,10 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         self.assertFalse(allowed("AVRT.dll", osfree.PE_ALLOWED))
         self.assertTrue(allowed("AVRT.dll", osfree.PE_PLATFORM_ALLOWED))
         self.assertTrue(allowed("avrt.dll", osfree.PE_PLATFORM_ALLOWED))
-        for name in ("USER32.dll", "ole32.dll", "Qt6Core.dll", "avrt2.dll"):
+        self.assertFalse(allowed("ole32.dll", osfree.PE_ALLOWED))
+        self.assertTrue(allowed("ole32.dll", osfree.PE_PLATFORM_ALLOWED))
+        self.assertTrue(allowed("OLE32.dll", osfree.PE_PLATFORM_ALLOWED))
+        for name in ("USER32.dll", "OLEAUT32.dll", "Qt6Core.dll", "avrt2.dll", "ole32x.dll"):
             self.assertFalse(allowed(name, osfree.PE_PLATFORM_ALLOWED), name)
         # The platform list extends the run-time list; it never drops an entry.
         for pattern in osfree.PE_ALLOWED:

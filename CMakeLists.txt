@@ -56,6 +56,8 @@ if(WIN32)
     add_subdirectory(src/platform/win)
 endif()
 
+add_subdirectory(src/tools)
+
 if(HP_BUILD_TESTS)
     add_subdirectory(tests)
 endif()
