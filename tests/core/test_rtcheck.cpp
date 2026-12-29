@@ -11,7 +11,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -215,4 +217,74 @@ TEST_CASE("std::vector growth on a real-time thread is caught", "[rtcheck][newde
     }
     CHECK(rtc::violation_count(rtc::Kind::Alloc) >= 1);
     rtc::reset();
+}
+
+namespace {
+
+int g_handler_calls = 0;
+int g_handler_limit = 0;
+void* volatile g_raw_sink = nullptr;
+
+// Removes itself after g_handler_limit calls, so the next attempt throws std::bad_alloc.
+void counting_handler() {
+    if (++g_handler_calls >= g_handler_limit) {
+        std::set_new_handler(nullptr);
+    }
+}
+
+void throwing_handler() {
+    ++g_handler_calls;
+    throw std::bad_alloc();
+}
+
+struct NewHandlerReset {
+    NewHandlerReset() = default;
+    ~NewHandlerReset() { std::set_new_handler(nullptr); }
+    NewHandlerReset(const NewHandlerReset&) = delete;
+    NewHandlerReset& operator=(const NewHandlerReset&) = delete;
+    NewHandlerReset(NewHandlerReset&&) = delete;
+    NewHandlerReset& operator=(NewHandlerReset&&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("failed allocations call the new-handler before throwing or returning null", "[rtcheck][newdelete]") {
+    if (!operator_new_layer_active()) {
+        SKIP("the operator-new interception layer is not linked into this build");
+    }
+    if (sizeof(void*) < 8) {
+        SKIP("needs a request that malloc refuses without exhausting a 32-bit address space");
+    }
+    const NewHandlerReset reset;
+    // A quarter of the address space: below every allocator's size limit, far above any machine's
+    // memory, so malloc reports failure. volatile keeps the compiler from folding the request.
+    const volatile std::size_t huge = std::numeric_limits<std::size_t>::max() / 4;
+
+    g_handler_calls = 0;
+    g_handler_limit = 3;
+    std::set_new_handler(&counting_handler);
+    CHECK_THROWS_AS(g_raw_sink = ::operator new(huge), std::bad_alloc);
+    CHECK(g_handler_calls == 3);
+    CHECK(std::get_new_handler() == nullptr);
+
+    g_handler_calls = 0;
+    g_handler_limit = 2;
+    std::set_new_handler(&counting_handler);
+    CHECK_THROWS_AS(g_raw_sink = ::operator new[](huge, std::align_val_t{64}), std::bad_alloc);
+    CHECK(g_handler_calls == 2);
+
+    // nothrow forms: the handler runs too, and a std::bad_alloc from it becomes a null result.
+    g_handler_calls = 0;
+    std::set_new_handler(&throwing_handler);
+    CHECK(::operator new(huge, std::nothrow) == nullptr);
+    CHECK(::operator new(huge, std::align_val_t{128}, std::nothrow) == nullptr);
+    CHECK(g_handler_calls == 2);
+
+    // Without a handler the nothrow form returns null at once and the throwing form throws.
+    std::set_new_handler(nullptr);
+    g_handler_calls = 0;
+    CHECK(::operator new[](huge, std::nothrow) == nullptr);
+    CHECK_THROWS_AS(g_raw_sink = ::operator new(huge), std::bad_alloc);
+    CHECK(g_handler_calls == 0);
+    g_raw_sink = nullptr;
 }

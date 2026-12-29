@@ -18,6 +18,11 @@
 // freed by a later collect() on a non-real-time thread once the audio thread can no longer be
 // using it. The audio thread never allocates, frees, locks or waits for the publisher.
 //
+// Helper threads of the worker pool may still be inside a plan's work() after process() has
+// returned (the pool never makes the audio thread wait for them). The audio thread therefore
+// keeps its epoch read-side section open across callbacks while any helper is inside a job, so a
+// plan retired in the meantime is not freed under a helper; see process().
+//
 // Switching plans does not carry per-plan state across: latency-compensation delay lines start
 // silent in the new plan. Node state lives in the nodes, which the plans share.
 
@@ -74,7 +79,8 @@ class Engine {
 public:
     /// Not real-time. Throws std::invalid_argument for an invalid xrun detector configuration.
     explicit Engine(const EngineConfig& config = {});
-    /// Not real-time. The caller guarantees that process() is no longer running.
+    /// Not real-time. The caller guarantees that process() is no longer running. Waits (yielding)
+    /// until no pool helper is inside a job, then releases the plans.
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -113,6 +119,11 @@ public:
         return plan_latency_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] IWorkerPool* pool() const noexcept { return pool_; }
+    /// Callbacks that started while a pool helper was still inside a job of an earlier callback,
+    /// so the epoch section was kept open instead of renewed.
+    [[nodiscard]] std::uint64_t held_sections() const noexcept {
+        return held_sections_.load(std::memory_order_relaxed);
+    }
 
 private:
     void render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept;
@@ -130,6 +141,10 @@ private:
     std::atomic<std::uint64_t> silent_{0};
     std::atomic<std::uint64_t> version_seen_{0};
     std::atomic<std::uint32_t> plan_latency_{0};
+    std::atomic<std::uint64_t> held_sections_{0};
+    bool in_section_ = false; // audio thread only: the epoch read-side section is open
+
+    [[nodiscard]] bool helpers_idle() const noexcept { return pool_ == nullptr || pool_->helpers_idle(); }
 };
 
 } // namespace hp::engine

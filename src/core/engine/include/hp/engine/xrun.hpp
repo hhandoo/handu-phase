@@ -4,8 +4,9 @@
 // hp_engine: xrun accounting.
 //
 // Three kinds of trouble are counted per audio callback:
-//   late start     the callback started later than expected: the interval since the previous
-//                  start exceeds late_factor times the duration of the previous block.
+//   late start     the callback started later than expected: the interval since the
+//                  start of the previous callback that rendered frames exceeds late_factor times
+//                  the duration of that block (zero-frame callbacks are not timed).
 //   deadline miss  the callback took longer than its budget (the engine measures this when it is
 //                  given a clock and a budget, see EngineConfig and CallbackInfo).
 //   discontinuity  the stream skipped or repeated samples: either the timeline position does not
@@ -94,7 +95,7 @@ private:
 struct XrunDetectorConfig {
     /// Tick rate of CallbackObservation::start_ticks. 0 disables late-start detection.
     std::uint64_t ticks_per_second = 0;
-    /// Late start: interval between starts > late_factor * previous block duration.
+    /// Late start: interval between starts > late_factor * duration of the previous non-empty block.
     double late_factor = 1.5;
 };
 
@@ -116,7 +117,10 @@ public:
     void observe(const CallbackObservation& now, IXrunAccounting& sink) noexcept;
 
     /// Forgets the previous observation (for example after the stream was restarted on purpose).
-    void reset() noexcept { has_previous_ = false; }
+    void reset() noexcept {
+        has_previous_ = false;
+        has_timing_reference_ = false;
+    }
 
     [[nodiscard]] std::uint64_t observed() const noexcept { return observed_; }
 
@@ -124,6 +128,8 @@ private:
     XrunDetectorConfig config_;
     CallbackObservation previous_{};
     bool has_previous_ = false;
+    CallbackObservation timing_reference_{}; // latest observation with frames > 0
+    bool has_timing_reference_ = false;
     std::uint64_t observed_ = 0;
 };
 

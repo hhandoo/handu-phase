@@ -61,11 +61,70 @@ class SourceFile:
             return None
 
     def read_text(self) -> str | None:
-        """Text content, or None for unreadable, oversized or binary (NUL-containing) files."""
+        """Text content, or None for unreadable, oversized or binary files (see decode_text)."""
         data = self.read_bytes()
-        if data is None or b"\0" in data:
+        if data is None:
             return None
+        return decode_text(data)
+
+
+# Byte-order marks, longest first so that UTF-32 LE is not taken for UTF-16 LE.
+_BOMS = (
+    (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xef\xbb\xbf", "utf-8"),
+    (b"\xff\xfe", "utf-16-le"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+
+
+def _looks_like_bomless_utf16(data: bytes) -> str | None:
+    """Return 'utf-16-le' or 'utf-16-be' for BOM-less UTF-16 text, else None.
+
+    Text in UTF-16 written by Windows tools without a BOM is mostly ASCII, so one byte of every
+    pair is NUL. The file is taken as UTF-16 when it has an even length, at least 90% of the bytes
+    at one parity are NUL, at most 10% at the other parity are NUL, and it decodes cleanly.
+    """
+    if len(data) < 2 or len(data) % 2:
+        return None
+    even, odd = data[0::2], data[1::2]
+    pairs = len(data) // 2
+    even_nul = even.count(0) / pairs
+    odd_nul = odd.count(0) / pairs
+    if odd_nul >= 0.9 and even_nul <= 0.1:
+        encoding = "utf-16-le"
+    elif even_nul >= 0.9 and odd_nul <= 0.1:
+        encoding = "utf-16-be"
+    else:
+        return None
+    try:
+        data.decode(encoding)
+    except UnicodeDecodeError:
+        return None
+    return encoding
+
+
+def decode_text(data: bytes) -> str | None:
+    """Decode file content as text, or return None if it is binary.
+
+    - A UTF-8, UTF-16 or UTF-32 byte-order mark selects that encoding (the mark is removed).
+    - Without a mark, NUL-free content is UTF-8 (invalid bytes are replaced).
+    - Without a mark, content that looks like ASCII-range UTF-16 (one NUL byte in almost every
+      pair, see _looks_like_bomless_utf16) is decoded as UTF-16.
+    - Anything else that contains a NUL byte is binary.
+    """
+    for bom, encoding in _BOMS:
+        if data.startswith(bom):
+            body = data[len(bom):]
+            if encoding == "utf-8" or len(body) % (4 if "32" in encoding else 2) == 0:
+                return body.decode(encoding, errors="replace")
+            break  # A mark followed by a truncated code unit: fall through to the checks below.
+    if b"\0" not in data:
         return data.decode("utf-8", errors="replace")
+    encoding = _looks_like_bomless_utf16(data)
+    if encoding:
+        return data.decode(encoding)
+    return None
 
 
 def _git_names(root: Path, args: list[str]) -> list[str]:

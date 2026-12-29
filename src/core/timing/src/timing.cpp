@@ -94,8 +94,11 @@ TimingAggregator::TimingAggregator(const AggregatorConfig& config)
       budget_ticks_(seconds_to_ticks(config.period_seconds * config.budget_fraction, config.ticks_per_second)),
       late_ticks_(seconds_to_ticks(config.period_seconds * config.late_factor, config.ticks_per_second)),
       capacity_(config.capacity) {
-    if (config.ticks_per_second == 0 || !(config.period_seconds > 0.0) || !(config.budget_fraction > 0.0) ||
-        !(config.late_factor > 0.0) || config.capacity == 0) {
+    // The tick thresholds above are computed before this check; seconds_to_ticks() is defined for
+    // every input (it saturates), so that is harmless.
+    const auto positive_finite = [](double value) { return value > 0.0 && std::isfinite(value); };
+    if (config.ticks_per_second == 0 || !positive_finite(config.period_seconds) ||
+        !positive_finite(config.budget_fraction) || !positive_finite(config.late_factor) || config.capacity == 0) {
         throw std::invalid_argument("hp::timing::TimingAggregator: invalid configuration");
     }
     records_.reserve(capacity_);

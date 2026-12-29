@@ -81,6 +81,7 @@ public:
 
     [[nodiscard]] unsigned worker_count() const noexcept override;
     void run(engine::IWorkerJob& job) noexcept override;
+    [[nodiscard]] bool helpers_idle() const noexcept override;
 
     /// Helpers whose MMCSS registration succeeded or failed.
     [[nodiscard]] unsigned mmcss_registered() const noexcept;
