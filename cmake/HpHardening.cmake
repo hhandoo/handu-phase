@@ -24,9 +24,15 @@ include_guard(GLOBAL)
 
 # Default load-time import search for every PE file we link:
 #   0x200 LOAD_LIBRARY_SEARCH_APPLICATION_DIR | 0x800 LOAD_LIBRARY_SEARCH_SYSTEM32
-# This keeps the current directory and PATH out of the search. The value is provisional: it is
-# to be confirmed against a planted-DLL test matrix once the project ships its own DLLs and the
-# plugin loader exists. Set to an empty string to omit the flag.
+# This keeps the current directory and PATH out of the search. The scanner's planted-DLL tests
+# (tests/platform/test_scanner_win.cpp) start hp-scanner.exe, which is linked with this flag, from
+# folders that hold a planted copy of a plugin dependency. Plugins themselves are loaded with
+# LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 at run time. Set to an empty
+# string to omit the flag.
+#
+# A target can opt out with the property HP_NO_DEPENDENT_LOAD_FLAG. Only the test plugins do:
+# they stand in for third-party plugins, which do not carry the flag, so that the tests exercise
+# the run-time search the way a real plugin would.
 set(HP_WIN_DEPENDENT_LOAD_FLAG "0xA00" CACHE STRING
     "Value for /DEPENDENTLOADFLAG on Windows (empty to omit)")
 
@@ -50,8 +56,10 @@ function(hp_apply_hardening)
             if(NOT HP_WIN_DEPENDENT_LOAD_FLAG MATCHES "^0x[0-9A-Fa-f]+$")
                 message(FATAL_ERROR "HP_WIN_DEPENDENT_LOAD_FLAG must be a hexadecimal value such as 0xA00")
             endif()
+            set(_hp_is_pe "$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,MODULE_LIBRARY>>")
+            set(_hp_opted_out "$<BOOL:$<TARGET_PROPERTY:HP_NO_DEPENDENT_LOAD_FLAG>>")
             add_link_options(
-                "$<$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,MODULE_LIBRARY>>:/DEPENDENTLOADFLAG:${HP_WIN_DEPENDENT_LOAD_FLAG}>")
+                "$<$<AND:${_hp_is_pe},$<NOT:${_hp_opted_out}>>:/DEPENDENTLOADFLAG:${HP_WIN_DEPENDENT_LOAD_FLAG}>")
         endif()
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(-fstack-protector-strong -fstack-clash-protection)

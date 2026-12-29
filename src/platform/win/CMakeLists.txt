@@ -2,14 +2,19 @@
 # SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 #
 # Windows platform layer: performance-counter clock, MMCSS thread registration, a worker pool
-# for the render-plan scheduler, the WASAPI audio back end, and the project file-system layer
-# with AtomicFile (MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH). Core
-# libraries never include this code; the dependency only goes from the platform layer to core.
+# for the render-plan scheduler, the WASAPI audio back end, the project file-system layer with
+# AtomicFile (MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH), restricted
+# library loading and the scanner process launcher. Core libraries never include this code; the
+# dependency only goes from the platform layer to core.
 
 add_library(hp_platform_win STATIC
+    include/hp/platform/win/library.hpp
+    include/hp/platform/win/process.hpp
     include/hp/platform/win/wasapi.hpp
     include/hp/platform/win/win.hpp
     src/bundle_fs.cpp
+    src/library.cpp
+    src/process.cpp
     src/wasapi_backend.cpp
     src/wasapi_internal.hpp
     src/wasapi_stream.cpp
@@ -20,6 +25,7 @@ target_include_directories(hp_platform_win PUBLIC
 target_link_libraries(hp_platform_win
     PUBLIC
         hp::engine
+        hp::scan
         hp::timing
         hp::audio
         hp::platform_api

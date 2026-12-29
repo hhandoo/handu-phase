@@ -99,6 +99,42 @@ hp_add_core_library(engine
         hp::rt
         hp::rtcheck)
 
+# Format-neutral plugin interface, placeholder and the graph node that runs a plugin.
+hp_add_core_library(plugin_api
+    SOURCES
+        plugin_api/include/hp/plugin_api/events.hpp
+        plugin_api/include/hp/plugin_api/instance.hpp
+        plugin_api/include/hp/plugin_api/placeholder.hpp
+        plugin_api/include/hp/plugin_api/plugin_node.hpp
+        plugin_api/include/hp/plugin_api/types.hpp
+        plugin_api/src/placeholder.cpp
+        plugin_api/src/plugin_node.cpp
+        plugin_api/src/types.cpp
+    DEPENDS
+        hp::engine
+        hp::rt)
+
+# Application side of plugin scanning: the scanner protocol, the scan cache and fingerprints,
+# and the scan driver that talks to a scanner process through an abstract channel.
+hp_add_core_library(scan
+    SOURCES
+        scan/include/hp/scan/cache.hpp
+        scan/include/hp/scan/fingerprint.hpp
+        scan/include/hp/scan/protocol.hpp
+        scan/include/hp/scan/scanner.hpp
+        scan/include/hp/scan/sha256.hpp
+        scan/include/hp/scan/wire.hpp
+        scan/src/cache.cpp
+        scan/src/fingerprint.cpp
+        scan/include/hp/scan/detail/info_codec.hpp
+        scan/src/protocol.cpp
+        scan/src/scanner.cpp
+        scan/src/sha256.cpp
+        scan/src/wire.cpp
+    DEPENDS
+        hp::plugin_api
+        Threads::Threads)
+
 # Audio device abstraction (back-end interface, device manager, sample formats, WAV encoding).
 # The operating-system back ends live under src/platform and implement its interfaces.
 hp_add_core_library(audio
@@ -167,4 +203,5 @@ target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSI
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
 target_link_libraries(hp_core INTERFACE
-    hp::rt hp::rtcheck hp::timing hp::engine hp::audio hp::render hp::project)
+    hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan hp::audio hp::render
+    hp::project)

@@ -76,6 +76,12 @@ elseif(UNIX)
     target_link_libraries(hp_platform_fs INTERFACE hp::platform_posix)
 endif()
 
+add_subdirectory(src/plugin/clap)
+
+if(WIN32)
+    add_subdirectory(src/scanner)
+endif()
+
 add_subdirectory(src/tools)
 
 if(HP_BUILD_TESTS)

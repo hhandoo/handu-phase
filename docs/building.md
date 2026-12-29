@@ -90,7 +90,8 @@ command line with `-D`.
 | `HP_WIN_DEPENDENT_LOAD_FLAG` | `0xA00` | Windows load-time DLL search flag; provisional, not applied in AddressSanitizer builds |
 | `HP_FETCH_ALL_DEPENDENCIES` | `OFF` | Fetch every declared dependency, even those no target uses yet, and verify every pin (CI runs one configure with it `ON`) |
 | `HP_ALLOW_UNPINNED_DEPENDENCIES` | `OFF` | Warn instead of failing when a dependency tree is not at its pinned commit or not clean |
-| `HP_FUZZ` | `OFF` | Build the fuzz targets as libFuzzer binaries (clang on Linux, not clang-cl); otherwise they are corpus-replay tests |
+| `HP_FUZZ` | `OFF` | Build the project-format fuzz targets as libFuzzer binaries (clang on Linux, not clang-cl); otherwise they are corpus-replay tests |
+| `HP_BUILD_FUZZERS` | `OFF` | Build coverage-guided libFuzzer executables for the scanner-protocol and scan-cache decoders; needs Clang or clang-cl (see below) |
 | `HP_KILL_TEST_ITERATIONS` | `100` | Number of kills in the `kill.project_save` ctest test |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
@@ -99,7 +100,7 @@ includes stack protection, stack-clash and control-flow protection, standard-lib
 position-independent executables, full RELRO and a non-executable stack; `_FORTIFY_SOURCE=3` is
 added to optimised builds without sanitizers.
 
-## Kill test and fuzzing
+## Kill test and project-format fuzzing
 
 The kill test needs Python 3.10 or newer; without it the test is not registered. To run more
 kills than ctest does, call the harness directly, for example:
@@ -123,6 +124,35 @@ out/build/fuzz/tests/hp_fuzz_document -max_total_time=600 new-corpus tests/fuzz/
 In other builds the same targets replay the seed corpus plus a fixed number of random mutations
 (`hp_fuzz_<target> --mutate=N --seed=S <files or folders>`); a failing input is written to
 `hp-fuzz-failure.bin` in the current folder.
+
+## Scanner decoder fuzzing
+
+The decoders that read data from the scanner process (the scanner protocol and the scan cache)
+have libFuzzer targets in `tests/fuzz`. Every test run replays a fixed, seeded mutation run
+through them inside `hp_core_tests`; for coverage-guided fuzzing, build with Clang or clang-cl
+and `HP_BUILD_FUZZERS=ON`, write the seed corpus and start the fuzzer:
+
+```sh
+cmake --preset win-clangcl-release -B out/build/fuzz -DHP_BUILD_FUZZERS=ON
+cmake --build out/build/fuzz --target hp_fuzz_scan_protocol hp_fuzz_scan_cache
+mkdir out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache --write-seeds=out/build/fuzz/corpus
+out/build/fuzz/tests/hp_fuzz_scan_cache out/build/fuzz/corpus -max_total_time=120
+```
+
+On Linux, use a Clang preset; adding `-DHP_SANITIZERS=address;undefined` also checks memory and
+undefined behaviour while fuzzing.
+
+## Plugin tests
+
+The plugin tests use only plugins built from `tests/plugins`; no third-party plugin is loaded.
+On Windows, `hp_scanner_win_tests` starts `hp-scanner.exe` against copies of them in temporary
+folders: crash, hang and slow-start attribution, the rescan of an unchanged folder, and the
+planted-library matrix, which plants a second copy of a plugin dependency in the scanner's
+current directory, in a folder on `PATH` and next to the scanner executable and checks that only
+the copy in the plugin's own folder is ever loaded. The test plugins are linked without
+`/DEPENDENTLOADFLAG` (target property `HP_NO_DEPENDENT_LOAD_FLAG`) so that, like third-party
+plugins, they depend on the loader's run-time search flags alone.
 
 ## Offline builds
 

@@ -59,9 +59,13 @@ FetchContent_Declare(nlohmann_json
     SYSTEM
     EXCLUDE_FROM_ALL)
 
+# Only the CLAP headers are used. SOURCE_SUBDIR names a folder that does not exist, so that the
+# upstream CMakeLists.txt (which enables C and adds install rules) is never run;
+# hp_require_dependency(clap) defines the interface target itself.
 FetchContent_Declare(clap
     GIT_REPOSITORY "${HP_CLAP_REPOSITORY}"
     GIT_TAG        "${HP_CLAP_COMMIT}"
+    SOURCE_SUBDIR  "hp-headers-only"
     SYSTEM
     EXCLUDE_FROM_ALL)
 
@@ -124,8 +128,15 @@ macro(hp_require_dependency name)
         FetchContent_MakeAvailable(nlohmann_json)
         hp_check_fetched_pin(nlohmann_json "${HP_NLOHMANN_JSON_COMMIT}")
     elseif("${name}" STREQUAL "clap")
-        FetchContent_MakeAvailable(clap)
-        hp_check_fetched_pin(clap "${HP_CLAP_COMMIT}")
+        if(NOT TARGET clap)
+            FetchContent_MakeAvailable(clap)
+            hp_check_fetched_pin(clap "${HP_CLAP_COMMIT}")
+            if(NOT EXISTS "${clap_SOURCE_DIR}/include/clap/clap.h")
+                message(FATAL_ERROR "clap: include/clap/clap.h not found in ${clap_SOURCE_DIR}")
+            endif()
+            add_library(clap INTERFACE)
+            target_include_directories(clap SYSTEM INTERFACE "${clap_SOURCE_DIR}/include")
+        endif()
     else()
         message(FATAL_ERROR "hp_require_dependency: unknown dependency '${name}'")
     endif()
