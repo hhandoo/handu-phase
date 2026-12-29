@@ -28,6 +28,8 @@ add_executable(hp_core_tests
     core/test_engine.cpp
     core/test_fuzz_smoke.cpp
     core/test_latency.cpp
+    core/test_meter.cpp
+    core/test_peaks.cpp
     core/test_offline_render.cpp
     core/test_plugin_api.cpp
     core/test_project_autosave.cpp
@@ -375,3 +377,4 @@ if(TARGET hp_timing_harness)
         TIMEOUT 60
         RUN_SERIAL TRUE)
 endif()
+

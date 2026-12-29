@@ -85,6 +85,7 @@ hp_add_core_library(engine
         engine/include/hp/engine/engine.hpp
         engine/include/hp/engine/graph.hpp
         engine/include/hp/engine/latency.hpp
+        engine/include/hp/engine/meter.hpp
         engine/include/hp/engine/node.hpp
         engine/include/hp/engine/render_plan.hpp
         engine/include/hp/engine/worker_pool.hpp
@@ -93,12 +94,19 @@ hp_add_core_library(engine
         engine/src/engine.cpp
         engine/src/graph.cpp
         engine/src/latency.cpp
+        engine/src/meter.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
         engine/src/xrun.cpp
     DEPENDS
         hp::rt
         hp::rtcheck)
+
+# Multi-resolution waveform peak cache for the timeline view.
+hp_add_core_library(peaks
+    SOURCES
+        peaks/include/hp/peaks/peak_cache.hpp
+        peaks/src/peak_cache.cpp)
 
 # Format-neutral plugin interface, placeholder and the graph node that runs a plugin.
 hp_add_core_library(plugin_api
@@ -204,5 +212,5 @@ target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSI
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
 target_link_libraries(hp_core INTERFACE
-    hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan hp::audio hp::render
+    hp::rt hp::rtcheck hp::timing hp::engine hp::peaks hp::plugin_api hp::scan hp::audio hp::render
     hp::project)
