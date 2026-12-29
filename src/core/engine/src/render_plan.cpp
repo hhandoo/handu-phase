@@ -7,6 +7,7 @@
 #include "hp/rtcheck/rtcheck.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <new>
 
@@ -148,51 +149,104 @@ void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
     job_fp_ = options_.flush_denormals ? rt::fp_with_flush(saved) : saved;
     rt::fp_state_set(job_fp_);
 
+    parallel_ = false;
     if (pool == nullptr || pool->worker_count() == 0 || slots_.size() < 2) {
         for (const std::uint32_t slot_index : topo_) {
             run_node(slot_index);
         }
     } else {
-        const auto count = static_cast<std::uint32_t>(slots_.size());
-        for (std::uint32_t i = 0; i < count; ++i) {
-            pending_[i].store(slots_[i].input_count, std::memory_order_relaxed);
-        }
-        remaining_.store(count, std::memory_order_relaxed);
-        for (const std::uint32_t root : roots_) {
-            // The queue holds at least node_count() entries and every node is queued once per
-            // block, so this cannot fail.
-            (void)ready_->try_push(root);
-        }
-        // pool->run() publishes the state above to the helpers with sequentially consistent
-        // operations before any helper can enter work().
+        // The pool calls begin_parallel() only if helpers may join this block, and then work(0);
+        // work(0) runs the nodes serially when begin_parallel() did not run.
         pool->run(*this);
     }
     rt::fp_state_set(saved);
 }
 
+bool RenderPlan::begin_parallel() noexcept {
+    // No helper is inside this plan's work() now (the pool guarantees it), so the per-block state
+    // can be reset. The pool's sequentially consistent run publication makes these relaxed stores
+    // visible to every helper that joins.
+    const auto count = static_cast<std::uint32_t>(slots_.size());
+    for (std::uint32_t i = 0; i < count; ++i) {
+        pending_[i].store(slots_[i].input_count, std::memory_order_relaxed);
+    }
+    remaining_.store(count, std::memory_order_relaxed);
+    for (const std::uint32_t root : roots_) {
+        // The queue holds at least node_count() entries, every node is queued at most once per
+        // block and every entry of the previous block has been popped, so this cannot fail.
+        const bool queued = ready_->try_push(root);
+        assert(queued && "ready queue refused a root node");
+        if (!queued) {
+            // Safe fallback: undo the partial set-up and render this block serially.
+            std::uint32_t discarded = 0;
+            while (ready_->try_pop(discarded)) {
+            }
+            remaining_.store(0, std::memory_order_relaxed);
+            queue_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    parallel_ = true;
+    return true;
+}
+
+void RenderPlan::release_dependents(std::uint32_t slot_index, std::uint32_t& local_head) noexcept {
+    const Slot& slot = slots_[slot_index];
+    for (std::uint32_t k = 0; k < slot.dependent_count; ++k) {
+        const std::uint32_t dependent = dependents_[slot.first_dependent + k];
+        if (pending_[dependent].fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            continue;
+        }
+        // Cannot fail for the same reason as in begin_parallel().
+        const bool queued = ready_->try_push(dependent);
+        assert(queued && "ready queue refused a node");
+        if (!queued) {
+            // Safe fallback: all inputs of `dependent` are complete, so this thread may run it.
+            // It goes onto a list private to this thread; its counter reached zero here, so no
+            // other thread can link it.
+            overflow_next_[dependent] = local_head;
+            local_head = dependent;
+            queue_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 void RenderPlan::work(unsigned worker_index) noexcept {
     const rtcheck::ScopedRealtime realtime;
-    const rt::FpState saved = rt::fp_state_get();
-    if (worker_index != 0) {
-        rt::fp_state_set(job_fp_);
+    if (worker_index == 0 && !parallel_) {
+        for (const std::uint32_t slot_index : topo_) {
+            run_node(slot_index);
+        }
+        return;
     }
+    // A helper adopts the job's floating-point state only after it has claimed a node. The node
+    // was queued after ctx_ and job_fp_ were written for this block, and the block cannot finish
+    // (so the caller cannot start writing them for the next one) before the node is done, so
+    // these reads never race with the caller. A helper that arrives after the block has finished
+    // claims nothing and reads neither.
+    const bool helper = worker_index != 0;
+    bool adopted = !helper;
+    rt::FpState saved{};
+    std::uint32_t local_head = kNoSlot;
     while (remaining_.load(std::memory_order_acquire) != 0) {
         std::uint32_t slot_index = 0;
-        if (!ready_->try_pop(slot_index)) {
+        if (local_head != kNoSlot) {
+            slot_index = local_head;
+            local_head = overflow_next_[slot_index];
+        } else if (!ready_->try_pop(slot_index)) {
             rt::cpu_relax();
             continue;
         }
-        run_node(slot_index);
-        const Slot& slot = slots_[slot_index];
-        for (std::uint32_t k = 0; k < slot.dependent_count; ++k) {
-            const std::uint32_t dependent = dependents_[slot.first_dependent + k];
-            if (pending_[dependent].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                (void)ready_->try_push(dependent);
-            }
+        if (!adopted) {
+            saved = rt::fp_state_get();
+            rt::fp_state_set(job_fp_);
+            adopted = true;
         }
+        run_node(slot_index);
+        release_dependents(slot_index, local_head);
         remaining_.fetch_sub(1, std::memory_order_acq_rel);
     }
-    if (worker_index != 0) {
+    if (helper && adopted) {
         rt::fp_state_set(saved);
     }
 }

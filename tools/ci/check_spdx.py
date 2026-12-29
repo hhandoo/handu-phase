@@ -8,7 +8,8 @@ A file passes when its first HEADER_LINES lines contain both:
   SPDX-License-Identifier: GPL-3.0-or-later
   SPDX-FileCopyrightText: <year or year range> The handuPHASE contributors
 
-Files that cannot carry a comment (Markdown, JSON, the licence texts) are covered by REUSE.toml
+Files that cannot carry a comment (Markdown, JSON, the licence texts, fuzz corpus inputs) are
+covered by REUSE.toml
 and are exempt here; see EXEMPT_PATTERNS. Every other text file is treated as a source file.
 
 Exit codes: 0 all files pass, 1 findings, 2 usage or configuration error.
@@ -44,6 +45,7 @@ EXEMPT_PATTERNS = [
     "LICENSE",
     "LICENSES/*",
     "REUSE.toml",
+    "tests/fuzz/corpus/*",
 ]
 
 

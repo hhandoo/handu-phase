@@ -83,6 +83,7 @@ hp_add_core_library(engine
         engine/include/hp/engine/delay_line.hpp
         engine/include/hp/engine/engine.hpp
         engine/include/hp/engine/graph.hpp
+        engine/include/hp/engine/latency.hpp
         engine/include/hp/engine/node.hpp
         engine/include/hp/engine/render_plan.hpp
         engine/include/hp/engine/worker_pool.hpp
@@ -90,6 +91,7 @@ hp_add_core_library(engine
         engine/src/delay_line.cpp
         engine/src/engine.cpp
         engine/src/graph.cpp
+        engine/src/latency.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
         engine/src/xrun.cpp
@@ -133,7 +135,73 @@ hp_add_core_library(scan
         hp::plugin_api
         Threads::Threads)
 
+# Audio device abstraction (back-end interface, device manager, sample formats, WAV encoding).
+# The operating-system back ends live under src/platform and implement its interfaces.
+hp_add_core_library(audio
+    SOURCES
+        audio/include/hp/audio/device.hpp
+        audio/include/hp/audio/device_manager.hpp
+        audio/include/hp/audio/engine_callback.hpp
+        audio/include/hp/audio/sample_format.hpp
+        audio/include/hp/audio/wav.hpp
+        audio/src/device.cpp
+        audio/src/device_manager.cpp
+        audio/src/engine_callback.cpp
+        audio/src/sample_format.cpp
+        audio/src/wav.cpp
+    DEPENDS
+        hp::engine
+        Threads::Threads)
+
+# Built-in deterministic nodes, graph presets and the offline renderer behind hp-render.
+hp_add_core_library(render
+    SOURCES
+        render/include/hp/render/nodes.hpp
+        render/include/hp/render/offline.hpp
+        render/src/nodes.cpp
+        render/src/offline.cpp
+    DEPENDS
+        hp::engine
+        hp::audio)
+
+# Project format and persistence (ADR 0006): bounded JSON decoding, the canonical document, schema
+# migrations, bundle paths, the save and recovery procedures and autosave. File access goes
+# through hp::project::IBundleFileSystem, which the platform layers implement.
+hp_require_dependency(nlohmann_json)
+
+hp_add_core_library(project
+    SOURCES
+        project/include/hp/project/autosave.hpp
+        project/include/hp/project/bundle.hpp
+        project/include/hp/project/bundle_path.hpp
+        project/include/hp/project/document.hpp
+        project/include/hp/project/encoding.hpp
+        project/include/hp/project/file_system.hpp
+        project/include/hp/project/json.hpp
+        project/include/hp/project/limits.hpp
+        project/include/hp/project/migrations.hpp
+        project/include/hp/project/model.hpp
+        project/include/hp/project/sha256.hpp
+        project/src/autosave.cpp
+        project/src/bundle.cpp
+        project/src/bundle_path.cpp
+        project/src/document.cpp
+        project/src/encoding.cpp
+        project/src/file_system.cpp
+        project/src/json.cpp
+        project/src/migrations.cpp
+        project/src/model.cpp
+        project/src/sha256.cpp
+    DEPENDS
+        nlohmann_json::nlohmann_json
+        Threads::Threads)
+# Every conversion from a JSON value is explicit (get<T>()), never implicit.
+target_compile_definitions(hp_project PUBLIC JSON_USE_IMPLICIT_CONVERSIONS=0)
+target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
+
 # Convenience target that pulls in every core library.
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
-target_link_libraries(hp_core INTERFACE hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan)
+target_link_libraries(hp_core INTERFACE
+    hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan hp::audio hp::render
+    hp::project)

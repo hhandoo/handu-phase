@@ -15,8 +15,7 @@ a comment or a log message is not reported. The rules are:
 3. File opening on Windows: CreateFile, CreateFileA, CreateFileW, CreateFile2 and CreateFile3
    open devices, pipes and alternate streams as well as files, so a path that comes from a user or
    a project file must be validated first. Direct calls are allowed only in the files listed in
-   CREATE_FILE_ALLOWED_FILES, which are the reviewed wrappers that do that validation. The list is
-   empty until such a wrapper exists.
+   CREATE_FILE_ALLOWED_FILES, which are the reviewed wrappers that do that validation.
 
 Exit codes: 0 no findings, 1 findings, 2 usage or configuration error.
 
@@ -120,7 +119,13 @@ CREATE_FILE_FUNCTIONS = ("CreateFile", "CreateFileA", "CreateFileW", "CreateFile
 
 # Reviewed wrappers that validate user-supplied paths before opening them (POSIX paths relative
 # to the repository root). Adding a file here requires review of its path validation.
-CREATE_FILE_ALLOWED_FILES: frozenset[str] = frozenset()
+CREATE_FILE_ALLOWED_FILES: frozenset[str] = frozenset({
+    # Project file-system layer: every path is checked by hp::project::validate_bundle_path(),
+    # opened relative to a held folder handle, and reparse points are refused.
+    "src/platform/win/src/bundle_fs.cpp",
+    # Test helper that creates junctions inside a temporary scratch folder only.
+    "tests/platform/support/links.cpp",
+})
 
 _ALL_NAMES = sorted(set(BANNED) | {LOAD_LIBRARY_EX_W} | set(CREATE_FILE_FUNCTIONS),
                     key=len, reverse=True)

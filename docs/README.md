@@ -6,6 +6,8 @@ Project documentation lives here. It is being written as the foundations are bui
 - [adr/](adr/README.md): architecture decision records.
 - [roadmap.md](roadmap.md): the order of work in milestone 2 and after.
 - [building.md](building.md): building on Windows and Linux, presets and offline builds.
+- [project-format.md](project-format.md): the project bundle, document, limits, save and
+  recovery as implemented.
 - [third-party.md](third-party.md): third-party dependencies, pins, licences and the Qt module
   policy.
 - [privacy.md](privacy.md): the offline promise and the optional update check.
