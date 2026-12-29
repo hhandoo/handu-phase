@@ -120,6 +120,7 @@ hp_add_test_plugin(hp_test_initfail 6)
 hp_add_static_test_plugin(hp_test_good_static 1 hp_test_good_entry)
 hp_add_static_test_plugin(hp_test_badversion_static 5 hp_test_badversion_entry)
 hp_add_static_test_plugin(hp_test_initfail_static 6 hp_test_initfail_entry)
+hp_add_static_test_plugin(hp_test_requests_static 8 hp_test_requests_entry)
 
 # ---- CLAP adapter tests (every platform) ---------------------------------------------------------
 
@@ -134,6 +135,7 @@ target_link_libraries(hp_plugin_clap_tests PRIVATE
     hp_test_good_static
     hp_test_badversion_static
     hp_test_initfail_static
+    hp_test_requests_static
     Catch2::Catch2WithMain)
 if(HP_RTCHECK)
     target_link_libraries(hp_plugin_clap_tests PRIVATE hp::rtcheck_newdelete)

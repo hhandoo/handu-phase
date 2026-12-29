@@ -28,6 +28,12 @@
 extern "C" const clap_plugin_entry_t hp_test_good_entry;
 extern "C" const clap_plugin_entry_t hp_test_badversion_entry;
 extern "C" const clap_plugin_entry_t hp_test_initfail_entry;
+extern "C" const clap_plugin_entry_t hp_test_requests_entry;
+// Controls of the requests variant (tests/plugins/test_plugins.cpp).
+extern "C" void hp_test_requests_send(unsigned bits);
+extern "C" void hp_test_requests_send_from_process(unsigned bits);
+extern "C" void hp_test_requests_set_latency(std::uint32_t latency);
+extern "C" unsigned hp_test_requests_count(unsigned which);
 
 using namespace hp;
 using hp::plugin_clap::ClapModule;
@@ -436,4 +442,123 @@ TEST_CASE("instances keep their module alive", "[clap]") {
     CHECK_FALSE(weak.expired());
     instance.reset();
     CHECK(weak.expired());
+}
+
+namespace requests {
+
+constexpr const char* kId = "org.handuphase.test.requests";
+constexpr unsigned kRestart = 1u << 0;
+constexpr unsigned kProcess = 1u << 1;
+constexpr unsigned kCallback = 1u << 2;
+constexpr unsigned kParamsRescan = 1u << 3;
+constexpr unsigned kParamsFlush = 1u << 4;
+constexpr unsigned kStateDirty = 1u << 5;
+constexpr unsigned kLatencyChanged = 1u << 6;
+constexpr unsigned kActivations = 0;
+constexpr unsigned kFlushes = 1;
+constexpr unsigned kCallbacks = 2;
+
+/// One block of silence on another thread (the plugin's audio thread).
+void process_block(plugin::PluginInstance& instance) {
+    on_audio_thread([&] {
+        Buffers in(2, 64, 0.0f);
+        Buffers out(2, 64, 0.0f);
+        const plugin::AudioBus inputs[] = {in.bus()};
+        const plugin::AudioBus outputs[] = {out.bus()};
+        plugin::ProcessContext context;
+        context.frames = 64;
+        context.inputs = inputs;
+        context.outputs = outputs;
+        if (instance.start_processing()) {
+            (void)instance.process(context);
+            instance.stop_processing();
+        }
+    });
+}
+
+} // namespace requests
+
+TEST_CASE("host requests are handled on the main thread and reported to the host once", "[clap][requests]") {
+    std::string error;
+    const auto module = ClapModule::open(&hp_test_requests_entry, "/static/requests.clap", nullptr, error);
+    INFO(error);
+    REQUIRE(module != nullptr);
+    hp_test_requests_set_latency(0);
+    auto instance = create(module, requests::kId);
+    CHECK(instance->main_thread_tick() == 0);
+
+    SECTION("a main-thread callback runs on the next tick") {
+        const unsigned before = hp_test_requests_count(requests::kCallbacks);
+        hp_test_requests_send(requests::kCallback);
+        CHECK(instance->main_thread_tick() == 0);
+        CHECK(hp_test_requests_count(requests::kCallbacks) == before + 1);
+        CHECK(instance->main_thread_tick() == 0);
+        CHECK(hp_test_requests_count(requests::kCallbacks) == before + 1);
+    }
+    SECTION("process, rescan and dirty-state requests go to the host") {
+        hp_test_requests_send(requests::kProcess | requests::kParamsRescan | requests::kStateDirty);
+        CHECK(instance->main_thread_tick() ==
+              (plugin::kHostRequestProcess | plugin::kHostRequestParamsRescan | plugin::kHostRequestStateDirty));
+        CHECK(instance->main_thread_tick() == 0);
+    }
+    SECTION("requests made on the audio thread are handled on the main thread") {
+        REQUIRE(instance->activate(48000.0, 1, 64));
+        const unsigned before = hp_test_requests_count(requests::kCallbacks);
+        hp_test_requests_send_from_process(requests::kCallback | requests::kStateDirty);
+        requests::process_block(*instance);
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestStateDirty);
+        CHECK(hp_test_requests_count(requests::kCallbacks) == before + 1);
+        instance->deactivate();
+    }
+    SECTION("an inactive plugin's parameters are flushed on the main thread") {
+        const unsigned before = hp_test_requests_count(requests::kFlushes);
+        hp_test_requests_send(requests::kParamsFlush);
+        // The plugin reports a parameter value from the flush, so its values may have changed.
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestParamsRescan);
+        CHECK(hp_test_requests_count(requests::kFlushes) == before + 1);
+        CHECK(instance->main_thread_tick() == 0);
+        CHECK(hp_test_requests_count(requests::kFlushes) == before + 1);
+    }
+    SECTION("an active plugin's flush request asks the host for processing instead") {
+        REQUIRE(instance->activate(48000.0, 1, 64));
+        const unsigned before = hp_test_requests_count(requests::kFlushes);
+        hp_test_requests_send(requests::kParamsFlush);
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestProcess);
+        CHECK(hp_test_requests_count(requests::kFlushes) == before);
+        instance->deactivate();
+    }
+    SECTION("a restart is reported while active, and an activation satisfies it") {
+        hp_test_requests_send(requests::kRestart);
+        CHECK(instance->main_thread_tick() == 0); // inactive: the next activate() is the restart
+
+        REQUIRE(instance->activate(48000.0, 1, 64));
+        CHECK(instance->latency() == 0);
+        CHECK(instance->main_thread_tick() == 0);
+        hp_test_requests_set_latency(64);
+        hp_test_requests_send_from_process(requests::kRestart);
+        requests::process_block(*instance);
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestRestart);
+        CHECK(instance->main_thread_tick() == 0);
+
+        // The host restarts the plugin, which changes its latency inside activate().
+        const unsigned activations = hp_test_requests_count(requests::kActivations);
+        instance->deactivate();
+        REQUIRE(instance->activate(48000.0, 1, 64));
+        CHECK(hp_test_requests_count(requests::kActivations) == activations + 1);
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestLatency);
+        CHECK(instance->latency() == 64);
+
+        // A request still pending when the host reactivates is satisfied by that activation.
+        hp_test_requests_send(requests::kRestart);
+        instance->deactivate();
+        REQUIRE(instance->activate(48000.0, 1, 64));
+        CHECK(instance->main_thread_tick() == 0);
+        instance->deactivate();
+    }
+    SECTION("a latency change outside activate() is reported too") {
+        hp_test_requests_send(requests::kLatencyChanged);
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestLatency);
+    }
+    CHECK(thread_errors(*instance) == 0.0);
+    hp_test_requests_set_latency(0);
 }

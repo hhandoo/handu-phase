@@ -11,8 +11,10 @@
 //   thread-pool   tasks run on HostOptions::task_pool when one is given, free and its helpers
 //                 have left every earlier job, otherwise serially on the calling audio thread;
 //                 request_exec() returns once every task has finished (CLAP requires it)
-//   log, params, state, latency, audio-ports, tail: requests are recorded and handled by
-//                 main_thread_tick(), never on the audio thread
+//   log, params, state, latency, audio-ports, tail: requests (from any thread) only set flags;
+//                 main_thread_tick() runs the main-thread callback, flushes the parameters of an
+//                 inactive plugin, and returns the rest as hp::plugin::kHostRequest* bits for
+//                 the host (restart, process, latency, parameter rescan, state dirty)
 //
 // Every value read from the plugin is bounded: strings are cut to the hp::plugin limits and
 // checked as UTF-8, port and parameter counts are capped, and state is limited to
