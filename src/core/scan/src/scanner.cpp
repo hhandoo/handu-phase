@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <set>
 #include <system_error>
 #include <type_traits>
@@ -348,55 +349,130 @@ const ModuleReport* ScanReport::find(const std::string& path) const {
     return nullptr;
 }
 
-std::vector<std::filesystem::path> list_modules(std::span<const std::filesystem::path> roots,
-                                                const ScanOptions& options, bool* truncated) {
+namespace {
+
+/// What a listing saw: the roots it could open, and the folders (or entries) under them that it
+/// could not read completely. Only a module under a listed root and outside every unread folder
+/// can be shown to be gone: a missing root (for example an unplugged drive), a folder that cannot
+/// be opened (for example one whose permissions deny listing) or a folder that fails part-way
+/// says nothing about which modules in it are gone.
+struct Listing {
+    std::vector<std::filesystem::path> roots;
+    std::vector<std::filesystem::path> unread;
+
+    [[nodiscard]] bool vouches_for(const std::filesystem::path& file) const {
+        return is_under(file, roots) && !is_under(file, unread);
+    }
+};
+
+/// list_modules(), and also what the listing could vouch for. Walks each folder with its own
+/// directory_iterator so that a folder that cannot be read is recorded and its siblings are
+/// still listed. Directory links and junctions are not followed.
+std::vector<std::filesystem::path> list_modules_into(std::span<const std::filesystem::path> roots,
+                                                     const ScanOptions& options, bool& truncated,
+                                                     Listing* listing) {
     std::set<std::filesystem::path> found;
     bool cut = false;
+    const auto unread = [&](const std::filesystem::path& path) {
+        if (listing != nullptr) {
+            listing->unread.push_back(path);
+        }
+    };
     for (const std::filesystem::path& root : roots) {
         std::error_code ec;
         if (!std::filesystem::is_directory(root, ec)) {
             continue;
         }
-        std::filesystem::recursive_directory_iterator it(
-            root, std::filesystem::directory_options::skip_permission_denied, ec);
-        const std::filesystem::recursive_directory_iterator end;
-        while (!ec && it != end) {
-            if (static_cast<std::uint32_t>(it.depth()) >= options.max_depth) {
-                it.disable_recursion_pending();
+        // Folders still to list, with the depth of their entries (0 for the root's own).
+        std::vector<std::pair<std::filesystem::path, std::uint32_t>> pending{{root, 0}};
+        bool root_opened = false;
+        while (!pending.empty() && !cut) {
+            const auto [folder, depth] = pending.back();
+            pending.pop_back();
+            std::error_code open_ec;
+            std::filesystem::directory_iterator it(folder, open_ec);
+            if (open_ec) {
+                unread(folder);
+                continue;
             }
-            const std::filesystem::directory_entry& entry = *it;
-            std::error_code type_ec;
-            if (entry.is_regular_file(type_ec) && !type_ec && has_extension(entry.path(), options.extension)) {
+            if (folder == root) {
+                root_opened = true;
+            }
+            const std::filesystem::directory_iterator end;
+            std::error_code step_ec;
+            for (; !step_ec && it != end; it.increment(step_ec)) {
+                const std::filesystem::directory_entry& entry = *it;
+                std::error_code type_ec;
+                const std::filesystem::file_status own = entry.symlink_status(type_ec);
+                if (type_ec) {
+                    unread(entry.path());
+                    continue;
+                }
+                if (std::filesystem::is_directory(own)) {
+                    if (depth < options.max_depth) {
+                        pending.emplace_back(entry.path(), depth + 1);
+                    }
+                    continue;
+                }
+                if (!has_extension(entry.path(), options.extension)) {
+                    continue;
+                }
+                const bool regular = entry.is_regular_file(type_ec);
+                if (type_ec) {
+                    unread(entry.path());
+                    continue;
+                }
+                if (!regular) {
+                    continue;
+                }
                 if (found.size() >= options.max_modules) {
                     cut = true;
                     break;
                 }
                 found.insert(entry.path().lexically_normal());
             }
-            it.increment(ec);
+            if (step_ec) {
+                unread(folder);
+            }
         }
         if (cut) {
             break;
         }
+        if (root_opened && listing != nullptr) {
+            listing->roots.push_back(root);
+        }
     }
+    truncated = cut;
+    return {found.begin(), found.end()};
+}
+
+} // namespace
+
+std::vector<std::filesystem::path> list_modules(std::span<const std::filesystem::path> roots,
+                                                const ScanOptions& options, bool* truncated) {
+    bool cut = false;
+    std::vector<std::filesystem::path> found = list_modules_into(roots, options, cut, nullptr);
     if (truncated != nullptr) {
         *truncated = cut;
     }
-    return {found.begin(), found.end()};
+    return found;
 }
 
 ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cache, IScannerLauncher& launcher,
                     const ScanOptions& options, const std::atomic<bool>* cancel, ScanProgress* progress) {
     const auto start = Clock::now();
     ScanReport report;
-    const std::vector<std::filesystem::path> modules = list_modules(roots, options, &report.truncated);
+    Listing listing;
+    const std::vector<std::filesystem::path> modules = list_modules_into(roots, options, report.truncated, &listing);
     if (progress != nullptr) {
         progress->total.store(static_cast<std::uint32_t>(modules.size()), std::memory_order_relaxed);
         progress->done.store(0, std::memory_order_relaxed);
     }
 
     // Drop entries for files that are gone from the scanned roots. When the listing was cut
-    // short nothing is dropped, because absence then proves nothing.
+    // short nothing is dropped, and nothing under a root or folder that could not be listed
+    // completely (a missing root, for example an unplugged drive, or a folder that could not be
+    // opened or failed part-way), because absence there proves nothing.
     std::set<std::string> present;
     for (const std::filesystem::path& module : modules) {
         present.insert(path_to_utf8(module));
@@ -404,7 +480,7 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
     if (!report.truncated) {
         std::vector<std::string> gone;
         for (const auto& [path, entry] : cache.entries()) {
-            if (!present.contains(path) && is_under(path_from_utf8(path), roots)) {
+            if (!present.contains(path) && listing.vouches_for(path_from_utf8(path))) {
                 gone.push_back(path);
             }
         }
@@ -448,7 +524,10 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             // An earlier scan was stopped (the application ended) while it probed this module.
             entry->state = EntryState::Crashed;
             entry->detail = "an earlier scan stopped while loading this module";
-            if (!options.retry_failed) {
+            // Blame only the file that was being probed: a module replaced since then is new and
+            // is probed below like any changed module.
+            const bool unchanged = entry->fingerprint.size == stat->size && entry->fingerprint.mtime == stat->mtime;
+            if (unchanged && !options.retry_failed) {
                 report.modules.push_back(make_report(key, Outcome::Interrupted, entry));
                 finish_module();
                 continue;
@@ -482,6 +561,11 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             continue;
         }
 
+        // What the cache knew before this probe; put back if the probe does not happen.
+        std::optional<CacheEntry> previous;
+        if (entry != nullptr) {
+            previous = *entry;
+        }
         CacheEntry fresh;
         fresh.path = key;
         fresh.fingerprint = *fingerprint;
@@ -509,15 +593,22 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             cache.put(fresh);
             report.modules.push_back(make_report(key, Outcome::Scanned, cache.find(key)));
         } else {
-            // Not probed: forget the InProgress mark so the module is probed next time.
-            cache.erase(key);
+            // Not probed: replace the InProgress mark with what was known before (a failure
+            // record that was being retried, or the entry of an older version of the file, which
+            // no longer matches and is probed next time), or with nothing.
+            if (previous) {
+                cache.put(std::move(*previous));
+            } else {
+                cache.erase(key);
+            }
             if (outcome == Session::Probe::LaunchFailed) {
                 launch_failed = true;
             } else {
                 report.cancelled = true;
             }
             report.modules.push_back(make_report(
-                key, outcome == Session::Probe::LaunchFailed ? Outcome::LaunchFailed : Outcome::Cancelled, nullptr));
+                key, outcome == Session::Probe::LaunchFailed ? Outcome::LaunchFailed : Outcome::Cancelled,
+                cache.find(key)));
         }
         finish_module();
     }

@@ -101,6 +101,22 @@ public:
     virtual bool hide() = 0;
 };
 
+/// Requests a plugin makes of its host, returned by PluginInstance::main_thread_tick(). The
+/// instance cannot carry these out itself because they involve the audio thread or the project.
+enum HostRequest : std::uint32_t {
+    /// Stop processing, deactivate and activate again (for example after PluginNode::prepare()
+    /// once the node is out of the live plan). Reported while the instance is active.
+    kHostRequestRestart = 1u << 0,
+    /// The plugin wants process() calls (it was asleep, or has work for an idle instance).
+    kHostRequestProcess = 1u << 1,
+    /// latency() changed; read it again and update delay compensation.
+    kHostRequestLatency = 1u << 2,
+    /// Parameter information or values changed; read them again.
+    kHostRequestParamsRescan = 1u << 3,
+    /// The plugin's state changed: the project has unsaved changes.
+    kHostRequestStateDirty = 1u << 4,
+};
+
 class PluginInstance {
 public:
     PluginInstance() = default;
@@ -147,9 +163,13 @@ public:
     [[nodiscard]] virtual std::optional<ParamInfo> param_info(std::uint32_t index) const = 0;
     [[nodiscard]] virtual std::optional<double> param_value(std::uint32_t id) const = 0;
 
-    /// Main thread. Lets the instance handle requests the plugin made from other threads (for
-    /// example a main-thread callback). Called periodically by the host.
-    virtual void main_thread_tick() {}
+    /// Main thread. Lets the instance handle requests the plugin made from any thread (for example
+    /// a main-thread callback) and returns, once each, the kHostRequest* bits of the requests only
+    /// the host can carry out. A bit is cleared when it is returned, so the caller must act on
+    /// every bit it gets or keep it until it can. Meant to be called periodically by the host's
+    /// main loop; no host loop in this tree calls it yet (only the tests do), so until one does,
+    /// the requests are reported but not carried out.
+    virtual std::uint32_t main_thread_tick() { return 0; }
 
     /// Main thread. Null when the plugin has no editor.
     [[nodiscard]] virtual IEditor* editor() noexcept { return nullptr; }

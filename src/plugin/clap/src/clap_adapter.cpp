@@ -276,6 +276,9 @@ public:
         const plugin::AudioLayout layout = audio_layout();
         prepare_port_buffers(layout.inputs, in_ports_, in_buffers_, in_pointers_, in_scratch_, max_frames);
         prepare_port_buffers(layout.outputs, out_ports_, out_buffers_, out_pointers_, out_scratch_, max_frames);
+        // This activation is the restart an earlier request asked for; a request the plugin
+        // makes during activate() stays.
+        restart_requested_.store(false, std::memory_order_relaxed);
         if (!plugin_->activate(plugin_, sample_rate, std::max<std::uint32_t>(min_frames, 1), max_frames)) {
             return false;
         }
@@ -474,10 +477,38 @@ public:
         return value;
     }
 
-    void main_thread_tick() override {
+    std::uint32_t main_thread_tick() override {
         if (callback_requested_.exchange(false, std::memory_order_acq_rel) && plugin_->on_main_thread != nullptr) {
             plugin_->on_main_thread(plugin_);
         }
+        std::uint32_t requests = 0;
+        if (flush_requested_.exchange(false, std::memory_order_acq_rel)) {
+            // clap_plugin_params.flush() is [active ? audio-thread : main-thread]: an inactive
+            // plugin is flushed here, an active one needs a process() call (which flushes).
+            if (!active_) {
+                requests |= flush_on_main_thread();
+            } else {
+                requests |= plugin::kHostRequestProcess;
+            }
+        }
+        // Restarting means stopping the audio thread's processing first, which only the host
+        // can do. A request made while inactive is satisfied by the next activate().
+        if (restart_requested_.exchange(false, std::memory_order_acq_rel) && active_) {
+            requests |= plugin::kHostRequestRestart;
+        }
+        if (process_requested_.exchange(false, std::memory_order_acq_rel)) {
+            requests |= plugin::kHostRequestProcess;
+        }
+        if (latency_changed_.exchange(false, std::memory_order_acq_rel)) {
+            requests |= plugin::kHostRequestLatency;
+        }
+        if (params_rescan_.exchange(false, std::memory_order_acq_rel)) {
+            requests |= plugin::kHostRequestParamsRescan;
+        }
+        if (state_dirty_.exchange(false, std::memory_order_acq_rel)) {
+            requests |= plugin::kHostRequestStateDirty;
+        }
+        return requests;
     }
 
     [[nodiscard]] plugin::IEditor* editor() noexcept override { return editor_.get(); }
@@ -535,6 +566,29 @@ private:
         std::atomic<std::uint64_t> next_{0}; // 64 bits: claims past tasks_ never wrap around
         std::atomic<std::uint32_t> done_{0};
     };
+
+    /// Main thread, inactive plugin: lets the plugin apply parameter changes outside process().
+    /// The host sends no events; parameter values the plugin reports back mean its values changed.
+    std::uint32_t flush_on_main_thread() noexcept {
+        if (params_ == nullptr || params_->flush == nullptr) {
+            return 0;
+        }
+        bool values_changed = false;
+        const clap_input_events_t in{nullptr, &ClapInstance::empty_size, &ClapInstance::empty_get};
+        const clap_output_events_t out{&values_changed, &ClapInstance::flush_try_push};
+        params_->flush(plugin_, &in, &out);
+        return values_changed ? plugin::kHostRequestParamsRescan : 0u;
+    }
+    static std::uint32_t CLAP_ABI empty_size(const clap_input_events_t*) { return 0; }
+    static const clap_event_header_t* CLAP_ABI empty_get(const clap_input_events_t*, std::uint32_t) {
+        return nullptr;
+    }
+    static bool CLAP_ABI flush_try_push(const clap_output_events_t* list, const clap_event_header_t* event) {
+        if (event != nullptr && event->space_id == CLAP_CORE_EVENT_SPACE_ID && event->type == CLAP_EVENT_PARAM_VALUE) {
+            *static_cast<bool*>(list->ctx) = true;
+        }
+        return true;
+    }
 
     template <class T>
     const T* extension(const char* id) const noexcept {
@@ -600,6 +654,15 @@ private:
         case plugin::EventType::NoteOff:
         case plugin::EventType::NoteChoke:
         case plugin::EventType::NoteEnd:
+            // CLAP addresses notes by (port, channel, key, note_id), where -1 is a wildcard. A
+            // note-on must name a concrete port, channel (0..15) and key (0..127): one without is
+            // invalid, and some plugins misbehave on it, so it is not passed on. Off, choke and
+            // end events may use wildcards ("every voice on channel 3"), and note_id -1 means
+            // "no note id" everywhere; both are passed through unchanged.
+            if (event.type == plugin::EventType::NoteOn &&
+                (event.port < 0 || event.channel < 0 || event.channel > 15 || event.key < 0 || event.key > 127)) {
+                return false;
+            }
             header.size = static_cast<std::uint32_t>(sizeof(clap_event_note_t));
             header.type = static_cast<std::uint16_t>(event.type == plugin::EventType::NoteOn    ? CLAP_EVENT_NOTE_ON
                                                      : event.type == plugin::EventType::NoteOff ? CLAP_EVENT_NOTE_OFF
@@ -758,11 +821,13 @@ private:
         }
         return nullptr;
     }
+    // Requests may come from any thread, the audio thread included: each one only sets a flag,
+    // and main_thread_tick() acts on it.
     static void CLAP_ABI host_request_restart(const clap_host_t* host) {
-        self(host)->restart_requested_.store(true, std::memory_order_relaxed);
+        self(host)->restart_requested_.store(true, std::memory_order_release);
     }
     static void CLAP_ABI host_request_process(const clap_host_t* host) {
-        self(host)->process_requested_.store(true, std::memory_order_relaxed);
+        self(host)->process_requested_.store(true, std::memory_order_release);
     }
     static void CLAP_ABI host_request_callback(const clap_host_t* host) {
         self(host)->callback_requested_.store(true, std::memory_order_release);
@@ -812,22 +877,27 @@ private:
         }
     }
     static void CLAP_ABI params_rescan(const clap_host_t* host, clap_param_rescan_flags) {
-        self(host)->params_changed_.store(true, std::memory_order_relaxed);
+        self(host)->params_rescan_.store(true, std::memory_order_release);
     }
+    // The host keeps no references to individual parameters (automation, modulation) yet, so
+    // there is nothing to clear.
     static void CLAP_ABI params_clear(const clap_host_t*, clap_id, clap_param_clear_flags) {}
     static void CLAP_ABI params_request_flush(const clap_host_t* host) {
-        self(host)->process_requested_.store(true, std::memory_order_relaxed);
+        self(host)->flush_requested_.store(true, std::memory_order_release);
     }
     static void CLAP_ABI state_mark_dirty(const clap_host_t* host) {
-        self(host)->state_dirty_.store(true, std::memory_order_relaxed);
+        self(host)->state_dirty_.store(true, std::memory_order_release);
     }
+    // CLAP allows a latency change only inside activate() (otherwise the plugin requests a
+    // restart first); the host reads latency() again when told.
     static void CLAP_ABI latency_changed(const clap_host_t* host) {
-        self(host)->restart_requested_.store(true, std::memory_order_relaxed);
+        self(host)->latency_changed_.store(true, std::memory_order_release);
     }
     static bool CLAP_ABI ports_rescan_supported(const clap_host_t*, std::uint32_t) { return false; }
     static void CLAP_ABI ports_rescan(const clap_host_t* host, std::uint32_t) {
-        self(host)->restart_requested_.store(true, std::memory_order_relaxed);
+        self(host)->restart_requested_.store(true, std::memory_order_release);
     }
+    // tail() asks the plugin each time, so a change needs no bookkeeping.
     static void CLAP_ABI tail_changed(const clap_host_t*) {}
 
     static constexpr clap_host_thread_check_t kThreadCheck{&ClapInstance::is_main_thread,
@@ -879,7 +949,9 @@ private:
     std::atomic<bool> callback_requested_{false};
     std::atomic<bool> restart_requested_{false};
     std::atomic<bool> process_requested_{false};
-    std::atomic<bool> params_changed_{false};
+    std::atomic<bool> flush_requested_{false};
+    std::atomic<bool> latency_changed_{false};
+    std::atomic<bool> params_rescan_{false};
     std::atomic<bool> state_dirty_{false};
 };
 

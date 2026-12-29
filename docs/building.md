@@ -154,6 +154,16 @@ the copy in the plugin's own folder is ever loaded. The test plugins are linked 
 `/DEPENDENTLOADFLAG` (target property `HP_NO_DEPENDENT_LOAD_FLAG`) so that, like third-party
 plugins, they depend on the loader's run-time search flags alone.
 
+To try another CLAP module offline on Windows, set `HP_TEST_CLAP_PATH` to the absolute path of
+its `.clap` file (and optionally `HP_TEST_CLAP_ID` to a plugin id; the module's first plugin is
+used otherwise) and run `hp_scanner_win_tests "[external]"`. The test loads the module into the
+test process, activates the plugin at 48000 Hz for blocks of 1 to 256 frames, processes 400
+blocks of silence whose sizes cycle through 1, 256 and odd sizes on a separate thread while the
+main thread services the plugin's requests, checks that
+the output is finite, and round-trips the plugin's state. Nothing is played on an audio device.
+Without the variable the test is skipped; the same check always runs against the in-tree gain
+plugin.
+
 ## Offline builds
 
 To build without network access, clone each dependency yourself, check out its pinned commit
