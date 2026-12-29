@@ -12,7 +12,7 @@ application to run yet.
 | Git | needed at configure time to fetch dependencies |
 | Windows compiler | Visual Studio Build Tools with the MSVC x64 toolset; clang-cl is optional |
 | Linux compiler | GCC or Clang with C++20 support; Clang for the sanitizer presets |
-| Python 3 | only for the repository checks in `tools/ci` |
+| Python 3 | only for the repository checks in `tools/ci` and the release tools in `tools/release` |
 
 Dependencies are fetched by CMake from their upstream repositories at pinned commits (see
 [third-party.md](third-party.md)). The first configure therefore needs network access, unless you
@@ -213,6 +213,17 @@ reports and logs, because they often contain your account name.
 The scripts in `tools/ci` run in CI and can be run locally; see `tools/ci/README.md`. For example,
 the name and personal-path check reads its list of names from a file named by the
 `HP_NAME_DENYLIST` environment variable and is run with `python -I tools/ci/check_names.py`.
+
+## Release dry run
+
+`tools/release` builds a curated package, its SBOM and notices and a reproducible source bundle
+from a release build, and checks them; nothing is published. From an x64 developer prompt:
+
+```
+python -I tools/release/dry_run.py --build-dir out/build/win-msvc-release
+```
+
+See [release.md](release.md) for the steps, the checks and what is still blocked.
 
 ## Command-line tools
 

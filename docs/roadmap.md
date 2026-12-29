@@ -28,6 +28,17 @@ for it but **has not yet been run there**, and results from any other machine (i
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
 still open.
 
+### M2.6 status
+
+Done as a dry run: the update check's version and response handling, its policy and stored state
+(`src/core/update`), the Windows request (`src/platform/win`, WinHTTP, not linked into any program
+yet) with a loopback test of the exact request, the curated deployment with its allow-list, the
+SBOM and notices, the socket check of the shipped programs and the reproducible source bundle
+(`tools/release`, [release.md](release.md)). A CI job runs the dry run on every push; nothing is
+published. Still open, because they need the UI, administrator rights on a test machine or a
+signing decision (D-65): the licence page and About box, the first-start question, the packet
+capture of a clean installation and the signed-swap test.
+
 ## Not in M2
 
 - Plugin formats other than CLAP.
