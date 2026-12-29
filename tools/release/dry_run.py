@@ -103,6 +103,10 @@ def _prepare(out: Path) -> None:
 
 KEEP = (MARKER, "logs", "dry-run-report.txt", "dry-run-report.json")
 
+# Qt modules licensed only under the GPL or commercially, tried in order as the negative control
+# of the Qt licence policy (the first whose licence data is installed).
+GPL_ONLY_QT_MODULES = ("Charts", "QuickTestUtilsPrivate")
+
 
 def _trim(out: Path) -> None:
     """Removes the bulky output (packages, source bundles, SBOM copies); the report and logs/ stay."""
@@ -451,13 +455,25 @@ def main(argv: list[str] | None = None) -> int:
                                                        "' -Path '" + str(qt_package / "hp-qt-standin.exe") +
                                                        "'; exit $LASTEXITCODE"], "hardening-qt-standin.log")
     if qt_dir is not None and (qt_dir / "bin" / "windeployqt.exe").is_file():
+        step = "negative control: a GPL-only Qt module fails the licence policy"
+        # Charts when its licence data is installed; CI installs only qtbase and qtdeclarative,
+        # whose GPL-only test-support module serves the same purpose.
         try:
-            sbom.generate(build, out / "sbom-qt-refused", qt_dir, ["Core", "Charts"], {})
-            report.add("negative control: a GPL-only Qt module fails the licence policy", "FAIL",
-                       "Charts was accepted")
+            names = {name for kind, name in sbom.QtInstallation(qt_dir).by_name if kind == "QT_MODULE"}
         except ReleaseError as e:
-            report.add("negative control: a GPL-only Qt module fails the licence policy",
-                       "PASS" if "Charts" in str(e) and "refused" in str(e) else "FAIL", str(e).splitlines()[-1].strip())
+            report.add(step, "FAIL", str(e))
+        else:
+            refused = next((m for m in GPL_ONLY_QT_MODULES if m in names), None)
+            if refused is None:
+                report.add(step, "FAIL", "no known GPL-only Qt module in the Qt licence data: "
+                           + ", ".join(GPL_ONLY_QT_MODULES))
+            else:
+                try:
+                    sbom.generate(build, out / "sbom-qt-refused", qt_dir, ["Core", refused], {})
+                    report.add(step, "FAIL", f"{refused} was accepted")
+                except ReleaseError as e:
+                    report.add(step, "PASS" if refused in str(e) and "refused" in str(e) else "FAIL",
+                               str(e).splitlines()[-1].strip())
 
     # 6. Source bundle.
     try:

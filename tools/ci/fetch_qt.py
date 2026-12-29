@@ -10,7 +10,8 @@ its SHA-256; nothing else is fetched and nothing is run from the downloads.
 Steps:
 
 1. Download every archive over HTTPS (redirects are followed to https URLs only) into the
-   download folder, unless a file with the pinned digest is already there.
+   download folder, unless a file with the pinned digest is already there. A network error, a
+   redirect to a non-https mirror or a body shorter than its Content-Length is tried again.
 2. Check the SHA-256 of every file before anything is extracted; a mismatch deletes the file and
    stops (exit 1).
 3. Binary archives (.7z): list them with the preinstalled 7z, reject absolute or '..' paths, find
@@ -20,7 +21,7 @@ Steps:
    <top>/LICENSES/ are written, to <out>/<version>/Src/<module>/LICENSES/, after tarfile's "data"
    filter accepts them. A member with an absolute or '..' path stops the run.
 5. Write <arch>/bin/qt.conf (Prefix=..) when the archives do not provide one, check that the
-   licence data (sbom/*.cdx.json) is present, and append QT_ROOT_DIR=<out>/<version>/<arch> to
+   licence data of every binary module (sbom/<module>-*.cdx.json) is present, and append QT_ROOT_DIR=<out>/<version>/<arch> to
    the file named by GITHUB_ENV when that variable is set.
 
 Exit codes: 0 installed, 1 download, digest or archive error, 2 usage or configuration error.
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -64,6 +66,10 @@ _ARCH_RE = re.compile(r"^[a-z0-9_]+$")
 
 class FetchError(Exception):
     """A download, digest or archive problem (exit 1)."""
+
+
+class TransientFetchError(FetchError):
+    """A download problem that another attempt may not have (a refused mirror, a short body)."""
 
 
 class ManifestError(Exception):
@@ -179,7 +185,8 @@ class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401, ANN001
         target = urllib.parse.urljoin(req.full_url, newurl)
         if urllib.parse.urlsplit(target).scheme != "https":
-            raise FetchError(f"refused redirect from {req.full_url} to non-https URL {target}")
+            # download.qt.io picks a mirror per request; another attempt may get an https one.
+            raise TransientFetchError(f"refused redirect from {req.full_url} to non-https URL {target}")
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
@@ -211,6 +218,15 @@ def verify_digest(path: Path, expected: str) -> None:
         raise FetchError(f"SHA-256 mismatch for {path.name}: expected {expected}, got {actual}")
 
 
+def _content_length(response: object) -> int | None:
+    """The Content-Length of a response, or None when it has none (or an unusable one)."""
+    headers = getattr(response, "headers", None)
+    value = headers.get("Content-Length") if headers is not None else None
+    if value is None or not value.strip().isdigit():
+        return None
+    return int(value.strip())
+
+
 def download(url: str, dest: Path, expected: str,
              opener: urllib.request.OpenerDirector | None = None) -> Path:
     """Download url to dest (unless a verified copy is there) and verify its SHA-256."""
@@ -230,7 +246,8 @@ def download(url: str, dest: Path, expected: str,
             with opener.open(url, timeout=TIMEOUT_SECONDS) as response:
                 final = response.geturl()
                 if urllib.parse.urlsplit(final).scheme != "https":
-                    raise FetchError(f"{url} ended at non-https URL {final}")
+                    raise TransientFetchError(f"{url} ended at non-https URL {final}")
+                length = _content_length(response)
                 total = 0
                 with part.open("wb") as out:
                     for block in iter(lambda: response.read(CHUNK), b""):
@@ -238,17 +255,20 @@ def download(url: str, dest: Path, expected: str,
                         if total > MAX_DOWNLOAD_BYTES:
                             raise FetchError(f"{dest.name} is larger than {MAX_DOWNLOAD_BYTES} bytes")
                         out.write(block)
+                if length is not None and total != length:
+                    # http.client returns a short body silently when the connection drops.
+                    raise TransientFetchError(f"{dest.name}: received {total} of {length} bytes")
             print(f"{NAME}: {dest.name}: {total} bytes from {urllib.parse.urlsplit(final).hostname}")
             break
-        except FetchError:
-            part.unlink(missing_ok=True)
-            raise
-        except (urllib.error.URLError, OSError) as exc:
+        except (TransientFetchError, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             part.unlink(missing_ok=True)
             last_error = exc
             print(f"{NAME}: {dest.name}: attempt {attempt} failed: {exc}")
             if attempt < RETRIES:
                 time.sleep(5 * attempt)
+        except FetchError:
+            part.unlink(missing_ok=True)
+            raise
     else:
         raise FetchError(f"cannot download {url}: {last_error}")
     verify_digest(part, expected)
@@ -395,6 +415,9 @@ def extract_licences(tarball: Path, top: str, dest: Path) -> list[str]:
         for member in tar:
             target = licence_target(member.name, top)
             if target is None:
+                parts = check_member_path(member.name).split("/")
+                if len(parts) == 3 and parts[1] == "LICENSES":
+                    print(f"{NAME}: {tarball.name}: skipped {member.name!r} (not a plain file name)")
                 continue
             if not member.isfile():
                 raise FetchError(f"{member.name!r} is not a regular file")
@@ -423,15 +446,17 @@ def extract_licences(tarball: Path, top: str, dest: Path) -> list[str]:
 QT_CONF = "[Paths]\nPrefix=..\n"
 
 
-def post_install(prefix: Path) -> None:
+def post_install(prefix: Path, modules: list[str]) -> None:
     if not (prefix / "bin" / "Qt6Core.dll").is_file():
         raise FetchError(f"bin/Qt6Core.dll not found under {prefix}")
     qt_conf = prefix / "bin" / "qt.conf"
     if not qt_conf.exists():
         qt_conf.write_text(QT_CONF, encoding="utf-8", newline="\n")
         print(f"{NAME}: wrote bin/qt.conf (Prefix=..)")
-    if not sorted((prefix / "sbom").glob("*.cdx.json")):
-        raise FetchError(f"no Qt licence data (sbom/*.cdx.json) under {prefix}")
+    missing = [m for m in modules if not sorted((prefix / "sbom").glob(f"{m}-*.cdx.json"))]
+    if missing:
+        raise FetchError(f"no Qt licence data (sbom/<module>-*.cdx.json) under {prefix} for: "
+                         + ", ".join(missing))
 
 
 def write_github_env(prefix: Path) -> None:
@@ -470,7 +495,7 @@ def install(manifest: dict, out: Path, downloads: Path, seven_zip: Path | None) 
         dest = out / version / "Src" / entry["module"]
         written = extract_licences(files[file_name(entry["url"])], entry["top"], dest)
         print(f"{NAME}: {entry['module']}: {len(written)} licence texts in Src/{entry['module']}/LICENSES")
-    post_install(prefix)
+    post_install(prefix, [entry["module"] for entry in manifest["binaries"]])
     write_github_env(prefix)
     return prefix
 

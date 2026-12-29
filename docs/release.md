@@ -82,7 +82,7 @@ package (CMake install component `devtools`).
 | Notices shown by the UI | `handuphase.exe --notices-report` | the About box and the licence page would show anything other than the package's `NOTICES.txt`, byte for byte |
 | UI behaviour of the check | `ctest -L ui` | the first-start question pre-selects a choice or sends a request before an answer, "Leave off" or the settings switch leaves a check running, "Open releases page" sends a request, or the notice shows or opens anything from the response |
 | Source bundle | `source_bundle.py` twice, then `--verify` | the two bundles differ, or a file does not match the manifest |
-| Negative controls | the dry run plants a GPL-only Qt module and the software renderer in a copy of the package, runs the Qt policy on Charts, and runs `netcheck.py` on a process with a loopback socket | a planted violation is not reported |
+| Negative controls | the dry run plants a GPL-only Qt module and the software renderer in a copy of the package, runs the Qt policy on a GPL-only Qt module (Charts, or Quick Test Utils where the Charts licence data is not installed, as in CI), and runs `netcheck.py` on a process with a loopback socket | a planted violation is not reported |
 
 The network-import check covers only handuPHASE's own programs (`handuphase.exe`, `hp-render.exe`,
 `hp-scanner.exe`), not the Qt libraries. In particular it does not check `Qt6Network.dll`: the
