@@ -119,9 +119,12 @@ SVG image-format plugins, the SVG icon engine, and the QML import folders of the
   No integrity or repair feature may refuse or undo such a replacement. The object files are not
   needed for this, but the complete corresponding source of handuPHASE is available under the
   GPL, which also allows relinking against a modified Qt.
-- **Notices.** The release step (M2.6) generates `share/handuphase/NOTICES.txt` with the licence
-  texts (LGPL-3.0, GPL-3.0 and the Qt notice, plus every other component). The UI's Help menu
-  shows an About box (licence of handuPHASE, Qt version and the LGPL statement) and a display-only
-  licence page that reads that file from the installation folder (or a copy embedded at build time
-  with `HP_NOTICES_FILE`), and shows a placeholder that says so when neither exists.
+- **Notices.** The release step (M2.6, `tools/release/sbom.py`) generates `NOTICES.txt` with the
+  licence texts (LGPL-3.0, GPL-3.0 and the Qt notice, plus every other component); the package has
+  it next to `handuphase.exe`. The UI's Help menu shows an About box (licence of handuPHASE, Qt
+  version, the LGPL statement and where the notices come from, with a button to the licence page)
+  and a display-only licence page that reads that file (or `share/handuphase/NOTICES.txt`, or a
+  copy embedded at build time with `HP_NOTICES_FILE`), and shows a placeholder that says so when
+  none exists. The release dry run checks that the packaged application shows the generated file
+  byte for byte.
 - **Source.** The exact Qt sources used for a release are published next to it.

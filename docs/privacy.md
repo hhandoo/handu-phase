@@ -55,9 +55,10 @@ address of that page is built from the project's fixed repository address and th
 
 ## The exact request
 
-The update check code exists (`src/core/update` for the version and response handling,
-`src/platform/win` for the Windows request); the application that will offer the switch does not
-yet. A test records what the Windows code sends to a server on the same machine
+The update check is part of the application: `src/core/update` holds the version and response
+handling, `src/platform/win` the Windows request, and `src/ui` the first-start question, the
+settings switch (File > Settings, with "Check now" and "Open releases page") and the notice. A test
+records what the Windows code sends to a server on the same machine
 ([release.md](release.md#the-update-check-request-sec-001-a)). It is exactly one request:
 
 ```
@@ -86,7 +87,11 @@ first capture.
 **Stored state.** A small text file, `update-state.txt`, with at most two values: the time of the
 most recent check (as a number of seconds) and the newest version it reported. It is replaced
 atomically, so an interrupted write leaves the previous file. If it is damaged, it is ignored and
-the next check writes a new one.
+the next check writes a new one. Your answer to the question (on or off) is kept in
+`settings.json` in the same folder (the per-user application data folder); if that file is
+missing or damaged the check counts as off and the question is asked again at the next start.
+Closing the question without choosing also leaves the check off. A failed check writes nothing
+but its time to the state file; its log line goes to the application's debug output only.
 
 **Before release.** The request above is recorded against a local test server. Before the first
 release that contains the check, the real request and the absence of any other traffic are also

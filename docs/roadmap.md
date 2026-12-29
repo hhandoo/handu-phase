@@ -30,29 +30,53 @@ still open.
 
 ### M2.5 status
 
-The shell (`handuphase`, built with `HP_BUILD_UI=ON`) has docks for the transport, track list
-and mixer around the timeline, which fills the rest of the window; it opens a project folder
-read-only and runs the engine without an audio device. The dense view (timeline peaks from the
-new peak cache, and level meters fed through lock-free rings) is drawn on the Qt Quick scene
-graph; accessibility names, roles and values, layout persistence and the measure mode are in
-place and tested on the offscreen platform (locally, and in a CI job that has not yet run on
-GitHub). Open: that CI job installs Qt with an action pinned by commit, but the action's Python
-tools come from PyPI without hashes; a hash-locked installer is still to be written. First
-frame-time runs at three display scales on the development machine are recorded in
-[measurements/m2.5-ui.md](measurements/m2.5-ui.md) as a RIG-A substitute for RIG-B; they meet the
-goal there, but the gate itself is **BLOCKED** until the runs are repeated on RIG-B. Screen-reader
-sessions (Narrator, NVDA) are **BLOCKED** for the project owner.
+**DONE:** the shell (`handuphase`, built with `HP_BUILD_UI=ON`) with docks for the transport,
+track list and mixer around the timeline, which fills the rest of the window; it opens a project
+folder read-only and runs the engine without an audio device. The dense view (timeline peaks from
+the peak cache, and level meters fed through lock-free rings) is drawn on the Qt Quick scene
+graph. Accessibility names, roles and values, layout persistence and the measure mode are in
+place and tested on the offscreen platform. Frame-time runs at three display scales and three
+cold starts are recorded in [measurements/m2.5-ui.md](measurements/m2.5-ui.md) as a RIG-A
+substitute for RIG-B (one 3840x2160 monitor at 175 %, discrete GPU); they meet the goal there.
+
+**BLOCKED:**
+
+- The frame-time gate itself, until the same runs are made on RIG-B (the reference machine is
+  not available).
+- Screen-reader sessions with Narrator and NVDA, for the project owner; the accessibility tree is
+  checked by the UI tests only.
+
+**Open:** the CI job `windows-ui` has not yet run on GitHub. It installs Qt with an action pinned
+by commit, but the action's Python tools come from PyPI without hashes; a hash-locked installer is
+still to be written.
 
 ### M2.6 status
 
-Done as a dry run: the update check's version and response handling, its policy and stored state
-(`src/core/update`), the Windows request (`src/platform/win`, WinHTTP, not linked into any program
-yet) with a loopback test of the exact request, the curated deployment with its allow-list, the
-SBOM and notices, the socket check of the shipped programs and the reproducible source bundle
-(`tools/release`, [release.md](release.md)). A CI job runs the dry run on every push; nothing is
-published. Still open, because they need the UI, administrator rights on a test machine or a
-signing decision (D-65): the licence page and About box, the first-start question, the packet
-capture of a clean installation and the signed-swap test.
+**DONE (as a dry run, nothing published):**
+
+- The update check (ADR 0012): version and response handling, policy and stored state
+  (`src/core/update`); the Windows request through WinHTTP (`src/platform/win`), which only the
+  application links; and in the UI the first-start question with two equal choices and nothing
+  pre-selected, the settings switch (File > Settings) with "Check now" and "Open releases page",
+  and a notice-only result whose "View release" button opens an address assembled from the fixed
+  repository address and the validated tag. The check runs on a background thread after
+  start-up. A loopback test records the exact request; UI tests cover the question, the switch and
+  the notice with a fake probe.
+- The curated deployment with its allow-list, now including `handuphase.exe` and its Qt
+  libraries; the SBOM and notices; the About box and the licence page, which show the package's
+  generated `NOTICES.txt` (checked byte for byte by the dry run); the socket check of every
+  shipped program, including the real application on the offscreen platform with the update
+  check off (first start unanswered, and "Leave off" stored); the reproducible source bundle
+  (`tools/release`, [release.md](release.md)).
+- CI: the job `release-dry-run` runs the dry run without the UI on every push, and `windows-ui`
+  runs it with the UI; neither has run on GitHub yet.
+
+**BLOCKED:**
+
+- Packet capture of a clean installation, and the capture of the real request to
+  `api.github.com`: they need administrator rights and a network-connected test machine.
+- The signed-swap test: it needs a test signing certificate, and who signs releases is not
+  decided (D-65).
 
 ## Not in M2
 

@@ -11,19 +11,22 @@ From a developer environment (an x64 Native Tools Command Prompt, so that `dumpb
 compiler's run-time folder are available), on a configured and built release build with tests:
 
 ```
-cmake --preset win-msvc-release
+cmake --preset win-msvc-release -DHP_BUILD_UI=ON -DCMAKE_PREFIX_PATH=<Qt 6 installation>
 cmake --build --preset win-msvc-release
 python -I tools/release/dry_run.py --build-dir out/build/win-msvc-release
 ```
 
-Add `--qt-dir <Qt 6 installation, for example .../6.12.1/msvc2022_64>` to run the Qt part as
-well (see below). Output goes to `build/release-dry-run` unless `--out` says otherwise: the
+With the UI in the build (`HP_BUILD_UI=ON`), the package contains `handuphase.exe` and the Qt
+libraries `windeployqt` deploys for it; the Qt installation is taken from the build's
+`CMAKE_PREFIX_PATH` unless `--qt-dir` names one. Without the UI, the command-line programs are
+packaged alone, and `--qt-dir` builds the Qt stand-in instead (see below). Output goes to `build/release-dry-run` unless `--out` says otherwise: the
 packages, SBOM and notices, the source bundle, one log per step in `logs/` and the report
 `dry-run-report.txt` (and `.json`). The tool prints a table of every step with PASS, FAIL, SKIP
 or BLOCKED and exits with 1 if any step failed (`--strict` also fails on BLOCKED).
 
-The CI job `release-dry-run` runs the same command on a hosted Windows runner (without Qt, so the
-UI steps are skipped there). It uploads nothing; its log is the only record.
+The CI job `release-dry-run` runs the same command on a hosted Windows runner without the UI, and
+the job `windows-ui` runs it with the UI and Qt 6.12.1. Neither uploads anything; their logs are
+the only record.
 
 ## The tools
 
@@ -38,13 +41,13 @@ All tools are in `tools/release`, use only the Python standard library and are r
 | `netcheck.py` | Runs a program and samples the TCP and UDP socket tables for it and its child processes (SEC-001 b). |
 | `source_bundle.py` | Writes the reproducible source bundle; `--verify` checks a bundle against its manifest. |
 | `dry_run.py` | Runs all of the above and the update-check tests, and prints the table. |
-| `qt_standin/` | A small Qt Widgets program that stands in for the UI while the UI is not in the build. It is never shipped. |
+| `qt_standin/` | A small Qt Widgets program that stands in for the UI when a build has no UI. It is never shipped. |
 
 ## What a package contains
 
 The package is a flat folder (an installer is a later step):
 
-- the programs: `hp-render.exe`, `hp-scanner.exe` and, once it exists, `handuPHASE.exe`;
+- the programs: `hp-render.exe`, `hp-scanner.exe` and, in a build with the UI, `handuphase.exe`;
 - the C++ run-time DLLs the programs import, next to them (`vcruntime140.dll`,
   `vcruntime140_1.dll`, `msvcp140*.dll`); the Universal C run-time is part of Windows;
 - with the UI: the Qt libraries and plugins `windeployqt` deploys for it, limited by the options in
@@ -52,7 +55,8 @@ The package is a flat folder (an installer is a later step):
   no compiler run-time installer, no FFmpeg, no QML import scan unless the UI uses QML, and no
   plugins of the types `generic`, `networkinformation`, `tls`, `qmltooling`,
   `platforminputcontexts` and `sqldrivers`;
-- `LICENSE.txt` (GPL-3.0), `NOTICES.txt` and `sbom.cdx.json`.
+- `LICENSE.txt` (GPL-3.0), `NOTICES.txt` and `sbom.cdx.json`. The application's About box and its
+  licence page (Help > Licences) show this `NOTICES.txt`, the file next to the executable.
 
 `hp-timing-harness` is a measurement tool for the reference machine and is not part of the
 package (CMake install component `devtools`).
@@ -71,7 +75,9 @@ package (CMake install component `devtools`).
 | Hardening | `tools/ci/check_hardening.ps1` on every shipped program | ASLR, NX, CFG, CET, `/GS`, the dependent load flag or W^X is missing |
 | Qt licence policy | `sbom.py` with the Qt installation's own licence data | a deployed Qt module or plugin offers neither LGPL-3.0-only nor a permissive licence (refused), or has no licence data (review) |
 | SEC-001 a: exact request | `ctest -R platform.win.update.` | the update probe sends anything other than the one request below to a loopback server |
-| SEC-001 b: no sockets | `netcheck.py` on the shipped programs and the Qt stand-in | a socket owned by the program or a child process is seen while it runs with the update check off |
+| SEC-001 b: no sockets | `netcheck.py` on the shipped programs, including `handuphase.exe` on the offscreen platform (a first start with the question unanswered, and a start with the check off), or the Qt stand-in in a build without the UI | a socket owned by the program or a child process is seen while it runs with the update check off, or the run leaves an update state file behind |
+| Notices shown by the UI | `handuphase.exe --notices-report` | the About box and the licence page would show anything other than the package's `NOTICES.txt`, byte for byte |
+| UI behaviour of the check | `ctest -L ui` | the first-start question pre-selects a choice or sends a request before an answer, "Leave off" or the settings switch leaves a check running, "Open releases page" sends a request, or the notice shows or opens anything from the response |
 | Source bundle | `source_bundle.py` twice, then `--verify` | the two bundles differ, or a file does not match the manifest |
 | Negative controls | the dry run plants a GPL-only Qt module and the software renderer in a copy of the package, runs the Qt policy on Charts, and runs `netcheck.py` on a process with a loopback socket | a planted violation is not reported |
 
@@ -114,7 +120,12 @@ The dry run applies it to `hp-render` (rendering to a file), `hp-scanner` during
 under the sampler with `--min-processes 3`, so the scanner processes it starts are watched while
 they load and describe plugins; the test starts the build's `hp-scanner.exe`, which the dry run
 first checks is byte-identical to the packaged one), `hp-timing-harness
---simulate` (no audio device is opened) and, with Qt, the Qt stand-in on the offscreen platform. A
+--simulate` (no audio device is opened) and, in a build with the UI, the packaged
+`handuphase.exe` itself: it runs on the offscreen platform (the platform plug-in is loaded from
+the Qt installation, because the package does not ship it) for five seconds and then closes its
+window, once with an empty settings folder (a first start: the question is shown and not
+answered) and once with "Leave off" stored. Both runs must also leave no `update-state.txt`. In
+a build without the UI the Qt stand-in runs instead. A
 socket that is opened and closed between two samples is not seen, and name resolution done by a
 system service on the program's behalf leaves no row for the program; the packet capture below
 closes these gaps.
@@ -194,9 +205,8 @@ signed-swap test will be run once a test certificate exists:
 | Step | Needs |
 |---|---|
 | Packet capture of a clean installation | administrator rights on a test machine |
-| Capture of the real update request to `api.github.com` | the UI with its settings switch, and a network-connected test machine; the loopback test records the request instead |
+| Capture of the real update request to `api.github.com` | a network-connected test machine and administrator rights for the capture; the loopback test records the request instead |
 | Signed-swap test | a test code-signing certificate (owner decision D-65) |
-| First-start question and settings switch of the update check | the UI, which is not part of this branch |
 
 Measurements and timings reported by a dry run on a workstation are not release evidence; a real
 release runs these checks in CI.
