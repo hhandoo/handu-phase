@@ -19,8 +19,9 @@
      ELF (Linux):   readelf -d, otherwise objdump -p.
    The run-time allow-lists hold the C and C++ run-time libraries only (and the sanitizer run-time
    DLL on Windows); libgcc_s is accepted on Linux. The platform allow-lists add only libraries
-   the platform layer links today (AVRT for MMCSS on Windows); a new operating-system library is
-   added there in the same reviewed change that links it. If no tool can read a binary, or the
+   the platform layer links today (on Windows: AVRT for MMCSS, OLE32 for the COM calls of the
+   WASAPI back end); a new operating-system library is added there in the same reviewed change
+   that links it. If no tool can read a binary, or the
    tool output lists no imported library at all, the check fails with exit code 2 rather than
    passing silently.
 
@@ -103,6 +104,7 @@ ELF_ALLOWED = [
 PE_PLATFORM_ALLOWED = PE_ALLOWED + [
     re.compile(p, re.IGNORECASE) for p in (
         r"avrt\.dll",                           # MMCSS thread registration (src/platform/win)
+        r"ole32\.dll",                          # COM for the WASAPI back end (src/platform/win)
     )
 ]
 ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # no Linux platform layer yet
