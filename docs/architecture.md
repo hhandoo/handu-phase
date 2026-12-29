@@ -77,7 +77,9 @@ includes in these targets and checks their binary imports.
   The engine also accounts for over- and underruns (late callback starts, missed deadlines,
   timeline and device discontinuities), reports latency (device hints, plan latency, user
   offset), and provides a loopback calibrator that measures the real round trip with short
-  quiet pulses (never above -40 dBFS).
+  quiet pulses (never above -40 dBFS). Level meters (`MeterTap`, `MeterChannel`) measure the peak
+  and mean square of each block on the audio thread and pass them to the UI through a bounded
+  single-producer, single-consumer ring; a full ring drops and counts the block.
 - **Audio** (`hp_audio`): the device interfaces that every audio back end implements, sample
   formats and conversion, WAV encoding, and the device manager. The device manager runs on a
   non-real-time thread: it opens the device, reacts to device events (removal, return, a new
@@ -89,6 +91,10 @@ includes in these targets and checks their binary imports.
   WAV file, used by `hp-render` and by the bit-exact render tests. Float multiply-add
   contraction is disabled in every build so that render hashes are the same for every
   supported compiler.
+- **Peaks** (`hp_peaks`): the multi-resolution waveform peak cache. Level 0 holds the minimum and
+  maximum of every 32 frames, each further level combines four pairs of the level below; a query
+  picks the coarsest level no wider than one pixel column, so a column always contains the true
+  extremes of its frames. Built once off the real-time thread, then read by any thread.
 - **Plugin interface** (`hp_plugin_api`): the format-neutral instance interface, events,
   placeholders for missing plugins, `PluginNode`, which hosts an instance as an engine node, and
   `PluginHost`, which carries out the plugins' requests to the host on the main thread.
@@ -120,12 +126,44 @@ application; it is never chosen by default.
 ### UI layer
 
 The user interface is a client of the engine. It uses Qt 6, LGPL-licensed modules only, linked
-dynamically and only in the application process. Widgets provide the shell (menus, docking
-panels, inspectors, preferences); dense, frequently redrawn views such as the timeline, the mixer
-and meters are drawn through a project-owned render-list interface on top of the Qt Quick scene
-graph. The UI sends edits through the command API and reads engine state through lock-free
-snapshots; it never blocks the audio thread, and the audio thread never waits for the UI. No
-other library or process uses Qt.
+dynamically and only in the application process. The UI sends edits through the command API and
+reads engine state through lock-free snapshots; it never blocks the audio thread, and the audio
+thread never waits for the UI. No other library or process uses Qt.
+
+What exists (M2.5, `src/ui`, Windows, `HP_BUILD_UI=ON`):
+
+- **Shell.** `MainWindow` is a Qt Widgets main window with the timeline as its central widget and
+  three docks around it (transport, track list, mixer), with menus and keyboard shortcuts. The
+  timeline takes whatever space the docks leave, so it grows with the window and gets the room
+  of a hidden dock. Every interactive control has an accessible
+  name that says what it acts on ("Mute Kick", "Volume Kick"); the fader reports its value in
+  decibels and the position display its time through custom accessible interfaces, and the tab
+  order runs transport, track list, mixer strips, timeline.
+- **Dense view.** `DenseView` embeds a `QQuickWindow` in the shell through a window container. Its
+  two items (`RenderListItem`: the timeline with waveform peaks, and the meter column) draw a
+  project-owned render list: view code (`render_list.cpp`, Qt-free) lays out rectangles and
+  waveform columns, one column per physical pixel, from the peak cache; the item turns the list into
+  vertex-coloured `QSGGeometryNode`s. Another back end (ADR 0001's fallbacks) would consume the same
+  list.
+- **Engine connection.** `EngineRunner` builds a render plan from the tracks (a placeholder source
+  per track, each with a `MeterTap`, into a master bus with its own meter) and calls
+  `Engine::process()` from its own thread at the pace of the sample rate, as a device would (a
+  late wake-up is made up by rendering every block that is due, so the position keeps to the
+  clock even with a coarse system timer). Its
+  output is discarded: no device is opened. Gain, mute and solo reach it through atomics; levels
+  come back through the meter rings, which the GUI thread drains 60 times a second.
+- **Projects.** A project folder is opened read-only through `hp::platform::open_bundle_folder`
+  and `hp::project::open_project` (no recovery, nothing is written); its tracks fill the track
+  list, mixer and timeline. Until media decoding exists, waveforms show a placeholder signal.
+- **Layout persistence.** Window geometry and dock state are saved per screen configuration to a
+  versioned JSON file in the per-user application data folder with an atomic replace; a damaged,
+  oversized or unknown-version file, or a state Qt refuses, leaves the default layout.
+- **Measurement.** During `handuphase --measure`, a frame recorder time stamps every presented
+  frame and the work of each frame into buffers reserved for the length of the run (outside a
+  measurement it keeps only a frame count and the time of the first frame); the measure mode
+  drives the view programmatically and writes the statistics and the cold-start time as JSON.
+- **Licences.** Help shows an About box and a display-only licence page for the notices file of
+  the installation (`share/handuphase/NOTICES.txt`).
 
 ### Plugin hosting
 
@@ -227,14 +265,14 @@ counted, never waited on.
 | Path | Contents |
 |---|---|
 | `src/core/` | OS-free core libraries |
-| `src/core/` | OS-free core libraries |
 | `src/platform/common/` | Declarations every platform layer implements (the project file-system layer) |
 | `src/platform/win/` | Windows platform layer: clocks, worker threads, WASAPI audio, project file-system layer, restricted library loading, scanner process launcher |
 | `src/platform/posix/` | POSIX platform layer (project file-system layer) |
 | `src/plugin/clap/` | CLAP adapter for the plugin interface |
 | `src/scanner/` | `hp-scanner`, the plugin scanner process (Windows) |
 | `src/tools/` | Command-line tools: `hp-render` (offline renderer) and the timing harness |
-| `tests/` | Unit and integration tests (Catch2) |
+| `src/ui/` | The UI application `handuphase` (Qt, Windows, `HP_BUILD_UI=ON`): shell, dense view, accessibility, layout persistence, measurement mode |
+| `tests/` | Unit and integration tests (Catch2; the UI tests in `tests/ui` use Qt Test) |
 | `tests/plugins/` | In-tree CLAP test plugins: well-behaved, crashing, hanging, slow and refusing variants, and a plugin with a dependency for the planted-library tests |
 | `tests/kill/` | Kill test for project saving |
 | `tests/fuzz/` | Fuzz targets for the decoders of untrusted input, and the seed corpus of the project-format targets |
@@ -242,4 +280,3 @@ counted, never waited on.
 | `tools/ci/` | Repository checks used by CI |
 | `docs/` | This documentation |
 
-The UI application will get its own top-level folder under `src/` when it is added.

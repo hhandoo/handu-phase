@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 #
 # Continuous integration: repository checks, a configure that fetches every dependency and
-# verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl) and Linux
+# verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl), a Windows
+# build of the Qt UI with its tests on the offscreen platform, and Linux
 # builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang with
 # ThreadSanitizer), the project-saving kill test, time-boxed libFuzzer runs of the project-format
 # targets (longer on the weekly schedule) and of the scanner decoders (clang-cl), and the release
@@ -263,6 +264,77 @@ jobs:
         run: |
           python -I tools/release/dry_run.py --build-dir out/build/win-msvc-release --out out/release-dry-run
           $rc = $LASTEXITCODE; "dry run exit code: $rc"; exit $rc
+
+  # The Qt user interface (HP_BUILD_UI=ON): Qt 6.12.1 for MSVC with the LGPL modules it needs
+  # only (the qtbase and qtdeclarative archives), an MSVC release build of handuphase.exe and its
+  # tests, the UI tests on the offscreen platform, and the import and hardening checks of both
+  # executables.
+  windows-ui:
+    name: Windows UI (Qt 6.12.1, win-msvc-release)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PRESET: win-msvc-release
+      BUILD_DIR: out/build/ui
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          ./tools/ci/export_msvc_env.ps1
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      # Installs only the qtbase and qtdeclarative archives (Core, Gui, Widgets, Test, Qml, Quick
+      # and their plug-ins); no add-on module is requested. Sets QT_ROOT_DIR.
+      # Known gap: the action is pinned by commit, but it installs its Python tools (aqtinstall
+      # "==3.3.*", py7zr "==1.1.0" and their dependencies) from PyPI without hashes. A
+      # hash-locked installer is listed as open in docs/roadmap.md (M2.5 status); until then this
+      # job runs with a read-only token and no secrets.
+      - name: Install Qt
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: "6.12.1"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          archives: qtbase qtdeclarative
+          cache: false
+          setup-python: false
+
+      - name: Configure
+        run: |
+          cmake --preset $env:PRESET -B $env:BUILD_DIR -DHP_BUILD_UI=ON "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build $env:BUILD_DIR --target handuphase hp_ui_tests
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Test
+        run: |
+          ctest --test-dir $env:BUILD_DIR -L ui --output-on-failure --no-tests=error
+          $rc = $LASTEXITCODE; "test exit code: $rc"; exit $rc
+
+      # handuphase.exe and the UI tests may import the run-time and platform libraries and the
+      # allowed Qt modules only.
+      - name: Check binary imports
+        run: |
+          python -I tools/ci/check_osfree.py --no-sources --ui-binary "$env:BUILD_DIR/ui/handuphase.exe" --ui-binary "$env:BUILD_DIR/ui/hp_ui_tests.exe"
+          $rc = $LASTEXITCODE; "check_osfree exit code: $rc"; exit $rc
+
+      - name: Check UI binary hardening
+        run: |
+          $bins = @("$env:BUILD_DIR/ui/handuphase.exe", "$env:BUILD_DIR/ui/hp_ui_tests.exe")
+          ./tools/ci/check_hardening.ps1 -Path $bins
+          $rc = $LASTEXITCODE; "check_hardening (ui) exit code: $rc"; exit $rc
 
   # Coverage-guided fuzzing of the scanner-protocol and scan-cache decoders (ADR 0013 rule 2),
   # with libFuzzer from the clang-cl toolchain. Every build also replays a fixed mutation run

@@ -29,6 +29,8 @@ add_executable(hp_core_tests
     core/test_fuzz_smoke.cpp
     core/test_graph_controller.cpp
     core/test_latency.cpp
+    core/test_meter.cpp
+    core/test_peaks.cpp
     core/test_offline_render.cpp
     core/test_plugin_api.cpp
     core/test_project_autosave.cpp
@@ -407,4 +409,33 @@ if(TARGET hp_timing_harness)
     set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall PROPERTIES
         TIMEOUT 60
         RUN_SERIAL TRUE)
+endif()
+
+# ---- UI tests (HP_BUILD_UI) ---------------------------------------------------------------------
+# Qt Test, run on the offscreen platform with the software scene-graph back end so that no window
+# appears and no GPU is needed. The executable sits next to handuphase.exe and the Qt libraries.
+
+if(TARGET hp_ui)
+    add_executable(hp_ui_tests ui/test_ui.cpp)
+    target_link_libraries(hp_ui_tests PRIVATE hp_ui Qt6::Test)
+    set_target_properties(hp_ui_tests PROPERTIES
+        AUTOMOC ON
+        RUNTIME_OUTPUT_DIRECTORY "${HP_UI_RUNTIME_DIR}"
+        FOLDER "tests")
+    hp_target_defaults(hp_ui_tests)
+    hp_ui_deploy_runtime(hp_ui_tests)
+    set(_hp_ui_test_functions
+        renderListTimeline renderListCullsLanes renderListMeters frameStatistics
+        placeholderSignalIsDeterministic engineFeedsMeters blockPacerCatchesUp muteAndSoloSilenceTracks
+        accessibilityTree faderValueInterface layoutRoundTrip layoutCorruptFallsBack
+        layoutUnknownVersionFallsBack layoutRejectedStateFallsBack layoutKeepsOtherScreens
+        noticesPlaceholderAndFile openProjectShowsTracks denseViewScrollAndZoom denseViewFillsWindow
+        frameRecorderKeepsNoSamplesOutsideRecording measureWritesReport)
+    foreach(fn IN LISTS _hp_ui_test_functions)
+        add_test(NAME ui.${fn} COMMAND hp_ui_tests ${fn})
+        set_tests_properties(ui.${fn} PROPERTIES
+            LABELS ui
+            TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+    endforeach()
 endif()

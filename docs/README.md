@@ -12,5 +12,6 @@ Project documentation lives here. It is being written as the foundations are bui
   policy.
 - [privacy.md](privacy.md): the offline promise and the optional update check.
 - [release.md](release.md): release mechanics, the release checks and the dry run.
+- [measurements/](measurements/m2.5-ui.md): recorded measurements (M2.5 UI frame times).
 
 User documentation will follow once there is an application to use.
