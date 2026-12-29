@@ -61,20 +61,32 @@ void XrunDetector::observe(const CallbackObservation& now, IXrunAccounting& sink
         if (now.sample_time != expected) {
             sink.discontinuity(Discontinuity::Timeline, expected, now.sample_time);
         }
-        const bool timed = config_.ticks_per_second != 0 && previous_.start_ticks != 0 && now.start_ticks != 0 &&
-                           previous_.sample_rate > 0.0;
-        if (timed && now.start_ticks > previous_.start_ticks) {
-            const double period_ticks = static_cast<double>(previous_.frames) / previous_.sample_rate *
+    }
+    previous_ = now;
+    has_previous_ = true;
+
+    // Late starts are measured against the latest callback that rendered frames: a zero-frame
+    // callback has no period, so it neither is checked nor becomes the reference (otherwise the
+    // expected period would be zero and the next start would always count as late).
+    if (now.frames == 0) {
+        return;
+    }
+    if (has_timing_reference_) {
+        const CallbackObservation& ref = timing_reference_;
+        const bool timed = config_.ticks_per_second != 0 && ref.start_ticks != 0 && now.start_ticks != 0 &&
+                           ref.sample_rate > 0.0 && std::isfinite(ref.sample_rate);
+        if (timed && now.start_ticks > ref.start_ticks) {
+            const double period_ticks = static_cast<double>(ref.frames) / ref.sample_rate *
                                         static_cast<double>(config_.ticks_per_second);
-            const std::uint64_t interval = now.start_ticks - previous_.start_ticks;
+            const std::uint64_t interval = now.start_ticks - ref.start_ticks;
             if (static_cast<double>(interval) > config_.late_factor * period_ticks) {
                 const double late = static_cast<double>(interval) - period_ticks;
                 sink.late_start(now.sample_time, late > 0.0 ? static_cast<std::uint64_t>(late) : 0);
             }
         }
     }
-    previous_ = now;
-    has_previous_ = true;
+    timing_reference_ = now;
+    has_timing_reference_ = true;
 }
 
 } // namespace hp::engine

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace hp::engine {
 
@@ -29,6 +30,15 @@ Engine::Engine(const EngineConfig& config)
 }
 
 Engine::~Engine() {
+    // Helpers may still be inside the current plan's work() after the last process() returned.
+    // They leave within the time it takes them to notice the block is complete (or to come back
+    // from a test hook); wait for that before the plan can be destroyed.
+    while (pool_ != nullptr && !pool_->helpers_idle()) {
+        std::this_thread::yield();
+    }
+    if (in_section_) {
+        domain_.exit(slot_);
+    }
     domain_.unregister_reader(slot_);
 }
 
@@ -54,7 +64,26 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
                           *xrun_);
     }
 
-    const rt::EpochGuard guard(domain_, slot_);
+    // Epoch read-side section. Helpers are not epoch readers, so the audio thread holds the
+    // section for them: it is left at the end of a callback only if no helper is inside a job,
+    // otherwise it stays open (the slot keeps its older epoch, which protects every plan retired
+    // since) and is renewed at the start of the first later callback that finds the helpers idle.
+    // Neither path waits. helpers_idle() is read with no run open, so a true result means no
+    // helper is in, or can still enter, any plan rendered so far.
+    if (!in_section_ || helpers_idle()) {
+        domain_.enter(slot_);
+        in_section_ = true;
+    } else {
+        held_sections_.fetch_add(1, std::memory_order_relaxed);
+    }
+    render(ctx, out, out_channels);
+    if (helpers_idle()) {
+        domain_.exit(slot_);
+        in_section_ = false;
+    }
+}
+
+void Engine::render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept {
     RenderPlan* plan = plan_.load();
     const std::size_t total_bytes = sizeof(float) * ctx.frames;
     if (plan == nullptr) {

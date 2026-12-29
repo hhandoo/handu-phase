@@ -11,7 +11,12 @@
 // are reset and the nodes without inputs are queued. Any participating thread pops a ready node,
 // sums its inputs, runs it, then decrements the counters of the nodes it feeds and queues those
 // that reach zero. The calling thread always participates, so a block completes even if no helper
-// thread wakes up.
+// thread wakes up. The calling thread returns as soon as every node has run; it never waits for
+// helpers to leave the block. A helper that is pre-empted while it runs a node still delays the
+// block, because that node's output is needed; a helper that is pre-empted anywhere else does not.
+// A helper that arrives after the block has finished finds no work and touches only the
+// scheduler's atomics: it reads the block context and floating-point state only after it has
+// claimed a node, so it never races with the caller preparing a later block.
 //
 // Determinism. A node's inputs are summed into its input buffer in a fixed order chosen by the
 // compiler (ascending source NodeId), on whichever thread runs the node, and each node runs on one
@@ -66,9 +71,11 @@ public:
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
     [[nodiscard]] NodeId output_node() const noexcept { return slots_[output_slot_].id; }
 
-    /// Real-time. Renders one block of min(ctx.frames, max_block()) frames. A null pool, or a pool
-    /// without helpers, runs the nodes serially in topological order. Never allocates or locks;
-    /// with helpers it waits (spinning) only for helpers to leave the block.
+    /// Real-time. Renders one block of min(ctx.frames, max_block()) frames. A null pool, a pool
+    /// without helpers, or a run that the pool executes on the caller alone runs the nodes
+    /// serially in topological order. Never allocates or locks, and never waits for helpers to
+    /// leave the block. With helpers, the plan must stay alive until pool->helpers_idle() is true
+    /// or the pool is destroyed (Engine guarantees this).
     void execute(const BlockContext& ctx, IWorkerPool* pool) noexcept;
 
     /// After execute(): the output node's channel `channel` (frames of the last block), or null if
@@ -94,6 +101,13 @@ public:
     /// Number of times a node left the floating-point control state changed and the plan restored
     /// it.
     [[nodiscard]] std::uint64_t fp_restores() const noexcept { return fp_restores_.load(std::memory_order_relaxed); }
+
+    /// Number of times the ready queue refused a node and the fallback ran it on the thread that
+    /// made it ready. The queue is sized so that this cannot happen; a non-zero value is a bug
+    /// (debug builds assert).
+    [[nodiscard]] std::uint64_t queue_fallbacks() const noexcept {
+        return queue_fallbacks_.load(std::memory_order_relaxed);
+    }
 
 private:
     friend struct PlanBuilder;
@@ -124,8 +138,10 @@ private:
         void operator()(float* p) const noexcept;
     };
 
+    bool begin_parallel() noexcept override;
     void work(unsigned worker_index) noexcept override;
     void run_node(std::uint32_t slot_index) noexcept;
+    void release_dependents(std::uint32_t slot_index, std::uint32_t& local_head) noexcept;
     void sum_inputs(const Slot& slot) noexcept;
     [[nodiscard]] std::uint32_t slot_of(NodeId id) const noexcept;
 
@@ -150,10 +166,16 @@ private:
     std::vector<DelayLine> delays_;
     std::unique_ptr<std::atomic<std::uint32_t>[]> pending_;
     std::unique_ptr<rt::MpmcQueue<std::uint32_t>> ready_;
+    // Fallback chain links, one per node: a node that the ready queue refused is linked into a
+    // list private to the thread that made it ready, and that thread runs it. Each node becomes
+    // ready once per block, so its link is written by one thread per block.
+    std::unique_ptr<std::uint32_t[]> overflow_next_;
     std::atomic<std::uint32_t> remaining_{0};
     BlockContext ctx_{};
     rt::FpState job_fp_{};
+    bool parallel_ = false; // caller thread only: begin_parallel() ran for the current block
     std::atomic<std::uint64_t> fp_restores_{0};
+    std::atomic<std::uint64_t> queue_fallbacks_{0};
 };
 
 } // namespace hp::engine

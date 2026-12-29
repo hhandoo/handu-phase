@@ -157,6 +157,10 @@ void WinWorkerPool::run(engine::IWorkerJob& job) noexcept {
     impl_->pool->run(job);
 }
 
+bool WinWorkerPool::helpers_idle() const noexcept {
+    return impl_->pool->helpers_idle();
+}
+
 unsigned WinWorkerPool::mmcss_registered() const noexcept {
     return impl_->registered.load(std::memory_order_relaxed);
 }
