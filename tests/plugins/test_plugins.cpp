@@ -18,7 +18,9 @@
 //                  hp_test_requests_* functions; static builds only
 //
 // With HP_TEST_STATIC the entry point is an ordinary symbol named by HP_TEST_ENTRY_NAME, so a test
-// can link the plugin in directly instead of loading it from a file.
+// can link the plugin in directly instead of loading it from a file. The static good variant also
+// records the note events its synth receives (hp_test_good_seen_*), so tests can check the note
+// ids and addresses the host sends.
 
 #include <clap/clap.h>
 
@@ -148,6 +150,39 @@ void send_requests(Plugin* p, unsigned bits) {
     if ((bits & kSendLatencyChanged) != 0 && p->host_latency != nullptr) {
         p->host_latency->changed(host);
     }
+}
+#endif
+
+// ---- received note events (static good variant) -------------------------------------------------
+
+#if HP_TEST_VARIANT == HP_VARIANT_GOOD && defined(HP_TEST_STATIC)
+#define HP_TEST_RECORD_NOTES 1
+struct SeenNote {
+    std::uint16_t type;
+    std::int32_t note_id;
+    std::int16_t port;
+    std::int16_t channel;
+    std::int16_t key;
+};
+// Written on the audio thread, read by the test after joining it.
+std::array<SeenNote, 64> g_seen{};
+std::atomic<unsigned> g_seen_count{0};
+
+void record_note(const clap_event_header_t* event) {
+    const unsigned index = g_seen_count.load();
+    if (index >= g_seen.size()) {
+        return;
+    }
+    SeenNote seen{event->type, -1, -1, -1, -1};
+    if (event->type == CLAP_EVENT_NOTE_EXPRESSION) {
+        const auto* e = reinterpret_cast<const clap_event_note_expression_t*>(event);
+        seen = {event->type, e->note_id, e->port_index, e->channel, e->key};
+    } else {
+        const auto* n = reinterpret_cast<const clap_event_note_t*>(event);
+        seen = {event->type, n->note_id, n->port_index, n->channel, n->key};
+    }
+    g_seen[index] = seen;
+    g_seen_count.store(index + 1);
 }
 #endif
 
@@ -519,6 +554,13 @@ clap_process_status process_synth(Plugin* p, const clap_process_t* process) {
             if (event->time > i) {
                 break;
             }
+#if defined(HP_TEST_RECORD_NOTES)
+            if (event->space_id == CLAP_CORE_EVENT_SPACE_ID &&
+                (event->type == CLAP_EVENT_NOTE_ON || event->type == CLAP_EVENT_NOTE_OFF ||
+                 event->type == CLAP_EVENT_NOTE_CHOKE || event->type == CLAP_EVENT_NOTE_EXPRESSION)) {
+                record_note(event);
+            }
+#endif
             if (event->space_id == CLAP_CORE_EVENT_SPACE_ID &&
                 (event->type == CLAP_EVENT_NOTE_ON || event->type == CLAP_EVENT_NOTE_OFF)) {
                 const auto* note = reinterpret_cast<const clap_event_note_t*>(event);
@@ -693,6 +735,30 @@ extern "C" void hp_test_requests_set_latency(std::uint32_t latency) {
 /// 0 activations, 1 flushes, 2 main-thread callbacks, 3 deactivations.
 extern "C" unsigned hp_test_requests_count(unsigned which) {
     return which < 4 ? g_counts[which].load() : 0u;
+}
+#endif
+
+#if defined(HP_TEST_RECORD_NOTES)
+// Test controls of the static good variant: the note events the synth received, in order.
+extern "C" void hp_test_good_seen_clear() {
+    g_seen_count.store(0);
+}
+extern "C" unsigned hp_test_good_seen_count() {
+    return g_seen_count.load();
+}
+/// Fields of received event `index`: CLAP event type, note id, port, channel, key.
+extern "C" bool hp_test_good_seen(unsigned index, unsigned* type, std::int32_t* note_id, std::int32_t* port,
+                                  std::int32_t* channel, std::int32_t* key) {
+    if (index >= g_seen_count.load()) {
+        return false;
+    }
+    const SeenNote& seen = g_seen[index];
+    *type = seen.type;
+    *note_id = seen.note_id;
+    *port = seen.port;
+    *channel = seen.channel;
+    *key = seen.key;
+    return true;
 }
 #endif
 

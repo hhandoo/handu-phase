@@ -90,7 +90,8 @@ includes in these targets and checks their binary imports.
   contraction is disabled in every build so that render hashes are the same for every
   supported compiler.
 - **Plugin interface** (`hp_plugin_api`): the format-neutral instance interface, events,
-  placeholders for missing plugins and `PluginNode`, which hosts an instance as an engine node.
+  placeholders for missing plugins, `PluginNode`, which hosts an instance as an engine node, and
+  `PluginHost`, which carries out the plugins' requests to the host on the main thread.
 - **Scan** (`hp_scan`): the bounded scanner protocol and its decoder, the fingerprint cache and the
   scan driver, which talks to the scanner process through a small channel interface so that it
   can be tested without an operating system.
@@ -144,6 +145,20 @@ use the same interface.
 - **Running plugins.** Plugins run in the application process by default. A separate plugin host
   process is designed in from the start and offered per plugin, for example after that plugin
   has crashed or hung. Isolation protects against crashes; it is not a security sandbox.
+- **Plugin requests.** A plugin asks for things from any thread; the adapter only records them,
+  and the main loop's `PluginHost::tick()` carries them out. A restart goes through the
+  engine's `GraphController`: a silent stand-in with the same connections and latency is
+  published in the plugin's place, and once no plan the audio thread could still be using holds
+  the plugin, it is deactivated and activated again on the main thread and published back. If
+  the plan that brings it back does not compile, the stand-in keeps playing and every tick tries
+  again; the restart is reported only once the plugin is back. The audio thread never waits for
+  any of this. A latency change compiles a new plan with new delay
+  compensation, a parameter rescan reads the parameter list again, and a "state changed" request
+  is passed to a listener that the project layer implements to mark the document as changed.
+- **Note ids.** Every note-on reaches a CLAP plugin with a concrete note id (one is generated
+  when the source has none), and note-offs, chokes and expressions sent with wildcards reach each
+  voice they address with its concrete id, port, channel and key. The plugin's note-end events
+  are reported back the way the source addressed the note.
 - **Missing plugins** become placeholder nodes that keep the saved state and channel layout,
   output silence and are written back unchanged when the project is saved.
 - **Safe loading.** Every executable restricts the library search path before it does anything

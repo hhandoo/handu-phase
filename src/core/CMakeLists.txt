@@ -84,6 +84,7 @@ hp_add_core_library(engine
         engine/include/hp/engine/delay_line.hpp
         engine/include/hp/engine/engine.hpp
         engine/include/hp/engine/graph.hpp
+        engine/include/hp/engine/graph_controller.hpp
         engine/include/hp/engine/latency.hpp
         engine/include/hp/engine/node.hpp
         engine/include/hp/engine/render_plan.hpp
@@ -92,6 +93,7 @@ hp_add_core_library(engine
         engine/src/delay_line.cpp
         engine/src/engine.cpp
         engine/src/graph.cpp
+        engine/src/graph_controller.cpp
         engine/src/latency.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
@@ -106,9 +108,11 @@ hp_add_core_library(plugin_api
         plugin_api/include/hp/plugin_api/events.hpp
         plugin_api/include/hp/plugin_api/instance.hpp
         plugin_api/include/hp/plugin_api/placeholder.hpp
+        plugin_api/include/hp/plugin_api/plugin_host.hpp
         plugin_api/include/hp/plugin_api/plugin_node.hpp
         plugin_api/include/hp/plugin_api/types.hpp
         plugin_api/src/placeholder.cpp
+        plugin_api/src/plugin_host.cpp
         plugin_api/src/plugin_node.cpp
         plugin_api/src/types.cpp
     DEPENDS

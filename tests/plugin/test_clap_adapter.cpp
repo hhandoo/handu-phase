@@ -4,8 +4,11 @@
 // Tests for the CLAP adapter against the in-tree test plugins, linked in statically so that the
 // tests run on every platform without loading modules from disk.
 
+#include "hp/engine/engine.hpp"
+#include "hp/engine/graph_controller.hpp"
 #include "hp/engine/worker_pool.hpp"
 #include "hp/plugin_api/placeholder.hpp"
+#include "hp/plugin_api/plugin_host.hpp"
 #include "hp/plugin_api/plugin_node.hpp"
 #include "hp/plugin_clap/clap.hpp"
 #include "hp/rtcheck/rtcheck.hpp"
@@ -16,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -564,9 +568,12 @@ TEST_CASE("host requests are handled on the main thread and reported to the host
         CHECK(hp_test_requests_count(requests::kFlushes) == before);
         instance->deactivate();
     }
-    SECTION("a restart is reported while active, and an activation satisfies it") {
+    SECTION("a restart is reported, and an activation satisfies it") {
+        // Inactive too: the host's restart is the activation the plugin asks for (an inactive
+        // plugin in a host is one whose activation failed, and nothing else would retry it).
         hp_test_requests_send(requests::kRestart);
-        CHECK(instance->main_thread_tick() == 0); // inactive: the next activate() is the restart
+        CHECK(instance->main_thread_tick() == plugin::kHostRequestRestart);
+        CHECK(instance->main_thread_tick() == 0);
 
         REQUIRE(instance->activate(48000.0, 1, 64));
         CHECK(instance->latency() == 0);
@@ -598,4 +605,333 @@ TEST_CASE("host requests are handled on the main thread and reported to the host
     }
     CHECK(thread_errors(*instance) == 0.0);
     hp_test_requests_set_latency(0);
+}
+
+// ---- host side of the requests, with the engine running ------------------------------------------
+
+namespace hosting {
+
+struct Listener final : plugin::IPluginHostListener {
+    int dirty = 0;
+    int params_changed = 0;
+    std::vector<std::uint32_t> latencies;
+    std::vector<bool> restarted;
+    void plugin_state_dirty(engine::NodeId) override { ++dirty; }
+    void plugin_params_changed(engine::NodeId) override { ++params_changed; }
+    void plugin_latency_changed(engine::NodeId, std::uint32_t samples) override { latencies.push_back(samples); }
+    void plugin_restarted(engine::NodeId, bool active) override { restarted.push_back(active); }
+};
+
+/// Renders 64-frame blocks of the engine on its own thread until destroyed.
+class AudioThread {
+public:
+    explicit AudioThread(engine::Engine& engine) : engine_(engine), thread_([this] { run(); }) {}
+    ~AudioThread() {
+        stop_.store(true);
+        thread_.join();
+    }
+    AudioThread(const AudioThread&) = delete;
+    AudioThread& operator=(const AudioThread&) = delete;
+    AudioThread(AudioThread&&) = delete;
+    AudioThread& operator=(AudioThread&&) = delete;
+
+    [[nodiscard]] std::uint64_t blocks() const noexcept { return blocks_.load(); }
+    void wait_blocks(std::uint64_t count) const {
+        const std::uint64_t target = blocks() + count;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (blocks() < target && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    void run() {
+        std::vector<float> left(64);
+        std::vector<float> right(64);
+        float* out[] = {left.data(), right.data()};
+        std::int64_t time = 0;
+        while (!stop_.load()) {
+            engine_.process(engine::BlockContext{64, time, 48000.0}, out, 2);
+            time += 64;
+            blocks_.fetch_add(1);
+        }
+    }
+
+    engine::Engine& engine_;
+    std::atomic<bool> stop_{false};
+    std::atomic<std::uint64_t> blocks_{0};
+    std::thread thread_;
+};
+
+template <class Tick, class Done>
+bool tick_until(Tick&& tick, Done&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+} // namespace hosting
+
+TEST_CASE("the host carries out a CLAP plugin's requests while the engine renders", "[clap][requests][threads]") {
+    std::string error;
+    const auto module = ClapModule::open(&hp_test_requests_entry, "/static/requests.clap", nullptr, error);
+    INFO(error);
+    REQUIRE(module != nullptr);
+    hp_test_requests_set_latency(0);
+
+    engine::Engine eng;
+    engine::GraphController graph(eng, engine::GraphFormat{48000.0, 64, 2});
+    hosting::Listener listener;
+    plugin::PluginHost host(graph, &listener);
+    auto owned = create(module, requests::kId);
+    const plugin::PluginInstance* instance = owned.get();
+    auto node = std::make_shared<plugin::PluginNode>(std::move(owned));
+    REQUIRE(host.add_plugin(1, node, "requests"));
+    REQUIRE(node->active());
+    CHECK(node->params().size() == 2);
+    graph.set_output(1);
+    REQUIRE(graph.commit());
+
+    {
+        hosting::AudioThread audio(eng);
+        audio.wait_blocks(4);
+
+        SECTION("a restart requested from process() changes the latency and the plan") {
+            const unsigned activations = hp_test_requests_count(requests::kActivations);
+            const unsigned deactivations = hp_test_requests_count(3);
+            hp_test_requests_set_latency(64);
+            hp_test_requests_send_from_process(requests::kRestart);
+            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] { return !listener.restarted.empty(); }));
+            CHECK(listener.restarted == std::vector<bool>{true});
+            CHECK(hp_test_requests_count(requests::kActivations) == activations + 1);
+            CHECK(hp_test_requests_count(3) == deactivations + 1);
+            CHECK(listener.latencies == std::vector<std::uint32_t>{64});
+            CHECK(node->latency_samples() == 64);
+            audio.wait_blocks(4);
+            CHECK(eng.plan_latency_seen() == 64);
+            // The plugin's own latency report from activate() changes nothing more.
+            (void)host.tick();
+            CHECK(listener.latencies.size() == 1);
+        }
+        SECTION("state, parameter and callback requests from the audio thread") {
+            const unsigned callbacks = hp_test_requests_count(requests::kCallbacks);
+            hp_test_requests_send_from_process(requests::kCallback | requests::kStateDirty | requests::kParamsRescan);
+            // The plugin sets the three flags one after another on the audio thread, so one tick
+            // may see some of them and the next tick the rest.
+            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] {
+                return listener.dirty == 1 && listener.params_changed == 1 &&
+                       hp_test_requests_count(requests::kCallbacks) == callbacks + 1;
+            }));
+            (void)host.tick();
+            CHECK(listener.dirty == 1); // each request is carried out once
+            CHECK(listener.params_changed == 1);
+            CHECK(hp_test_requests_count(requests::kCallbacks) == callbacks + 1);
+        }
+        SECTION("an active plugin's flush happens in its next process() call") {
+            const unsigned flushes = hp_test_requests_count(requests::kFlushes);
+            hp_test_requests_send(requests::kParamsFlush);
+            (void)host.tick();
+            CHECK(host.stats().process_requests == 1);
+            CHECK_FALSE(graph.restart_pending(1));
+            CHECK(hp_test_requests_count(requests::kFlushes) == flushes); // processed, not flushed
+        }
+    }
+    CHECK(thread_errors(*instance) == 0.0);
+    hp_test_requests_set_latency(0);
+}
+
+// ---- note ids -----------------------------------------------------------------------------------
+
+extern "C" void hp_test_good_seen_clear();
+extern "C" unsigned hp_test_good_seen_count();
+extern "C" bool hp_test_good_seen(unsigned index, unsigned* type, std::int32_t* note_id, std::int32_t* port,
+                                  std::int32_t* channel, std::int32_t* key);
+
+namespace notes {
+
+struct Seen {
+    unsigned type = 0;
+    std::int32_t note_id = 0;
+    std::int32_t port = 0;
+    std::int32_t channel = 0;
+    std::int32_t key = 0;
+};
+
+std::vector<Seen> seen() {
+    std::vector<Seen> out;
+    for (unsigned i = 0; i < hp_test_good_seen_count(); ++i) {
+        Seen s;
+        REQUIRE(hp_test_good_seen(i, &s.type, &s.note_id, &s.port, &s.channel, &s.key));
+        out.push_back(s);
+    }
+    return out;
+}
+
+/// Processes each list of events as one 64-frame block on another thread; returns the output
+/// events of all blocks.
+std::vector<plugin::Event> run(plugin::PluginInstance& synth, const std::vector<std::vector<plugin::Event>>& blocks) {
+    plugin::EventBuffer out_events(64);
+    std::vector<plugin::Event> all;
+    on_audio_thread([&] {
+        if (!synth.start_processing()) {
+            return;
+        }
+        for (const auto& events : blocks) {
+            Buffers out(2, 64, 0.0f);
+            const plugin::AudioBus outputs[] = {out.bus()};
+            plugin::ProcessContext context;
+            context.frames = 64;
+            context.outputs = outputs;
+            context.in_events = events;
+            context.out_events = &out_events;
+            out_events.clear();
+            (void)synth.process(context);
+            for (const plugin::Event& e : out_events.events()) {
+                all.push_back(e);
+            }
+        }
+        synth.stop_processing();
+    });
+    return all;
+}
+
+bool concrete(const Seen& s) {
+    return s.note_id >= 0 && s.port >= 0 && s.channel >= 0 && s.key >= 0;
+}
+
+} // namespace notes
+
+TEST_CASE("note-ons without an id get a concrete one that note-offs and note ends correlate with", "[clap][notes]") {
+    const auto module = open_good();
+    auto synth = create(module, kSynthId);
+    REQUIRE(synth->activate(48000.0, 1, 64));
+    hp_test_good_seen_clear();
+
+    SECTION("an id is generated and translated back in the note end") {
+        const auto out = notes::run(*synth, {{plugin::Event::note_on(4, 60, 0.5)}, {plugin::Event::note_off(9, 60)}});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 2);
+        CHECK(seen[0].type == CLAP_EVENT_NOTE_ON);
+        CHECK(seen[0].note_id >= 0);
+        CHECK(seen[1].type == CLAP_EVENT_NOTE_OFF);
+        CHECK(seen[1].note_id == seen[0].note_id); // the off names the same voice
+        CHECK(notes::concrete(seen[1]));
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].type == plugin::EventType::NoteEnd);
+        CHECK(out[0].note_id == -1); // the source gave no id
+        CHECK(out[0].port == 0);
+        CHECK(out[0].channel == 0);
+        CHECK(out[0].key == 60);
+    }
+    SECTION("a source id is kept") {
+        const auto out = notes::run(*synth, {{plugin::Event::note_on(0, 62, 0.5, 3, 77), plugin::Event::note_off(8, 62, 0.0, 3, 77)}});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 2);
+        CHECK(seen[0].note_id == 77);
+        CHECK(seen[1].note_id == 77);
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].note_id == 77);
+        CHECK(out[0].channel == 3);
+        CHECK(out[0].key == 62);
+    }
+    SECTION("wildcard offs, chokes and expressions reach each matching voice with concrete values") {
+        plugin::Event any_key_off = plugin::Event::note_off(8, -1); // every key on channel 0
+        plugin::Event by_id_off = plugin::Event::note_off(8, -1, 0.0, -1, 5);
+        by_id_off.port = -1;
+        plugin::Event expression;
+        expression.time = 2;
+        expression.type = plugin::EventType::NoteExpression;
+        expression.expression = plugin::NoteExpression::Tuning;
+        expression.port = -1;
+        expression.channel = -1;
+        expression.key = 64;
+        expression.value = 0.5;
+        plugin::Event choke = plugin::Event::note_off(3, -1, 0.0, 1);
+        choke.type = plugin::EventType::NoteChoke;
+
+        const auto out = notes::run(*synth, {
+                                                {plugin::Event::note_on(0, 64, 0.5)},
+                                                {expression, any_key_off},
+                                                {plugin::Event::note_on(0, 65, 0.5, 2, 5), by_id_off},
+                                                {plugin::Event::note_on(0, 66, 0.5, 1), choke},
+                                            });
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 7);
+        for (const notes::Seen& s : seen) {
+            CHECK(notes::concrete(s));
+        }
+        // Expression and wildcard off address the first voice.
+        CHECK(seen[1].type == CLAP_EVENT_NOTE_EXPRESSION);
+        CHECK(seen[1].note_id == seen[0].note_id);
+        CHECK(seen[1].key == 64);
+        CHECK(seen[2].type == CLAP_EVENT_NOTE_OFF);
+        CHECK(seen[2].note_id == seen[0].note_id);
+        CHECK(seen[2].key == 64);
+        // An off by id gets the voice's port, channel and key.
+        CHECK(seen[4].type == CLAP_EVENT_NOTE_OFF);
+        CHECK(seen[4].note_id == 5);
+        CHECK(seen[4].channel == 2);
+        CHECK(seen[4].key == 65);
+        // A choke of channel 1 reaches the voice on channel 1 only.
+        CHECK(seen[6].type == CLAP_EVENT_NOTE_CHOKE);
+        CHECK(seen[6].note_id == seen[5].note_id);
+        CHECK(seen[6].channel == 1);
+        CHECK(seen[6].key == 66);
+        // Note ends for the two voices that were released, as the source addressed them.
+        REQUIRE(out.size() == 2);
+        CHECK(out[0].note_id == -1);
+        CHECK(out[0].key == 64);
+        CHECK(out[1].note_id == 5);
+        CHECK(out[1].key == 65);
+    }
+    SECTION("a note end for a voice the host choked is still translated back") {
+        plugin::Event choke = plugin::Event::note_off(1, 60);
+        choke.type = plugin::EventType::NoteChoke;
+        // The test synth ignores the choke and ends its voice at the following off, which the
+        // tracker no longer matches (passed on as is), with the id generated for the note-on.
+        const auto out = notes::run(*synth, {{plugin::Event::note_on(0, 60, 0.5), choke}, {plugin::Event::note_off(2, 60)}});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 3);
+        CHECK(seen[0].note_id >= 0);
+        CHECK(seen[1].type == CLAP_EVENT_NOTE_CHOKE);
+        CHECK(seen[1].note_id == seen[0].note_id);
+        CHECK(seen[2].type == CLAP_EVENT_NOTE_OFF);
+        CHECK(seen[2].note_id == -1);
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].type == plugin::EventType::NoteEnd);
+        CHECK(out[0].note_id == -1); // the source gave no id; never the generated one
+        CHECK(out[0].port == 0);
+        CHECK(out[0].channel == 0);
+        CHECK(out[0].key == 60);
+    }
+    SECTION("an off that matches no tracked voice is passed on unchanged") {
+        (void)notes::run(*synth, {{plugin::Event::note_off(0, -1, 0.0, 9)}});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 1);
+        CHECK(seen[0].note_id == -1);
+        CHECK(seen[0].key == -1);
+        CHECK(seen[0].channel == 9);
+    }
+    SECTION("generated ids are distinct for stacked notes on one key") {
+        std::vector<plugin::Event> ons;
+        for (std::int16_t k = 0; k < 40; ++k) {
+            ons.push_back(plugin::Event::note_on(0, static_cast<std::int16_t>(60), 0.5));
+        }
+        (void)notes::run(*synth, {ons});
+        const auto seen = notes::seen();
+        REQUIRE(seen.size() == 40);
+        std::vector<std::int32_t> ids;
+        for (const notes::Seen& s : seen) {
+            ids.push_back(s.note_id);
+        }
+        std::sort(ids.begin(), ids.end());
+        CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    }
+    synth->deactivate();
 }

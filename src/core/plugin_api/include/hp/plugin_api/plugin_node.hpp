@@ -13,6 +13,9 @@
 //
 // Parameter changes from the control thread travel through a bounded single-producer queue and
 // reach the plugin as events at offset 0 of the next block.
+//
+// The plugin's requests (restart, latency, parameter rescan, dirty state) are collected by
+// main_thread_tick() and carried out by PluginHost (plugin_host.hpp) with a GraphController.
 
 #pragma once
 
@@ -56,6 +59,18 @@ public:
     /// (and counts it) when the queue is full.
     bool set_param(std::uint32_t id, double value) noexcept;
 
+    /// Main thread, also while the node is in a live plan: lets the instance service the plugin's
+    /// requests and returns the kHostRequest* bits the host must act on
+    /// (PluginInstance::main_thread_tick()).
+    std::uint32_t main_thread_tick() { return instance_->main_thread_tick(); }
+    /// Main thread, also while the node is in a live plan. Reads the plugin's latency again;
+    /// returns true if latency_samples() changed (the plan must then be compiled again).
+    bool refresh_latency();
+    /// Main thread, also while the node is in a live plan. Reads the parameter list again.
+    void refresh_params();
+    /// Main thread. Parameter list as of the last prepare() or refresh_params().
+    [[nodiscard]] const std::vector<ParamInfo>& params() const noexcept { return param_infos_; }
+
     /// Not real-time; the node must be in no live plan.
     [[nodiscard]] PluginInstance& instance() noexcept { return *instance_; }
     [[nodiscard]] const PluginInstance& instance() const noexcept { return *instance_; }
@@ -96,8 +111,9 @@ private:
     std::vector<AudioBus> output_buses_;
     std::uint32_t main_inputs_ = 0;
     std::uint32_t main_outputs_ = 0;
-    std::uint32_t latency_ = 0;
+    std::uint32_t latency_ = 0; // main thread only (read by the plan compiler)
     std::int64_t steady_time_ = 0;
+    std::vector<ParamInfo> param_infos_; // main thread only
 
     std::atomic<std::uint64_t> non_finite_{0};
     std::atomic<std::uint64_t> errors_{0};
