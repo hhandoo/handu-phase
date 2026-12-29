@@ -8,8 +8,9 @@
 //
 //   thread-check  "main" is the thread that created the instance; "audio" is any thread inside
 //                 process() or inside a thread-pool task started from it (engine workers)
-//   thread-pool   tasks run on HostOptions::task_pool when one is given and free, otherwise
-//                 serially on the calling audio thread
+//   thread-pool   tasks run on HostOptions::task_pool when one is given, free and its helpers
+//                 have left every earlier job, otherwise serially on the calling audio thread;
+//                 request_exec() returns once every task has finished (CLAP requires it)
 //   log, params, state, latency, audio-ports, tail: requests are recorded and handled by
 //                 main_thread_tick(), never on the audio thread
 //
@@ -43,7 +44,9 @@ using LogFunction = void (*)(void* user, std::int32_t severity, const char* mess
 
 struct HostOptions {
     /// Pool for the CLAP thread-pool extension. It must not be the pool that runs the engine's
-    /// render plan, because plugins call it from inside that plan. Null: tasks run serially.
+    /// render plan, because plugins call it from inside that plan. It must outlive every
+    /// instance created with it: an instance's destructor waits for the pool's helpers to be idle.
+    /// Null: tasks run serially.
     engine::IWorkerPool* task_pool = nullptr;
     LogFunction log = nullptr;
     void* log_user = nullptr;

@@ -3,6 +3,8 @@
 
 #include "hp/plugin_clap/clap.hpp"
 
+#include "hp/rt/cpu.hpp"
+
 #include <clap/clap.h>
 
 #include <algorithm>
@@ -201,6 +203,14 @@ public:
     }
 
     ~ClapInstance() override {
+        // A pool helper may still be leaving pool_job_.work() after the last request_exec()
+        // returned (the pool does not wait for helpers, see hp/engine/worker_pool.hpp); the job
+        // must outlive it.
+        if (options_.task_pool != nullptr) {
+            while (!options_.task_pool->helpers_idle()) {
+                std::this_thread::yield();
+            }
+        }
         if (plugin_ == nullptr) {
             return;
         }
@@ -485,23 +495,45 @@ private:
         std::size_t position = 0;
     };
 
+    // Runs the tasks of one request_exec() call on the task pool. The pool returns from run() as
+    // soon as work(0) returns, without waiting for helpers, so work(0) only claims tasks and
+    // wait_complete() waits for the tasks that helpers have claimed to finish (request_exec() must
+    // not return before every task is done). A helper can still be inside work() after that, so
+    // the job is a member of the instance and reset() is only called while the pool's helpers
+    // are idle.
     class PoolJob final : public engine::IWorkerJob {
     public:
-        PoolJob(const clap_plugin_t* plugin, const clap_plugin_thread_pool_t* pool, std::uint32_t tasks) noexcept
-            : plugin_(plugin), pool_(pool), tasks_(tasks) {}
+        void bind(const clap_plugin_t* plugin, const clap_plugin_thread_pool_t* pool) noexcept {
+            plugin_ = plugin;
+            pool_ = pool;
+        }
+        /// Only while no helper is inside work() (IWorkerPool::helpers_idle()).
+        void reset(std::uint32_t tasks) noexcept {
+            tasks_ = tasks;
+            next_.store(0, std::memory_order_relaxed);
+            done_.store(0, std::memory_order_relaxed);
+        }
         void work(unsigned) noexcept override {
             const AudioScope audio;
-            for (std::uint32_t task = next_.fetch_add(1, std::memory_order_relaxed); task < tasks_;
+            for (std::uint64_t task = next_.fetch_add(1, std::memory_order_relaxed); task < tasks_;
                  task = next_.fetch_add(1, std::memory_order_relaxed)) {
-                pool_->exec(plugin_, task);
+                pool_->exec(plugin_, static_cast<std::uint32_t>(task));
+                done_.fetch_add(1, std::memory_order_release);
+            }
+        }
+        /// Caller of run(), after run() returned: waits until every claimed task has finished.
+        void wait_complete() const noexcept {
+            while (done_.load(std::memory_order_acquire) < tasks_) {
+                rt::cpu_relax();
             }
         }
 
     private:
-        const clap_plugin_t* plugin_;
-        const clap_plugin_thread_pool_t* pool_;
-        std::uint32_t tasks_;
-        std::atomic<std::uint32_t> next_{0};
+        const clap_plugin_t* plugin_ = nullptr;
+        const clap_plugin_thread_pool_t* pool_ = nullptr;
+        std::uint32_t tasks_ = 0;
+        std::atomic<std::uint64_t> next_{0}; // 64 bits: claims past tasks_ never wrap around
+        std::atomic<std::uint32_t> done_{0};
     };
 
     template <class T>
@@ -747,14 +779,23 @@ private:
             instance->thread_pool_->exec == nullptr) {
             return false;
         }
-        PoolJob job(instance->plugin_, instance->thread_pool_, tasks);
         engine::IWorkerPool* pool = instance->options_.task_pool;
-        // The pool serves one caller at a time; when another instance holds it, run serially.
+        // The pool serves one caller at a time; when another instance holds it, or a helper is
+        // still leaving an earlier job (the pool never waits for it), run serially.
         if (pool != nullptr && !pool_busy().test_and_set(std::memory_order_acquire)) {
-            pool->run(job);
+            if (pool->helpers_idle()) {
+                PoolJob& job = instance->pool_job_;
+                job.bind(instance->plugin_, instance->thread_pool_);
+                job.reset(tasks);
+                pool->run(job);
+                job.wait_complete();
+                pool_busy().clear(std::memory_order_release);
+                return true;
+            }
             pool_busy().clear(std::memory_order_release);
-        } else {
-            job.work(0);
+        }
+        for (std::uint32_t task = 0; task < tasks; ++task) {
+            instance->thread_pool_->exec(instance->plugin_, task);
         }
         return true;
     }
@@ -813,6 +854,7 @@ private:
     const clap_plugin_latency_t* latency_ = nullptr;
     const clap_plugin_tail_t* tail_ = nullptr;
     const clap_plugin_thread_pool_t* thread_pool_ = nullptr;
+    PoolJob pool_job_;
     std::unique_ptr<ClapEditor> editor_;
 
     bool active_ = false;

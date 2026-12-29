@@ -14,6 +14,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -299,8 +301,79 @@ TEST_CASE("plugin thread-pool tasks run on the host pool", "[clap][threads]") {
     });
     CHECK(out_a[127] == 1.5f);
     CHECK(out_b[0] == -1.5f);
-    CHECK(pool.runs() >= 50);
+    // A block whose request finds a helper still leaving the previous job runs its tasks
+    // serially without calling the pool, so not every block reaches run().
+    CHECK(pool.runs() >= 1);
+    CHECK(pool.runs() <= 50);
     CHECK(thread_errors(*gain) == 0.0);
+}
+
+namespace stall {
+std::atomic<bool> armed{false};
+std::atomic<bool> stalled{false};
+std::atomic<bool> release{false};
+// on_join hook: the first helper to join while armed stays inside the run until released, as a
+// pre-empted helper would.
+void on_join(unsigned, std::uint32_t, void*) noexcept {
+    if (armed.exchange(false)) {
+        stalled.store(true);
+        while (!release.load()) {
+            std::this_thread::yield();
+        }
+    }
+}
+} // namespace stall
+
+TEST_CASE("a helper stuck in an earlier task job does not stall request_exec", "[clap][threads]") {
+    stall::armed = true;
+    stall::stalled = false;
+    stall::release = false;
+    engine::WorkerHooks hooks;
+    hooks.on_join = &stall::on_join;
+    engine::PortableWorkerPool pool(2, hooks);
+    HostOptions options;
+    options.task_pool = &pool;
+    {
+        auto owned = create(open_good(), kGainId, options);
+        plugin::PluginInstance* gain = owned.get();
+        plugin::PluginNode node(std::move(owned));
+        node.prepare(48000.0, 64, 2);
+        REQUIRE(node.set_param(kGainParam, 2.0));
+
+        std::vector<float> in_a(64, 1.0f);
+        std::vector<float> in_b(64, -0.5f);
+        std::vector<float> out_a(64, 0.0f);
+        std::vector<float> out_b(64, 0.0f);
+        bool saw_stall = false;
+        std::uint64_t runs_during_stall = 0;
+        bool outputs_ok = true;
+        on_audio_thread([&] {
+            const float* in[] = {in_a.data(), in_b.data()};
+            float* out[] = {out_a.data(), out_b.data()};
+            std::int64_t time = 0;
+            // Until a helper is stuck (bounded: a helper joins within a few blocks).
+            for (int block = 0; block < 100000 && !stall::stalled.load(); ++block, time += 64) {
+                node.process(engine::BlockContext{64, time, 48000.0}, in, out, 2);
+            }
+            saw_stall = stall::stalled.load();
+            const std::uint64_t before = pool.runs();
+            for (int block = 0; block < 20; ++block, time += 64) {
+                std::fill(out_a.begin(), out_a.end(), 0.0f);
+                std::fill(out_b.begin(), out_b.end(), 0.0f);
+                node.process(engine::BlockContext{64, time, 48000.0}, in, out, 2);
+                outputs_ok = outputs_ok && out_a[0] == 2.0f && out_a[63] == 2.0f && out_b[0] == -1.0f &&
+                             out_b[63] == -1.0f;
+            }
+            runs_during_stall = pool.runs() - before;
+        });
+        CHECK(saw_stall);
+        CHECK(outputs_ok);
+        CHECK(runs_during_stall == 0); // every request ran serially while the helper was stuck
+        CHECK(thread_errors(*gain) == 0.0);
+        stall::release = true;
+        // The instance's destructor waits for the released helper to leave the job.
+    }
+    CHECK(pool.helpers_idle());
 }
 
 TEST_CASE("processing through the adapter does not allocate", "[clap][rtcheck]") {
