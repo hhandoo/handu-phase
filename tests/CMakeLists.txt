@@ -72,7 +72,8 @@ if(TARGET hp::platform_win)
     add_executable(hp_platform_win_tests
         platform/test_platform_win.cpp
         platform/test_wasapi.cpp)
-    target_include_directories(hp_platform_win_tests PRIVATE core)
+    # The WASAPI tests reach the stream's session-notification sink through the internal header.
+    target_include_directories(hp_platform_win_tests PRIVATE core "${PROJECT_SOURCE_DIR}/src/platform/win/src")
     target_link_libraries(hp_platform_win_tests PRIVATE hp::platform_win hp::render Catch2::Catch2WithMain)
     target_compile_definitions(hp_platform_win_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     hp_target_defaults(hp_platform_win_tests)

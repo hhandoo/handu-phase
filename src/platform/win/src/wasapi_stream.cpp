@@ -94,6 +94,9 @@ public:
     HRESULT STDMETHODCALLTYPE OnStateChanged(AudioSessionState) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnSessionDisconnected(AudioSessionDisconnectReason reason) override {
         if (gate_.enter()) {
+            if (void (*hook)() = session_notification_hook.load(std::memory_order_acquire); hook != nullptr) {
+                hook();
+            }
             owner_->post(audio::StreamEventKind::Disconnected, map_reason(reason), S_OK);
             gate_.leave();
         }
@@ -127,6 +130,8 @@ void WasapiStream::post(audio::StreamEventKind kind, audio::DisconnectReason rea
         events_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
 }
+
+IAudioSessionEvents* WasapiStream::session_events() const noexcept { return session_events_; }
 
 void WasapiStream::fail(HRESULT hr) noexcept {
     const bool lost = hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED ||

@@ -13,10 +13,12 @@
 #include "hp/audio/device_manager.hpp"
 #include "hp/audio/sample_format.hpp"
 #include "hp/platform/win/wasapi.hpp"
+#include "wasapi_internal.hpp"
 
 #include <windows.h>
 
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <mmdeviceapi.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -25,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -333,4 +336,68 @@ TEST_CASE("the device manager runs the default device through the WASAPI back en
     CHECK_FALSE(callback.not_zeroed.load());
     const audio::ManagerMetrics m = manager.metrics();
     CHECK(m.open_attempts >= 1);
+}
+
+namespace {
+
+// Shared with the notification hook below (a plain function pointer, so no captures).
+std::atomic<bool> g_notification_inside{false};
+std::atomic<bool> g_destroying{false};
+std::atomic<bool> g_notification_done{false};
+
+void hold_notification() {
+    g_notification_inside.store(true, std::memory_order_release);
+    while (!g_destroying.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Long enough for an unguarded destruction to finish first.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    g_notification_done.store(true, std::memory_order_release);
+}
+
+} // namespace
+
+TEST_CASE("a session notification never reaches a destroyed stream", "[platform][win][wasapi][device]") {
+    win::WasapiBackend backend;
+    if (!backend.ok() || backend.default_device_id().empty()) {
+        SKIP("no default output device");
+    }
+    // The stream is opened but never started: nothing is played. A second thread calls
+    // OnSessionDisconnected the way the audio service does, holding its own reference to the sink,
+    // and is held inside the notification while the stream is destroyed. The destruction must
+    // wait for it; otherwise the notification goes on to use the freed stream.
+    SilentCallback callback;
+    std::unique_ptr<audio::IAudioStream> stream;
+    const audio::OpenResult r = backend.open(audio::StreamRequest{}, callback, stream);
+    INFO(r.message);
+    REQUIRE(r.ok());
+    auto* wasapi = dynamic_cast<win::detail::WasapiStream*>(stream.get());
+    REQUIRE(wasapi != nullptr);
+    IAudioSessionEvents* sink = wasapi->session_events();
+    if (sink == nullptr) {
+        SKIP("the session does not take notifications");
+    }
+    sink->AddRef();
+    REQUIRE(sink->OnSessionDisconnected(DisconnectReasonDeviceRemoval) == S_OK);
+    audio::StreamEvent e;
+    REQUIRE(stream->poll_event(e));
+    CHECK(e.kind == audio::StreamEventKind::Disconnected);
+
+    g_notification_inside = false;
+    g_destroying = false;
+    g_notification_done = false;
+    win::detail::session_notification_hook.store(&hold_notification);
+    std::thread notifier([sink] { (void)sink->OnSessionDisconnected(DisconnectReasonDeviceRemoval); });
+    while (!g_notification_inside.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    g_destroying.store(true, std::memory_order_release);
+    stream.reset();
+    const bool waited = g_notification_done.load(std::memory_order_acquire);
+    notifier.join();
+    win::detail::session_notification_hook.store(nullptr);
+    CHECK(waited);
+    // After destruction a notification does nothing.
+    CHECK(sink->OnSessionDisconnected(DisconnectReasonDeviceRemoval) == S_OK);
+    sink->Release();
 }
