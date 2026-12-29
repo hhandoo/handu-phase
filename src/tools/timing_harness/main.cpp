@@ -301,6 +301,12 @@ void simulate(audio::IRenderCallback& callback, const Options& o, const std::ato
     }
 }
 
+/// How far a counter has moved past a baseline; zero if it was restarted below it.
+template <typename T>
+T since(T now, T baseline) {
+    return now > baseline ? now - baseline : T{0};
+}
+
 RunResult run_once(const Options& o, unsigned index) {
     RunResult r;
     const unsigned hw = std::thread::hardware_concurrency();
@@ -372,8 +378,19 @@ RunResult run_once(const Options& o, unsigned index) {
               << " frames, " << workers << " helper threads, " << o.seconds << " s, " << o.edits << " edits\n";
     // Let the stream settle before the first edit, and forget anything counted during start-up.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    // A baseline, not XrunCounter::reset(): the audio thread is already reporting.
+    // A baseline, not XrunCounter::reset(): the audio thread is already reporting. The stream's
+    // underrun and stall counters and the manager's losses get one too.
     const engine::XrunCounts baseline = xruns.counts();
+    audio::StreamCounters stream_baseline;
+    std::uint32_t losses_baseline = 0;
+    if (!o.simulate) {
+        manager_thread->run_on_thread([&] {
+            if (audio::IAudioStream* s = manager->stream()) {
+                stream_baseline = s->counters();
+            }
+        });
+        losses_baseline = manager->metrics().losses;
+    }
     const auto start = std::chrono::steady_clock::now();
     const auto length = std::chrono::duration<double>(o.seconds);
     for (unsigned e = 0; e < o.edits; ++e) {
@@ -399,7 +416,11 @@ RunResult run_once(const Options& o, unsigned index) {
                 r.stream = s->counters();
             }
         });
+        // A stream reopened after a loss counts from zero again; that run fails on the loss.
+        r.stream.underruns = since(r.stream.underruns, stream_baseline.underruns);
+        r.stream.wait_timeouts = since(r.stream.wait_timeouts, stream_baseline.wait_timeouts);
         r.manager = manager->metrics();
+        r.manager.losses = since(r.manager.losses, losses_baseline);
         manager_thread->stop();
     }
     r.blocks = callback.blocks();
