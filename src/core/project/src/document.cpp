@@ -1071,11 +1071,17 @@ private:
                 return invalid(at / "path", "bundle media must be inside media/");
             }
         } else {
-            if (m.path.empty() || m.path.size() > m_.path_bytes || !is_clean_text(m.path)) {
-                return invalid(at / "path", "invalid external path");
+            if (m.path.size() > m_.path_bytes) {
+                return invalid(at / "path", "external path longer than the limit");
             }
-            if (m.hint_relative.size() > m_.path_bytes || !is_clean_text(m.hint_relative)) {
-                return invalid(at / "hintRelative", "invalid path hint");
+            if (const auto e = validate_external_path(m.path); e != PathError::none) {
+                return invalid(at / "path", "invalid external path: " + std::string(path_error_name(e)));
+            }
+            if (m.hint_relative.size() > m_.path_bytes) {
+                return invalid(at / "hintRelative", "path hint longer than the limit");
+            }
+            if (const auto e = validate_path_hint(m.hint_relative); e != PathError::none) {
+                return invalid(at / "hintRelative", "invalid path hint: " + std::string(path_error_name(e)));
             }
             if (!name(m.hint_volume, at / "hintVolume")) {
                 return false;

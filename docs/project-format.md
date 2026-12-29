@@ -100,6 +100,22 @@ component, no Windows device names (`CON`, `NUL`, `COM1`, ... with or without an
 stays valid when it moves between them. New names are made unique without regard to case.
 Unicode normalisation of names is not implemented yet.
 
+External media (`"location": "external"`) store the absolute path on the machine that saved the
+project and a hint relative to the project folder. Both come from an untrusted document, so
+`validate_external_path()` and `validate_path_hint()` restrict them to forms that name an ordinary
+local file:
+
+- the path is absolute: POSIX (`/home/a/b.wav`) or a Windows drive path (`C:\a\b.wav`,
+  `C:/a/b.wav`); `/` and `\` both separate components;
+- no UNC or namespace prefix (`\\server\share`, `//server`, `\\?\`, `\\.\`), no drive-relative
+  form (`C:a`), no path rooted without a drive (`\a`), no `/dev`, `/proc` or `/sys`;
+- no empty, `.` or `..` component, no control characters, no Windows device names; in drive paths
+  also none of `: * ? " < > |` and no trailing dot or space;
+- the hint is empty or zero or more leading `..` components followed by a valid bundle path.
+
+A document that breaks these rules does not load. Code that resolves an external reference must
+still open it as a regular file and check it against the stored size and digest.
+
 ## File-system layer
 
 All bundle access goes through `hp::project::IBundleFileSystem`. The platform layers implement

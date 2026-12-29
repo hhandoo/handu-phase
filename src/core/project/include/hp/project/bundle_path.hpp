@@ -44,6 +44,9 @@ enum class PathError : std::uint8_t {
     leading_space,
     reserved_name,
     short_name_alias,
+    not_absolute,      ///< external path: not "/..." or "<drive>:\..." (or "<drive>:/...")
+    network_path,      ///< external path: UNC or other "\\..." or "//..." prefix
+    device_path,       ///< external path: a device namespace or a POSIX device folder
 };
 
 [[nodiscard]] std::string_view path_error_name(PathError e) noexcept;
@@ -53,6 +56,33 @@ enum class PathError : std::uint8_t {
 
 /// Checks one path component (a file or folder name) with the same rules.
 [[nodiscard]] PathError validate_bundle_name(std::string_view name) noexcept;
+
+// ---- paths outside the bundle -------------------------------------------------------------------
+//
+// External media (MediaReference with MediaLocation::external) are referenced by an absolute
+// path on the machine that saved the project, plus a hint relative to the project folder. Both
+// come from an untrusted document, so they are restricted to forms that name an ordinary local
+// file and cannot make the application touch the network or a device just by opening it:
+//   * an external path is absolute, either POSIX ("/home/a/b.wav") or a Windows drive path
+//     (C:\a\b.wav or C:/a/b.wav); '/' and backslash both separate components;
+//   * no UNC or namespace prefix (\\server\share, //server, \\?\..., \\.\...),
+//     no drive-relative form ("C:a"), no path rooted without a drive (\a);
+//   * no POSIX device or kernel folder as the first component ("/dev", "/proc", "/sys");
+//   * no empty, "." or ".." component, no control character, no Windows device name as a
+//     component stem, each component at most 255 bytes, valid UTF-8;
+//   * in a Windows drive path, components also have no ':' (alternate data streams),
+//     '<', '>', '"', '|', '?', '*', and no trailing '.' or ' '.
+// A path hint is empty or relative: zero or more leading ".." components followed by a valid
+// bundle path, with '/' separators ("../samples/kick.wav").
+// Passing these checks does not make a file safe to read: whoever resolves an external
+// reference must still open it as a regular file, without following links where possible, and
+// check its size and content against the reference.
+
+/// Checks an external media path. Linear in its length; never allocates.
+[[nodiscard]] PathError validate_external_path(std::string_view path) noexcept;
+
+/// Checks an external media path hint (empty is valid). Linear; never allocates.
+[[nodiscard]] PathError validate_path_hint(std::string_view hint) noexcept;
 
 /// Splits a valid bundle path into its components. The path must have passed
 /// validate_bundle_path().

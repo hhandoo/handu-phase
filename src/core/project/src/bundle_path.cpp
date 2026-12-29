@@ -25,6 +25,9 @@ std::string_view path_error_name(PathError e) noexcept {
     case PathError::leading_space: return "leading_space";
     case PathError::reserved_name: return "reserved_name";
     case PathError::short_name_alias: return "short_name_alias";
+    case PathError::not_absolute: return "not_absolute";
+    case PathError::network_path: return "network_path";
+    case PathError::device_path: return "device_path";
     }
     return "unknown";
 }
@@ -141,7 +144,112 @@ PathError check_name(std::string_view name) noexcept {
     return PathError::none;
 }
 
+bool is_separator(char c) noexcept {
+    return c == '/' || c == '\\';
+}
+
+bool is_ascii_letter(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/// One component of an external path (see validate_external_path()).
+PathError check_external_name(std::string_view name, bool windows) noexcept {
+    if (name.empty()) {
+        return PathError::empty_component;
+    }
+    if (name.size() > kMaxNameBytes) {
+        return PathError::component_too_long;
+    }
+    if (name == "." || name == "..") {
+        return PathError::dot_component;
+    }
+    for (const char c : name) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u < 0x20u || u == 0x7Fu) {
+            return PathError::control_character;
+        }
+        if (windows) {
+            switch (c) {
+            case ':':
+            case '<':
+            case '>':
+            case '"':
+            case '|':
+            case '?':
+            case '*':
+                return PathError::forbidden_character;
+            default:
+                break;
+            }
+        }
+    }
+    if (windows && (name.back() == '.' || name.back() == ' ')) {
+        return PathError::trailing_dot_or_space;
+    }
+    if (is_reserved_stem(name)) {
+        return PathError::reserved_name;
+    }
+    return PathError::none;
+}
+
 } // namespace
+
+PathError validate_external_path(std::string_view path) noexcept {
+    if (path.empty()) {
+        return PathError::empty;
+    }
+    if (!is_valid_utf8(path)) {
+        return PathError::invalid_utf8;
+    }
+    if (path.size() >= 2 && is_separator(path[0]) && is_separator(path[1])) {
+        return PathError::network_path; // UNC, "\\?\", "\\.\", "//server"
+    }
+    bool windows = false;
+    std::size_t start = 0;
+    if (path.size() >= 3 && is_ascii_letter(path[0]) && path[1] == ':' && is_separator(path[2])) {
+        windows = true;
+        start = 3;
+    } else if (path[0] == '/') {
+        start = 1;
+    } else {
+        return PathError::not_absolute; // relative, "C:a", or "\a" (rooted on no fixed drive)
+    }
+    for (bool first = true;; first = false) {
+        std::size_t end = start;
+        while (end < path.size() && !is_separator(path[end])) {
+            ++end;
+        }
+        const std::string_view name = path.substr(start, end - start);
+        if (const PathError e = check_external_name(name, windows); e != PathError::none) {
+            return e;
+        }
+        if (first && !windows && (name == "dev" || name == "proc" || name == "sys")) {
+            return PathError::device_path;
+        }
+        if (end == path.size()) {
+            return PathError::none;
+        }
+        start = end + 1;
+    }
+}
+
+PathError validate_path_hint(std::string_view hint) noexcept {
+    std::size_t start = 0;
+    while (hint.substr(start, 3) == "../") {
+        start += 3;
+    }
+    if (hint.empty()) {
+        return PathError::none;
+    }
+    if (start == 0 && (hint.front() == '/' || hint.front() == '\\' || (hint.size() >= 2 && hint[1] == ':'))) {
+        return PathError::absolute;
+    }
+    const std::string_view rest = hint.substr(start);
+    if (rest.empty()) {
+        return PathError::empty_component;
+    }
+    return validate_bundle_path(rest);
+}
 
 PathError validate_bundle_name(std::string_view name) noexcept {
     if (name.empty()) {
