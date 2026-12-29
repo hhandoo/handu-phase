@@ -84,7 +84,7 @@ struct LoadResult {
 
 /// First problem found by validate_project().
 struct ValidationIssue {
-    LoadError kind = LoadError::invalid; ///< invalid or limits
+    LoadError kind = LoadError::invalid; ///< invalid, limits, or too_new for a read-only project
     std::string path;                    ///< JSON pointer
     std::string message;
 };
@@ -101,7 +101,8 @@ struct SerializeResult {
     [[nodiscard]] bool ok() const noexcept { return !issue.has_value(); }
 };
 
-/// Writes the canonical document for a project after validating it.
+/// Writes the canonical document for a project after validating it. A project opened read-only
+/// (Project::read_only) is refused with LoadError::too_new.
 [[nodiscard]] SerializeResult serialize_document(const Project& project,
                                                  const ProductMaxima& maxima = product_maxima());
 

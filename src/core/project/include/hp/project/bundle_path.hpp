@@ -17,7 +17,9 @@
 //   * no component that looks like a Windows short (8.3) alias ("NAME~1"), which can resolve
 //     to a different file.
 // Unicode normalisation is not applied yet: names are compared byte for byte, apart from the
-// ASCII case folding used to detect names that differ only by case.
+// ASCII case folding used to detect names that differ only by case. It is deferred until code
+// creates names from user text, and will then use one implementation on every system (see
+// docs/project-format.md, "Paths").
 
 #pragma once
 
@@ -44,6 +46,9 @@ enum class PathError : std::uint8_t {
     leading_space,
     reserved_name,
     short_name_alias,
+    not_absolute,      ///< external path: not "/..." or "<drive>:\..." (or "<drive>:/...")
+    network_path,      ///< external path: UNC or other "\\..." or "//..." prefix, or "/net"
+    device_path,       ///< external path: a device namespace or a POSIX device folder
 };
 
 [[nodiscard]] std::string_view path_error_name(PathError e) noexcept;
@@ -53,6 +58,53 @@ enum class PathError : std::uint8_t {
 
 /// Checks one path component (a file or folder name) with the same rules.
 [[nodiscard]] PathError validate_bundle_name(std::string_view name) noexcept;
+
+// ---- paths outside the bundle -------------------------------------------------------------------
+//
+// External media (MediaReference with MediaLocation::external) are referenced by an absolute
+// path on the machine that saved the project, plus a hint relative to the project folder. Both
+// come from an untrusted document, so they are restricted to forms that name a local file,
+// not the network or a device, as far as the text of the path can show:
+//   * an external path is absolute, either POSIX ("/srv/audio/b.wav") or a Windows drive path
+//     (C:\a\b.wav or C:/a/b.wav); '/' and backslash both separate components;
+//   * no UNC or namespace prefix (\\server\share, //server, \\?\..., \\.\...),
+//     no drive-relative form ("C:a"), no path rooted without a drive (\a);
+//   * no POSIX device or kernel folder as the first component ("/dev", "/proc", "/sys"), and
+//     no automounter folder ("/net", "/Network"), compared without regard to ASCII case;
+//   * no empty, "." or ".." component, no control character, no Windows device name as a
+//     component stem, each component at most 255 bytes, valid UTF-8;
+//   * in a Windows drive path, components also have no ':' (alternate data streams),
+//     '<', '>', '"', '|', '?', '*', and no trailing '.' or ' '.
+// A path hint is empty or relative: zero or more leading ".." components followed by a valid
+// bundle path, with '/' separators ("../samples/kick.wav").
+// These rules are the same on every system, so a document loads (or not) everywhere alike.
+// Which of the two forms names a file depends on the system that resolves it: before resolving,
+// check the path with validate_external_path_on() for that system, which refuses the form that
+// means something else there (on Windows "/a" is rooted on the current drive, and ':' or a
+// trailing '.' in it would name a stream or another file; on POSIX "C:/a" is relative).
+// Passing these checks does not make a file safe to read, and text cannot show every network
+// or device mount: whoever resolves an external reference must still open it as a regular
+// file, without following links where possible, and check its size and content against the
+// reference.
+
+/// Checks an external media path. Linear in its length; never allocates.
+[[nodiscard]] PathError validate_external_path(std::string_view path) noexcept;
+
+/// The path form a system resolves: POSIX ("/a/b") or Windows drive paths ("C:\a\b").
+enum class ExternalPathStyle : std::uint8_t { posix, windows };
+
+#if defined(_WIN32)
+inline constexpr ExternalPathStyle kNativeExternalPathStyle = ExternalPathStyle::windows;
+#else
+inline constexpr ExternalPathStyle kNativeExternalPathStyle = ExternalPathStyle::posix;
+#endif
+
+/// validate_external_path(), and the path has the form `host` resolves (otherwise
+/// PathError::not_absolute). Linear in its length; never allocates.
+[[nodiscard]] PathError validate_external_path_on(std::string_view path, ExternalPathStyle host) noexcept;
+
+/// Checks an external media path hint (empty is valid). Linear; never allocates.
+[[nodiscard]] PathError validate_path_hint(std::string_view hint) noexcept;
 
 /// Splits a valid bundle path into its components. The path must have passed
 /// validate_bundle_path().

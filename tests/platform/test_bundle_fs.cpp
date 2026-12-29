@@ -323,9 +323,19 @@ TEST_CASE("save, recovery and autosave work on the real file system", "[platform
     // Leftovers of an interrupted save are cleaned up on open.
     hp::test::write_text(s.bundle() / temp_name_for("project.hdp.json", 0x0123456789abcdefull), "torn");
     hp::test::write_text(s.bundle() / "backups" / temp_name_for("project-000009.hdp.json", 7), "torn");
+    // A lock left behind by a crashed session is taken over (renamed aside, then created).
+    std::string holder;
+    REQUIRE(acquire_lock(f, "crashed session", holder).ok());
+    CHECK(acquire_lock(f, "platform test", holder).error == FsError::exists);
+    CHECK(holder == "crashed session");
+    std::string now;
+    REQUIRE(take_over_lock(f, holder, "platform test", now).ok());
+    REQUIRE(holds_lock(f, "platform test"));
     OpenOptions options;
     options.verify_state_hashes = true;
+    options.lock_owner = "platform test";
     const OpenResult opened = open_project(f, options);
+    REQUIRE(release_lock(f).ok());
     REQUIRE(opened.status == OpenStatus::ok);
     CHECK(opened.removed.size() == 2);
     CHECK(opened.missing_state.empty());
