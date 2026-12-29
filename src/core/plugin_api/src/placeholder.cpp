@@ -4,7 +4,9 @@
 #include "hp/plugin_api/placeholder.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace hp::plugin {
@@ -77,11 +79,29 @@ bool PlaceholderPlugin::load_state(std::span<const std::byte> state) {
 
 Instantiation instantiate(const PluginReference& reference, const PluginResolver& resolver) {
     Instantiation result;
+    if (reference.state.size() > kMaxStateBytes) {
+        // Neither a plugin nor a placeholder may hold this state, and a placeholder that dropped
+        // it would lose the bytes when the project is saved again: refuse the reference.
+        result.reason = PlaceholderReason::StateRejected;
+        result.message = "the saved plugin state is larger than the limit of " + std::to_string(kMaxStateBytes) +
+                         " bytes";
+        return result;
+    }
     PlaceholderReason reason = PlaceholderReason::Missing;
     std::string error;
     std::unique_ptr<PluginInstance> instance;
     if (resolver) {
-        instance = resolver(reference, reason, error);
+        try {
+            instance = resolver(reference, reason, error);
+        } catch (const std::exception& e) {
+            instance.reset();
+            reason = PlaceholderReason::LoadFailed;
+            error = std::string("the plugin could not be created: ") + e.what();
+        } catch (...) {
+            instance.reset();
+            reason = PlaceholderReason::LoadFailed;
+            error = "the plugin could not be created";
+        }
     } else {
         error = "no plugin resolver";
     }

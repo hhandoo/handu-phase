@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -199,6 +200,41 @@ TEST_CASE("a placeholder refuses a state over the limit", "[plugin][placeholder]
     PluginReference reference;
     reference.state.resize(kMaxStateBytes + 1);
     CHECK_THROWS_AS(PlaceholderPlugin(std::move(reference), PlaceholderReason::Missing), std::length_error);
+}
+
+TEST_CASE("instantiate refuses a reference whose state is over the limit without throwing", "[plugin][placeholder]") {
+    PluginReference reference = sample_reference();
+    reference.state.resize(kMaxStateBytes + 1);
+    bool resolver_called = false;
+    Instantiation result;
+    REQUIRE_NOTHROW(result = instantiate(reference, [&](const PluginReference&, PlaceholderReason&,
+                                                        std::string&) -> std::unique_ptr<PluginInstance> {
+        resolver_called = true;
+        return std::make_unique<GainPlugin>();
+    }));
+    CHECK_FALSE(resolver_called);
+    CHECK(result.instance == nullptr);
+    CHECK_FALSE(result.placeholder);
+    CHECK(result.reason == PlaceholderReason::StateRejected);
+    CHECK_FALSE(result.message.empty());
+    REQUIRE_NOTHROW(result = instantiate(reference, {}));
+    CHECK(result.instance == nullptr);
+}
+
+TEST_CASE("instantiate turns a throwing resolver into a load-failed placeholder", "[plugin][placeholder]") {
+    const PluginReference reference = sample_reference();
+    Instantiation result;
+    REQUIRE_NOTHROW(result = instantiate(reference, [](const PluginReference&, PlaceholderReason&,
+                                                       std::string&) -> std::unique_ptr<PluginInstance> {
+        throw std::runtime_error("module went away");
+    }));
+    REQUIRE(result.instance != nullptr);
+    CHECK(result.placeholder);
+    CHECK(result.reason == PlaceholderReason::LoadFailed);
+    CHECK(result.message.find("module went away") != std::string::npos);
+    std::vector<std::byte> saved;
+    REQUIRE(result.instance->save_state(saved));
+    CHECK(saved == reference.state);
 }
 
 TEST_CASE("instantiate falls back to a placeholder that keeps the reference", "[plugin][placeholder]") {
