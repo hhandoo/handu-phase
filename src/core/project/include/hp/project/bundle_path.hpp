@@ -17,7 +17,9 @@
 //   * no component that looks like a Windows short (8.3) alias ("NAME~1"), which can resolve
 //     to a different file.
 // Unicode normalisation is not applied yet: names are compared byte for byte, apart from the
-// ASCII case folding used to detect names that differ only by case.
+// ASCII case folding used to detect names that differ only by case. It is deferred until code
+// creates names from user text, and will then use one implementation on every system (see
+// docs/project-format.md, "Paths").
 
 #pragma once
 

@@ -104,7 +104,13 @@ Paths stored in the document are relative to the bundle, use `/` and must pass
 component, no Windows device names (`CON`, `NUL`, `COM1`, ... with or without an extension) and no
 8.3 short-name aliases (`NAME~1`). The same rules apply on every operating system, so a bundle
 stays valid when it moves between them. New names are made unique without regard to case.
-Unicode normalisation of names is not implemented yet.
+Unicode normalisation of names (ADR 0006, item 7) is deferred. Names are compared byte for byte,
+apart from ASCII case folding. A portable NFC implementation needs the Unicode composition
+tables, which would be a new dependency or a generated data file; using the Windows
+`NormalizeString()` alone would make the same name valid or unique on one system and not on
+another, which the rules above exist to prevent. No code creates bundle names from user text yet;
+normalisation will be added together with the first code that does (media import), with one
+implementation used on every system.
 
 External media (`"location": "external"`) store the absolute path on the machine that saved the
 project and a hint relative to the project folder. Both come from an untrusted document, so
