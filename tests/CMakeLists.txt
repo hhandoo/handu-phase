@@ -178,7 +178,7 @@ if(TARGET hp_scanner)
         platform/test_external_clap_win.cpp
         platform/test_scanner_win.cpp)
     target_include_directories(hp_scanner_win_tests PRIVATE core)
-    target_link_libraries(hp_scanner_win_tests PRIVATE hp::platform_win hp::plugin_clap hp::core shell32 Catch2::Catch2WithMain)
+    target_link_libraries(hp_scanner_win_tests PRIVATE hp::platform_win hp::plugin_clap hp::core advapi32 shell32 Catch2::Catch2WithMain)
     target_compile_definitions(hp_scanner_win_tests PRIVATE
         UNICODE
         _UNICODE

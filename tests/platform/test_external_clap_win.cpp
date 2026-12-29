@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 
 // An offline hosting check for a CLAP module from disk: load it, create one plugin, activate it at
-// 48000 Hz with blocks of up to 256 frames, process 400 blocks of silence on a separate audio
-// thread while the main thread services its requests, check that every output sample is finite,
-// and round-trip its state. Nothing is sent to an audio device.
+// 48000 Hz with blocks of 1 to 256 frames, process 400 blocks of silence on a separate audio
+// thread while the main thread services its requests (the block sizes cycle through 1, 256, odd
+// sizes and powers of two), check that every output sample is finite, and round-trip its state.
+// Nothing is sent to an audio device.
 //
 // The check always runs against the in-tree gain plugin. To run it against another module, set
 // HP_TEST_CLAP_PATH to the absolute path of the .clap file (and optionally HP_TEST_CLAP_ID to the
@@ -20,6 +21,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -87,6 +89,8 @@ void offline_check(const fs::path& file, const std::string& wanted_id) {
     constexpr double kSampleRate = 48000.0;
     constexpr std::uint32_t kMaxFrames = 256;
     constexpr int kBlocks = 400;
+    // Short, odd and full blocks, so that a plugin which assumes a fixed block size shows it.
+    constexpr std::array<std::uint32_t, 8> kBlockFrames = {256, 1, 64, 17, 255, 128, 3, 200};
 
     std::string error;
     const auto module = plugin_clap::load_module(file, error);
@@ -116,15 +120,17 @@ void offline_check(const fs::path& file, const std::string& wanted_id) {
         if (started) {
             plugin::Transport transport;
             transport.playing = true;
+            std::int64_t steady_time = 0;
             for (; blocks < kBlocks; ++blocks) {
+                const std::uint32_t frames = kBlockFrames[static_cast<std::size_t>(blocks) % kBlockFrames.size()];
                 for (PortBuffers& port : in_ports) {
                     for (auto& channel : port.channels) {
                         std::fill(channel.begin(), channel.end(), 0.0f);
                     }
                 }
                 plugin::ProcessContext context;
-                context.frames = kMaxFrames;
-                context.steady_time = static_cast<std::int64_t>(blocks) * kMaxFrames;
+                context.frames = frames;
+                context.steady_time = steady_time;
                 context.inputs = inputs;
                 context.outputs = outputs;
                 context.transport = &transport;
@@ -133,12 +139,13 @@ void offline_check(const fs::path& file, const std::string& wanted_id) {
                 }
                 for (const PortBuffers& port : out_ports) {
                     for (const auto& channel : port.channels) {
-                        for (const float sample : channel) {
-                            non_finite += std::isfinite(sample) ? 0u : 1u;
+                        for (std::uint32_t i = 0; i < frames; ++i) {
+                            non_finite += std::isfinite(channel[i]) ? 0u : 1u;
                         }
                     }
                 }
-                transport.song_position_seconds += kMaxFrames / kSampleRate;
+                steady_time += frames;
+                transport.song_position_seconds += frames / kSampleRate;
                 transport.song_position_beats = transport.song_position_seconds * transport.tempo_bpm / 60.0;
             }
             instance->stop_processing();

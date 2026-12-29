@@ -257,6 +257,52 @@ TEST_CASE("entries under a root that cannot be listed are kept", "[scan][driver]
     CHECK(cache.find(kept.path)->state == EntryState::Crashed);
 }
 
+#ifndef _WIN32
+// The Windows variant of this test (an access-control list that denies listing) is in
+// tests/platform/test_scanner_win.cpp.
+TEST_CASE("entries under a folder that cannot be listed are kept", "[scan][driver]") {
+    namespace fs = std::filesystem;
+    const TempDir dir("locked");
+    dir.write("root/open/ok_a.clap", "a");
+    dir.write("root/locked/crash_x.clap", "x");
+    const fs::path locked = dir.path() / "root" / "locked";
+    ScanCache cache;
+    CacheEntry kept;
+    kept.path = key(dir, "root/locked/crash_x.clap");
+    kept.state = EntryState::Crashed;
+    cache.put(kept);
+    CacheEntry gone;
+    gone.path = key(dir, "root/open/ok_gone.clap");
+    gone.state = EntryState::Ok;
+    cache.put(gone);
+
+    fs::permissions(locked, fs::perms::none);
+    struct Restore {
+        fs::path path;
+        ~Restore() {
+            std::error_code ec;
+            fs::permissions(path, fs::perms::owner_all, ec);
+        }
+    } restore{locked};
+    std::error_code probe_ec;
+    const fs::directory_iterator probe(locked, probe_ec);
+    if (!probe_ec) {
+        SKIP("permissions do not stop this user from listing a folder");
+    }
+
+    const std::vector<fs::path> roots = {dir.path() / "root"};
+    FakeLauncher launcher;
+    const ScanReport report = run_scan(roots, cache, launcher, fast_options());
+    CHECK_FALSE(report.truncated);
+    REQUIRE(report.modules.size() == 1);
+    CHECK(report.modules.front().path == key(dir, "root/open/ok_a.clap"));
+    REQUIRE(report.removed.size() == 1);
+    CHECK(report.removed.front() == gone.path);
+    REQUIRE(cache.find(kept.path) != nullptr);
+    CHECK(cache.find(kept.path)->state == EntryState::Crashed);
+}
+#endif
+
 TEST_CASE("a scanner that exits between probes is not blamed on the next module", "[scan][driver]") {
     const TempDir dir("between");
     dir.write("a_exitafter.clap", "1");

@@ -165,7 +165,10 @@ public:
 
     /// Main thread. Lets the instance handle requests the plugin made from any thread (for example
     /// a main-thread callback) and returns, once each, the kHostRequest* bits of the requests only
-    /// the host can carry out. Called periodically by the host.
+    /// the host can carry out. A bit is cleared when it is returned, so the caller must act on
+    /// every bit it gets or keep it until it can. Meant to be called periodically by the host's
+    /// main loop; no host loop in this tree calls it yet (only the tests do), so until one does,
+    /// the requests are reported but not carried out.
     virtual std::uint32_t main_thread_tick() { return 0; }
 
     /// Main thread. Null when the plugin has no editor.

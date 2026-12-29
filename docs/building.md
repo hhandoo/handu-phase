@@ -157,8 +157,9 @@ plugins, they depend on the loader's run-time search flags alone.
 To try another CLAP module offline on Windows, set `HP_TEST_CLAP_PATH` to the absolute path of
 its `.clap` file (and optionally `HP_TEST_CLAP_ID` to a plugin id; the module's first plugin is
 used otherwise) and run `hp_scanner_win_tests "[external]"`. The test loads the module into the
-test process, activates the plugin at 48000 Hz with 256-frame blocks, processes 400 blocks of
-silence on a separate thread while the main thread services the plugin's requests, checks that
+test process, activates the plugin at 48000 Hz for blocks of 1 to 256 frames, processes 400
+blocks of silence whose sizes cycle through 1, 256 and odd sizes on a separate thread while the
+main thread services the plugin's requests, checks that
 the output is finite, and round-trips the plugin's state. Nothing is played on an audio device.
 Without the variable the test is skipped; the same check always runs against the in-tree gain
 plugin.
