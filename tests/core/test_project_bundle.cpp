@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
+#include <vector>
 
 using namespace hp::project;
 using hp::test::MemoryFs;
@@ -418,9 +419,9 @@ TEST_CASE("a crash at any step of a restore leaves a recoverable bundle", "[proj
     // Candidates that open_project() would not find by itself (a snapshot, with no backup at
     // all), one it would (a backup), and a complete temporary document.
     const std::string temp_candidate = temp_name_for("project.hdp.json", 0x42);
-    for (const std::string candidate :
-         {std::string("snapshots/autosave-000001.hdp.json"), std::string("backups/project-000003.hdp.json"),
-          temp_candidate}) {
+    const std::vector<std::string> candidates = {"snapshots/autosave-000001.hdp.json",
+                                                 "backups/project-000003.hdp.json", temp_candidate};
+    for (const std::string& candidate : candidates) {
         MemoryFs base;
         REQUIRE(create_layout(base).ok());
         base.put("project.hdp.json", damaged);
