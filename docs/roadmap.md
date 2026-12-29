@@ -28,6 +28,18 @@ for it but **has not yet been run there**, and results from any other machine (i
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
 still open.
 
+### M2.5 status
+
+The shell (`handuphase`, built with `HP_BUILD_UI=ON`) has docks for the transport, track list,
+mixer and timeline, opens a project folder read-only and runs the engine without an audio device.
+The dense view (timeline peaks from the new peak cache, and level meters fed through lock-free
+rings) is drawn on the Qt Quick scene graph; accessibility names, roles and values, layout
+persistence and the measure mode are in place and tested on the offscreen platform in CI. First
+frame-time runs at three display scales on the development machine are recorded in
+[measurements/m2.5-ui.md](measurements/m2.5-ui.md) as a RIG-A substitute for RIG-B; they meet the
+goal there, but the gate itself is **BLOCKED** until the runs are repeated on RIG-B. Screen-reader
+sessions (Narrator, NVDA) are **BLOCKED** for the project owner.
+
 ## Not in M2
 
 - Plugin formats other than CLAP.

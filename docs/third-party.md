@@ -55,9 +55,17 @@ For offline builds, see [building.md](building.md#offline-builds).
 
 ## Qt module policy
 
-Qt is not used yet. When the UI is added it comes from prebuilt Qt 6 binaries of a pinned version,
-linked dynamically and used only by the UI application (ADR 0001). handuPHASE uses Qt under its
-`LGPL-3.0-only` licence option.
+Qt is used only by the UI application (`src/ui`, built with `HP_BUILD_UI=ON`; ADR 0001). It comes
+from the prebuilt Qt 6 packages of a pinned version (6.12.1 for M2: the local builds and the
+`windows-ui` CI job, which installs it with the SHA-pinned `jurplel/install-qt-action`), is
+linked dynamically, and is never part of the core libraries, the scanner or the command-line
+tools. handuPHASE uses Qt under its `LGPL-3.0-only` licence option. Qt is not fetched by CMake
+and is not in the source dependency table above.
+
+**Modules the UI uses today:** Core, Gui, Widgets and Quick (with Qml, QmlMeta, QmlModels and
+QmlWorkerScript, and OpenGL and Network, which Quick loads), plus Test for the UI tests only. The
+plug-ins used are the Windows and offscreen platform plug-ins and the Windows style plug-in. No
+QML file is loaded and no QML import folder is used: the dense view is a C++ scene-graph item.
 
 **Allowed modules:**
 
@@ -84,12 +92,34 @@ SVG image-format plugins, the SVG icon engine, and the QML import folders of the
 - the software OpenGL renderer and shader-compiler libraries that deployment tools add by default;
 - static linking of any Qt library.
 
-**How the policy is checked:** the gate reads Qt's own licence data (its SBOM files) and the list of
-deployed files. A shipped package is allowed if it offers an `LGPL-3.0-only` or a permissive
-option, denied if every option is GPL-only or commercial-only, and flagged for review if its
-licence data is missing. Any deployed file that is not on the allowed list fails the check. The
-CMake `find_package(Qt6 COMPONENTS ...)` list is checked against the allowed modules.
+**How the policy is checked:**
 
-**LGPL duties for releases:** Qt libraries stay replaceable by the user; the LGPL and GPL texts and
-a Qt notice ship with the application and appear in the About box; the exact Qt sources used for
-a release are published next to it.
+- Now (M2.5): `cmake/HpQt.cmake` checks the `find_package(Qt6 COMPONENTS ...)` list against the
+  allowed modules and stops the configure step for any other module. `check_osfree.py
+  --ui-binary` (CI job `windows-ui`) fails if `handuphase.exe` or the UI test binary imports a
+  library other than the C and C++ run-time, the platform libraries and the allowed Qt modules
+  (OpenGL and Network may not be imported directly).
+- With the release mechanics (M2.6): the gate reads Qt's own licence data (its SBOM files) and the
+  list of deployed files. A shipped package is allowed if it offers an `LGPL-3.0-only` or a
+  permissive option, denied if every option is GPL-only or commercial-only, and flagged for review
+  if its licence data is missing. Any deployed file that is not on the allowed list fails the
+  check.
+
+**LGPL duties for releases:**
+
+- **Dynamic linking.** Every Qt library is a separate DLL next to the executable; no Qt library is
+  linked statically. The executable uses its own `main` entry point (`/ENTRY:mainCRTStartup`), so
+  Qt's static entry-point library is not linked either.
+- **Replaceable libraries (relinking).** A user can replace the Qt DLLs with their own build of the
+  same Qt version (or a binary-compatible later 6.x build) without relinking handuPHASE, because
+  only the public, dynamically exported Qt interface is used. The DLL search is restricted to the
+  application folder and the system folder, so a replacement goes into the application folder.
+  No integrity or repair feature may refuse or undo such a replacement. The object files are not
+  needed for this, but the complete corresponding source of handuPHASE is available under the
+  GPL, which also allows relinking against a modified Qt.
+- **Notices.** The release step (M2.6) generates `share/handuphase/NOTICES.txt` with the licence
+  texts (LGPL-3.0, GPL-3.0 and the Qt notice, plus every other component). The UI's Help menu
+  shows an About box (licence of handuPHASE, Qt version and the LGPL statement) and a display-only
+  licence page that reads that file from the installation folder (or a copy embedded at build time
+  with `HP_NOTICES_FILE`), and shows a placeholder that says so when neither exists.
+- **Source.** The exact Qt sources used for a release are published next to it.

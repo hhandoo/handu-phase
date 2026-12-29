@@ -1,7 +1,8 @@
 # Building handuPHASE
 
-At this stage the build produces the core libraries and their unit tests. There is no
-application to run yet.
+By default the build produces the core libraries, the command-line tools and their tests. The
+user interface (`handuphase.exe`, Windows only) is built when `HP_BUILD_UI` is on; see
+[User interface](#user-interface).
 
 ## Requirements
 
@@ -13,6 +14,7 @@ application to run yet.
 | Windows compiler | Visual Studio Build Tools with the MSVC x64 toolset; clang-cl is optional |
 | Linux compiler | GCC or Clang with C++20 support; Clang for the sanitizer presets |
 | Python 3 | only for the repository checks in `tools/ci` |
+| Qt 6 (6.12.1 tested) | only for the user interface: the prebuilt MSVC 2022 x64 package with the LGPL modules listed in [third-party.md](third-party.md#qt-module-policy) |
 
 Dependencies are fetched by CMake from their upstream repositories at pinned commits (see
 [third-party.md](third-party.md)). The first configure therefore needs network access, unless you
@@ -93,6 +95,8 @@ command line with `-D`.
 | `HP_FUZZ` | `OFF` | Build the project-format fuzz targets as libFuzzer binaries (clang on Linux, not clang-cl); otherwise they are corpus-replay tests |
 | `HP_BUILD_FUZZERS` | `OFF` | Build coverage-guided libFuzzer executables for the scanner-protocol and scan-cache decoders; needs Clang or clang-cl (see below) |
 | `HP_KILL_TEST_ITERATIONS` | `100` | Number of kills in the `kill.project_save` ctest test |
+| `HP_BUILD_UI` | `OFF` | Build the Qt user interface `handuphase.exe` and its tests (Windows; Qt 6 must be found through `CMAKE_PREFIX_PATH`) |
+| `HP_NOTICES_FILE` | empty | With `HP_BUILD_UI`: a notices text file to embed as the fallback of the licence page |
 
 Hardening applies to the whole build. On Windows it includes Control Flow Guard, ASLR with high
 entropy, DEP, CET shadow-stack compatibility and a restricted load-time DLL search. On Linux it
@@ -207,6 +211,50 @@ experiments; CI never sets it.
 
 Keep the paths in `CMakeUserPresets.json` generic and out of anything you share, such as issue
 reports and logs, because they often contain your account name.
+
+## User interface
+
+The UI is optional and off by default, so builds without Qt (and every Linux build) are not
+affected. It needs the prebuilt Qt 6 package for MSVC 2022 x64 (6.12.1 is the tested version) with
+the modules Core, Gui, Widgets, Qml, Quick and, for the tests, Test; only modules on the
+[allow-list](third-party.md#qt-module-policy) may be requested, and the configure step stops if
+another one is. Qt is linked dynamically.
+
+```
+cmake --preset win-msvc-release -B out/build/ui -DHP_BUILD_UI=ON -DCMAKE_PREFIX_PATH=<Qt>/6.12.1/msvc2022_64
+cmake --build out/build/ui --target handuphase hp_ui_tests
+ctest --test-dir out/build/ui -L ui
+```
+
+The executables are written to `<build>/ui/`. After each link the Qt libraries they load and the
+Windows, offscreen and style plug-ins are copied next to them, because they run with the
+restricted DLL search of every handuPHASE executable (application folder and system folder only).
+This copy is for running from the build tree; the release layout is made by the deployment step
+(M2.6). The copy needs about 170 MB in a debug build and about 40 MB in a release build.
+
+The UI tests (ctest label `ui`) are Qt Test functions that run on the offscreen platform with the
+software scene-graph back end (`QT_QPA_PLATFORM=offscreen`, `QT_QUICK_BACKEND=software`, set by
+ctest), so no window appears. They drive the application's own objects; no input is injected.
+
+`handuphase` runs the engine without an audio device (it renders to memory), so it makes no sound:
+
+```
+handuphase [--project FOLDER] [--tracks N]
+handuphase --measure SECONDS --out FILE.json [--window WxH | --fullscreen] [--tracks N]
+```
+
+`--project` opens a project folder read-only and shows its tracks; waveforms are placeholders
+until media decoding exists. `--measure` scrolls and zooms the timeline programmatically for the
+given time (after one second of warm-up), then writes the frame intervals, the per-frame work and
+render-thread times (p50, p95, p99, maximum), the number of frame intervals longer than 100 ms and
+the cold-start time (process creation to first presented frame) to `FILE.json` and exits. It does
+not read or write the saved window layout. `--window` takes device pixels. The display scale can
+be changed for one run with `QT_SCALE_FACTOR` (for example `1.5`), which does not change any
+system setting. Results are in [measurements/m2.5-ui.md](measurements/m2.5-ui.md).
+
+The window layout is saved to `layout.json` in the per-user application data folder
+(`%APPDATA%/handuPHASE`) when the window closes, and restored at the next start; a damaged file or
+one of another format version is ignored.
 
 ## Repository checks
 

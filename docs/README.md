@@ -11,5 +11,6 @@ Project documentation lives here. It is being written as the foundations are bui
 - [third-party.md](third-party.md): third-party dependencies, pins, licences and the Qt module
   policy.
 - [privacy.md](privacy.md): the offline promise and the optional update check.
+- [measurements/](measurements/m2.5-ui.md): recorded measurements (M2.5 UI frame times).
 
 User documentation will follow once there is an application to use.
