@@ -15,6 +15,7 @@
 #include "main_window.hpp"
 #include "measure.hpp"
 #include "notices.hpp"
+#include "qt_inputs.hpp"
 #include "quick_items.hpp"
 #include "render_list.hpp"
 #include "shell_widgets.hpp"
@@ -213,6 +214,7 @@ private slots:
     void updateCheckNowWhileOff();
     void updateSwitchOffHidesResult();
     void aboutBoxNamesPackagedNotices();
+    void pluginPathInputsAreIgnored();
     void cleanupTestCase();
 
 private:
@@ -1037,6 +1039,41 @@ void UiTests::aboutBoxNamesPackagedNotices() {
 
     const NoticesText missing = load_notices({dir.filePath(QStringLiteral("none.txt"))});
     QVERIFY(about_text(missing).contains(QStringLiteral("was not found")));
+}
+
+void UiTests::pluginPathInputsAreIgnored() {
+    // ADR 0001 / ADR 0013 rule 1: no environment variable or argument adds a plug-in folder.
+    for (const char* name : kIgnoredPluginPathVariables) {
+        QVERIFY(qputenv(name, QByteArrayLiteral("C:/elsewhere")));
+    }
+    std::string a0 = "handuphase";
+    std::string a1 = "-platform";
+    std::string a2 = "offscreen";
+    std::string a3 = "-platformpluginpath";
+    std::string a4 = "C:/elsewhere/a";
+    std::string a5 = "--platformpluginpath";
+    std::string a6 = "C:/elsewhere/b";
+    std::string a7 = "-platformpluginpath=C:/elsewhere/c";
+    std::string a8 = "--tracks";
+    std::string a9 = "8";
+    std::string a10 = "-platformpluginpath"; // last, without a value
+    char* argv[] = {a0.data(), a1.data(), a2.data(), a3.data(), a4.data(), a5.data(),
+                    a6.data(), a7.data(), a8.data(), a9.data(), a10.data(), nullptr};
+    const std::vector<char*> kept = ignore_external_plugin_paths(11, argv);
+    QCOMPARE(kept.size(), std::size_t{6});
+    QCOMPARE(kept[0], argv[0]);
+    QCOMPARE(kept[1], argv[1]); // the platform name still chooses among the packaged plug-ins
+    QCOMPARE(kept[2], argv[2]);
+    QCOMPARE(kept[3], argv[8]);
+    QCOMPARE(kept[4], argv[9]);
+    QCOMPARE(kept[5], static_cast<char*>(nullptr));
+    for (const char* name : kIgnoredPluginPathVariables) {
+        QVERIFY2(!qEnvironmentVariableIsSet(name), name);
+    }
+    // The program name is never taken for an option.
+    std::string only = "-platformpluginpath";
+    char* argv2[] = {only.data(), nullptr};
+    QCOMPARE(ignore_external_plugin_paths(1, argv2).size(), std::size_t{2});
 }
 
 QTEST_MAIN(UiTests)

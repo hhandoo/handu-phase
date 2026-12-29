@@ -30,6 +30,7 @@ RELEASE = REPO / "tools" / "release"
 sys.path.insert(0, str(RELEASE))
 
 import deploy  # noqa: E402
+import dry_run  # noqa: E402
 import hp_release_common as common  # noqa: E402
 import sbom  # noqa: E402
 import source_bundle  # noqa: E402
@@ -396,6 +397,23 @@ class SourceBundleTest(FakeProject):
 
 
 @unittest.skipUnless(sys.platform == "win32", "the socket sampler uses the Windows socket tables")
+class DryRunTrimTest(Temp):
+    def test_trim_keeps_the_report_and_the_logs(self) -> None:
+        out = self.tmp / "out"
+        (out / "logs").mkdir(parents=True)
+        (out / "logs" / "deploy.log").write_text("log\n", encoding="utf-8")
+        for name in (dry_run.MARKER, "dry-run-report.txt", "dry-run-report.json"):
+            (out / name).write_text("x\n", encoding="utf-8")
+        (out / "package" / "platforms").mkdir(parents=True)
+        (out / "package" / "hp-render.exe").write_bytes(b"MZ")
+        (out / "source").mkdir()
+        (out / "stray.txt").write_text("x\n", encoding="utf-8")
+        dry_run._trim(out)
+        self.assertEqual(sorted(p.relative_to(out).as_posix() for p in out.rglob("*")),
+                         sorted([dry_run.MARKER, "dry-run-report.json", "dry-run-report.txt", "logs",
+                                 "logs/deploy.log"]))
+
+
 class NetcheckTest(unittest.TestCase):
     def run_netcheck(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-I", str(RELEASE / "netcheck.py"), *args], capture_output=True,

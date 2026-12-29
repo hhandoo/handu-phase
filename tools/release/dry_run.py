@@ -4,21 +4,29 @@
 """Release dry run (roadmap M2.6): every release check on a local build, nothing published.
 
   python -I tools/release/dry_run.py --build-dir BUILD [--out build/release-dry-run]
-                                     [--qt-dir QTDIR] [--netcheck-seconds N] [--strict]
+                                     [--qt-dir QTDIR] [--netcheck-seconds N] [--strict] [--trim]
 
 BUILD is a configured and built Windows release build with tests (for example the win-msvc-release
 preset), with or without the UI (HP_BUILD_UI). Run it from a developer environment (vcvars64), which provides dumpbin for the hardening
 check and the C++ run-time folder for the deployment. Everything is written below OUT: the
 packages, the SBOM and notices, the source bundles, one log per step (OUT/logs) and the report
-(OUT/dry-run-report.txt and .json). Nothing is uploaded, signed or published.
+(OUT/dry-run-report.txt and .json). --trim removes everything else after the report is written;
+the report and logs/ are always kept, and the report checks that every log it cites exists.
+Nothing is uploaded, signed or published.
 
 With the UI in the build, the package contains handuphase.exe with the Qt libraries windeployqt
-deploys for it (--qt-dir, default: the build's CMAKE_PREFIX_PATH). The dry run then also checks that
-the application shows the packaged NOTICES.txt, runs the real application on the offscreen platform
-under netcheck with the update check off (a first start with nothing answered, and a start with
-"Leave off" stored), and runs the UI tests (first-start question, settings switch, notice-only
-result). Without the UI, --qt-dir builds the stand-in in tools/release/qt_standin instead and
-checks its deployment the same way.
+deploys for it (--qt-dir, default: the build's CMAKE_PREFIX_PATH). The package does not contain the
+offscreen platform plug-in, and handuphase.exe loads plug-ins only from its own folder (it ignores
+QT_PLUGIN_PATH, QT_QPA_PLATFORM_PLUGIN_PATH, the QML import path variables and
+-platformpluginpath). The headless runs therefore use a throwaway test-only copy of the package with
+qoffscreen.dll from the Qt installation added to its platforms/ folder; the package itself and the
+allow-list are not changed, which the dry run checks afterwards. On that copy the dry run checks that
+the application shows the NOTICES.txt next to it, that planted plug-in folders given by those
+variables or that argument are not searched, and runs the real application on the offscreen platform
+with the software Qt Quick back end under netcheck with the update check off (a first start with
+nothing answered, and a start with "Leave off" stored); then it runs the UI tests (first-start
+question, settings switch, notice-only result). Without the UI, --qt-dir builds the stand-in in
+tools/release/qt_standin instead and checks its deployment the same way, also on a test-only copy.
 
 Each step is PASS, FAIL, SKIP (not applicable here, with the reason) or BLOCKED (needs something
 this machine or the project does not have yet, with the reason; docs/release.md). The exit code is
@@ -93,8 +101,105 @@ def _prepare(out: Path) -> None:
     (out / MARKER).write_text("output folder of tools/release/dry_run.py\n", encoding="utf-8")
 
 
+KEEP = (MARKER, "logs", "dry-run-report.txt", "dry-run-report.json")
+
+
+def _trim(out: Path) -> None:
+    """Removes the bulky output (packages, source bundles, SBOM copies); the report and logs/ stay."""
+    for entry in out.iterdir():
+        if entry.name in KEEP:
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def _same_bytes(a: Path, b: Path) -> bool:
     return a.read_bytes() == b.read_bytes()
+
+
+OFFSCREEN = "platforms/qoffscreen.dll"
+# Variables that would add plug-in folders; handuphase.exe removes them (ADR 0001, ADR 0013).
+PLUGIN_PATH_VARIABLES = ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH")
+
+
+def _headless_env() -> dict:
+    """Environment for a run on the offscreen platform with the software Qt Quick back end."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in PLUGIN_PATH_VARIABLES}
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["QT_QUICK_BACKEND"] = "software"
+    return env
+
+
+def _headless_copy(report: Report, package: Path, qt_dir: Path, copy: Path) -> bool:
+    """A throwaway copy of the package with the offscreen platform plug-in added, for the headless
+    runs only. The package does not ship that plug-in, and the shipped programs load plug-ins from
+    their own folder only, so the plug-in has to be in the copy's platforms/ folder."""
+    step = f"test-only copy of the package for the headless runs ({copy.name})"
+    source = qt_dir / "plugins" / OFFSCREEN
+    if not source.is_file():
+        report.add(step, "FAIL", f"{source} not found in the Qt installation")
+        return False
+    shutil.copytree(package, copy)
+    (copy / OFFSCREEN).parent.mkdir(exist_ok=True)
+    shutil.copy2(source, copy / OFFSCREEN)
+    report.add(step, "PASS", f"copy of the package with {OFFSCREEN} added from the Qt installation; used for "
+               "the runs below and removed afterwards; the package and its allow-list are unchanged")
+    return True
+
+
+def _package_unchanged(report: Report, package: Path, copy: Path, before: list[str]) -> None:
+    """The package still has the files it had and passes the allow-list; the copy, with the
+    offscreen plug-in, is refused by the same allow-list."""
+    allow = deploy.load_allowlist()
+    problems, _ = deploy.verify(package, allow, check_sbom=False)
+    copy_problems, _ = deploy.verify(copy, allow, check_sbom=False)
+    caught = any(p.startswith(OFFSCREEN + ":") for p in copy_problems)
+    same = deploy.package_files(package) == before
+    ok = same and not problems and caught and len(copy_problems) == 1
+    report.add("the package is unchanged; the offscreen plug-in exists only in the test-only copy",
+               "PASS" if ok else "FAIL",
+               ("same files as deployed" if same else "the package's files changed") +
+               f", {len(problems)} allow-list problem(s) in the package; in the copy: " +
+               ("; ".join(copy_problems) if copy_problems else "no problem reported (expected the offscreen plug-in)"))
+
+
+def _plugin_paths_ignored(report: Report, exe: Path, work: Path) -> None:
+    """handuphase.exe does not look for plug-ins in folders named by environment variables or by
+    -platformpluginpath. Qt's plug-in loader lists every folder it searches when QT_DEBUG_PLUGINS
+    is set; no planted folder may appear there, while the copy's own platforms/ folder must."""
+    planted = {name: work / f"planted-{name.lower()}" for name in (*PLUGIN_PATH_VARIABLES, "platformpluginpath")}
+    for folder in planted.values():
+        (folder / "platforms").mkdir(parents=True, exist_ok=True)
+    env = _headless_env()
+    env.update({name: str(planted[name]) for name in PLUGIN_PATH_VARIABLES})
+    env["QT_DEBUG_PLUGINS"] = "1"
+    env["QT_FORCE_STDERR_LOGGING"] = "1"
+    own = (exe.parent / "platforms").as_posix().lower()
+    # The argument takes precedence over the variable inside Qt, so each is tried in its own run.
+    runs = (("environment variables", []), ("-platformpluginpath", ["-platformpluginpath", str(planted["platformpluginpath"])]))
+    for label, extra in runs:
+        step = f"handuphase.exe ignores plug-in folders given by {label}" + (
+            "" if extra else f" ({', '.join(PLUGIN_PATH_VARIABLES)})")
+        log = "plugin-path-" + ("env" if not extra else "arg") + ".log"
+        command = [str(exe), "-platform", "offscreen", *extra, "--notices-report", str(work / f"notices-{log.removesuffix('.log')}.json")]
+        start = time.monotonic()
+        result = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
+        output = result.stdout + result.stderr
+        (report.logs / log).write_text(f"$ {' '.join(command)}\n(with {', '.join(f'{k}={env[k]}' for k in PLUGIN_PATH_VARIABLES)})\n"
+                                       f"exit code {result.returncode}\n\n{output}", encoding="utf-8")
+        searched = [line.split('"')[1].lower() for line in output.splitlines()
+                    if "checking directory path" in line and line.count('"') >= 2]
+        leaked = sorted({name for name, folder in planted.items()
+                         if any(folder.as_posix().lower() in path for path in searched)})
+        own_seen = any(path.startswith(own) for path in searched)
+        ok = result.returncode == 0 and own_seen and not leaked
+        detail = (f"exit code {result.returncode}; {len(searched)} folder(s) searched, " +
+                  (f"planted folder(s) searched: {', '.join(leaked)}" if leaked else "no planted folder among them") +
+                  ("" if own_seen else "; the loader log does not show the package's platforms/ folder") +
+                  f" (log: logs/{log})")
+        report.add(step, "PASS" if ok else "FAIL", detail, time.monotonic() - start)
 
 
 def _ui_checks(report: Report, py: list[str], build: Path, package: Path, qt_dir: Path, work: Path,
@@ -104,30 +209,42 @@ def _ui_checks(report: Report, py: list[str], build: Path, package: Path, qt_dir
     if not exe.is_file():
         report.add("UI in the package", "FAIL", "handuphase.exe is not in the package")
         return
-    report.add("UI in the package", "PASS", "handuphase.exe with " +
-               str(sum(1 for f in package.rglob("*") if f.name.lower().startswith("qt6"))) + " Qt libraries")
+    allow = deploy.load_allowlist()
+    before = deploy.package_files(package)
+    qt_files = [rel for rel in before if deploy.classify(rel, allow) == "qt"]
+    libraries = sum(1 for rel in qt_files if "/" not in rel)
+    report.add("UI in the package", "PASS", f"handuphase.exe with {len(qt_files)} Qt files "
+               f"({libraries} libraries, {len(qt_files) - libraries} plug-ins), as deploy.py counts them")
 
-    # The About box and the licence page show the generated NOTICES.txt of the package.
+    # The package does not ship the offscreen platform plug-in, and handuphase.exe loads plug-ins
+    # only from its own folder; every run below uses a throwaway copy that has it.
+    copy = work.parent / "package-headless-test-only"
+    if not _headless_copy(report, package, qt_dir, copy):
+        return
+    copy_exe = copy / "handuphase.exe"
+    env = _headless_env()
+
+    # The About box and the licence page show the NOTICES.txt next to the executable.
     notices_json = work / "notices-report.json"
-    if report.run("UI shows the packaged NOTICES.txt (About box and licence page)",
-                  [str(exe), "--notices-report", str(notices_json)], "ui-notices.log"):
+    if report.run("UI shows the NOTICES.txt next to it (About box and licence page; test-only copy, offscreen)",
+                  [str(copy_exe), "-platform", "offscreen", "--notices-report", str(notices_json)], "ui-notices.log",
+                  env=env):
         try:
             data = json.loads(notices_json.read_text(encoding="utf-8"))
-            expected = package / sbom.NOTICES_FILE
+            expected = copy / sbom.NOTICES_FILE
             same_file = Path(data.get("source", "")).resolve() == expected.resolve()
-            same_text = data.get("sha256") == sha256_file(expected)
+            same_text = data.get("sha256") == sha256_file(package / sbom.NOTICES_FILE) == sha256_file(expected)
             ok = bool(data.get("found")) and same_file and same_text and bool(data.get("aboutNamesSource"))
-            report.add("UI notices are the generated file, byte for byte", "PASS" if ok else "FAIL",
-                       f"source {data.get('source')}, {data.get('bytes')} bytes, sha256 {data.get('sha256')}")
+            report.add("UI notices are the package's generated file, byte for byte", "PASS" if ok else "FAIL",
+                       f"source {data.get('source')} (the copy of the package's file), {data.get('bytes')} bytes, "
+                       f"sha256 {data.get('sha256')}")
         except (OSError, ValueError) as e:
-            report.add("UI notices are the generated file, byte for byte", "FAIL", str(e))
+            report.add("UI notices are the package's generated file, byte for byte", "FAIL", str(e))
 
-    # SEC-001 (b) with the real UI: the offscreen platform plug-in is not part of the package, so it
-    # is loaded from the Qt installation. The update check is off: once on a first start (the
-    # question is shown and not answered) and once with "Leave off" stored.
-    env = dict(os.environ)
-    env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_dir / "plugins" / "platforms")
-    env["QT_QUICK_BACKEND"] = "software"
+    _plugin_paths_ignored(report, copy_exe, work)
+
+    # SEC-001 (b) with the real UI, the update check off: once on a first start (the question is
+    # shown and not answered) and once with "Leave off" stored.
     quit_ms = 5000
     budget = str(max(seconds, quit_ms / 1000 + 10))
     for label, preset in (("first start, nothing answered", None), ("update check off", "off")):
@@ -137,16 +254,20 @@ def _ui_checks(report: Report, py: list[str], build: Path, package: Path, qt_dir
             (settings / "settings.json").write_text(
                 json.dumps({"format": "handuPHASE-settings", "version": 1, "updateCheck": preset}) + "\n",
                 encoding="utf-8")
-        step = f"SEC-001b: handuphase.exe (offscreen, {label}) opens no socket"
+        step = f"SEC-001b: handuphase.exe (test-only copy, offscreen, software Quick back end, {label}) opens no socket"
         ok = report.run(step, [*py, str(TOOLS / "netcheck.py"), "--seconds", budget, "--expect-exit", "0",
-                               "--cwd", str(work), "--", str(exe), "-platform", "offscreen",
+                               "--cwd", str(work), "--", str(copy_exe), "-platform", "offscreen",
                                "--settings-dir", str(settings), "--quit-after", str(quit_ms), "--tracks", "8"],
                         f"netcheck-handuphase-{'fresh' if preset is None else preset}.log", env=env)
         state = settings / "update-state.txt"
         report.add(f"no update check ran ({label})", "PASS" if ok and not state.exists() else "FAIL",
                    "no update-state.txt was written" if not state.exists() else "update-state.txt exists")
 
-    report.run("UI tests: first-start question, settings switch, notice-only result (offscreen)",
+    _package_unchanged(report, package, copy, before)
+    shutil.rmtree(copy, ignore_errors=True)
+
+    report.run("UI tests: first-start question, settings switch, notice-only result, ignored plug-in paths "
+               "(build tree, offscreen)",
                ["ctest", "--test-dir", str(build), "-L", "ui", "--output-on-failure", "--no-tests=error"],
                "ctest-ui.log")
 
@@ -158,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qt-dir", type=Path)
     parser.add_argument("--netcheck-seconds", type=float, default=10.0)
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--trim", action="store_true",
+                        help="after the report is written, remove everything in OUT except the report and logs/")
     args = parser.parse_args(argv)
     if sys.platform != "win32":
         print(f"{NAME}: the dry run needs Windows", file=sys.stderr)
@@ -315,13 +438,13 @@ def main(argv: list[str] | None = None) -> int:
                              [*py, str(TOOLS / "deploy.py"), "--build-dir", str(build), "--extra-build",
                               str(standin_build), "--qt-dir", str(qt_dir), "--out", str(qt_package)],
                              "deploy-ui-standin.log"):
-            env = dict(os.environ)
-            env["QT_QPA_PLATFORM"] = "offscreen"
-            env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_dir / "plugins" / "platforms")
-            report.run("SEC-001b: Qt stand-in (offscreen, update check off) opens no socket",
-                       [*py, str(TOOLS / "netcheck.py"), "--seconds", seconds if package.is_dir() else "10",
-                        "--expect-exit", "0", "--", str(qt_package / "hp-qt-standin.exe"), "3000"],
-                       "netcheck-qt-standin.log", env=env)
+            standin_copy = out / "package-ui-standin-headless-test-only"
+            if _headless_copy(report, qt_package, qt_dir, standin_copy):
+                report.run("SEC-001b: Qt stand-in (test-only copy, offscreen, update check off) opens no socket",
+                           [*py, str(TOOLS / "netcheck.py"), "--seconds", seconds if package.is_dir() else "10",
+                            "--expect-exit", "0", "--", str(standin_copy / "hp-qt-standin.exe"), "3000"],
+                           "netcheck-qt-standin.log", env=_headless_env())
+                shutil.rmtree(standin_copy, ignore_errors=True)
             report.run("hardening of the Qt stand-in", ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                                                        "-Command", "& '" + str(REPO / "tools" / "ci" /
                                                                                "check_hardening.ps1") +
@@ -354,6 +477,15 @@ def main(argv: list[str] | None = None) -> int:
         report.add(step, "BLOCKED", why)
     report.add("publishing", "SKIP", "dry run: nothing is uploaded, tagged, signed or published")
 
+    # Every log the report cites must exist next to it (logs/ is never trimmed).
+    cited = sorted({r["detail"].rsplit("(log: ", 1)[1].rstrip(")") for r in report.rows if "(log: " in r["detail"]})
+    missing = [c for c in cited if not (out / c).is_file()]
+    report.add("every log the report cites is in logs/", "PASS" if not missing else "FAIL",
+               f"{len(cited)} log(s) cited" + (f"; missing: {', '.join(missing)}" if missing else ", all present"))
+    if args.trim:
+        report.add("output trimmed", "PASS", "the packages and source bundles were removed after the run; "
+                   "this report and logs/ are kept")
+
     counts = {s: sum(1 for r in report.rows if r["status"] == s) for s in ("PASS", "FAIL", "BLOCKED", "SKIP")}
     width = max(len(r["step"]) for r in report.rows)
     lines = [f"handuPHASE release dry run, build {build}", ""]
@@ -363,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
     (out / "dry-run-report.txt").write_text(text, encoding="utf-8")
     (out / "dry-run-report.json").write_text(json.dumps({"rows": report.rows, "counts": counts}, indent=2) + "\n",
                                              encoding="utf-8")
+    if args.trim:
+        _trim(out)
     print()
     print(text)
     failed = counts["FAIL"] > 0 or (args.strict and counts["BLOCKED"] > 0)

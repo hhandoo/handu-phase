@@ -29,6 +29,7 @@
 #include "measure.hpp"
 #include "notices.hpp"
 #include "process_clock.hpp"
+#include "qt_inputs.hpp"
 #include "timeline_model.hpp"
 #include "update_ui.hpp"
 
@@ -51,6 +52,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -102,7 +104,11 @@ int main(int argc, char* argv[]) {
     }
     const double main_uptime = hp::ui::process_uptime_ms();
 
-    // Qt plug-ins are loaded only from the application folder (ADR 0001), not from QT_PLUGIN_PATH.
+    // Qt plug-ins are loaded only from the application folder (ADR 0001, ADR 0013 rule 1): the
+    // plug-in path variables and -platformpluginpath are removed before Qt reads them, and the
+    // library path is the application folder alone.
+    std::vector<char*> args = hp::ui::ignore_external_plugin_paths(argc, argv);
+    int qt_argc = static_cast<int>(args.size()) - 1;
     const QString app_dir = hp::ui::executable_dir();
     if (!app_dir.isEmpty()) {
         QCoreApplication::setLibraryPaths({app_dir});
@@ -115,7 +121,7 @@ int main(int argc, char* argv[]) {
     }
     QCoreApplication::setApplicationName(QStringLiteral("handuPHASE"));
     QCoreApplication::setApplicationVersion(QStringLiteral(HP_VERSION_STRING));
-    QApplication app(argc, argv);
+    QApplication app(qt_argc, args.data());
     hp::ui::install_accessibility();
 
     QCommandLineParser parser;

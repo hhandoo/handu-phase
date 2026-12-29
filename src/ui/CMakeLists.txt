@@ -40,6 +40,8 @@ add_library(hp_ui STATIC
     src/process_clock.hpp
     src/quick_items.cpp
     src/quick_items.hpp
+    src/qt_inputs.cpp
+    src/qt_inputs.hpp
     src/render_list.cpp
     src/render_list.hpp
     src/shell_widgets.cpp

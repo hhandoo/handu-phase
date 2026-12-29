@@ -432,7 +432,7 @@ if(TARGET hp_ui)
         noticesPlaceholderAndFile openProjectShowsTracks denseViewScrollAndZoom denseViewFillsWindow
         frameRecorderKeepsNoSamplesOutsideRecording measureWritesReport
         updateSettingsFile updateQuestionIsNeutral updateTurnOnRunsOneCheck updateCheckNowWhileOff
-        updateSwitchOffHidesResult aboutBoxNamesPackagedNotices)
+        updateSwitchOffHidesResult aboutBoxNamesPackagedNotices pluginPathInputsAreIgnored)
     foreach(fn IN LISTS _hp_ui_test_functions)
         add_test(NAME ui.${fn} COMMAND hp_ui_tests ${fn})
         set_tests_properties(ui.${fn} PROPERTIES

@@ -67,7 +67,14 @@ still to be written.
   generated `NOTICES.txt` (checked byte for byte by the dry run); the socket check of every
   shipped program, including the real application on the offscreen platform with the update
   check off (first start unanswered, and "Leave off" stored); the reproducible source bundle
-  (`tools/release`, [release.md](release.md)).
+  (`tools/release`, [release.md](release.md)). The application loads Qt plug-ins only from its
+  own folder; the plug-in path variables and `-platformpluginpath` are ignored, which the dry run
+  checks.
+- The result "no connections with the update check off" comes from sampling the socket tables
+  while the application runs on the offscreen platform with the software Qt Quick back end. That
+  sampling cannot see sockets that open and close between two samples, or name lookups that the
+  system resolver makes on the application's behalf, so the gate "with the update check off, no
+  connections are made" stays open until the packet capture (BLOCKED, below) is done.
 - CI: the job `release-dry-run` runs the dry run without the UI on every push, and `windows-ui`
   runs it with the UI; neither has run on GitHub yet.
 

@@ -22,7 +22,9 @@ libraries `windeployqt` deploys for it; the Qt installation is taken from the bu
 packaged alone, and `--qt-dir` builds the Qt stand-in instead (see below). Output goes to `build/release-dry-run` unless `--out` says otherwise: the
 packages, SBOM and notices, the source bundle, one log per step in `logs/` and the report
 `dry-run-report.txt` (and `.json`). The tool prints a table of every step with PASS, FAIL, SKIP
-or BLOCKED and exits with 1 if any step failed (`--strict` also fails on BLOCKED).
+or BLOCKED and exits with 1 if any step failed (`--strict` also fails on BLOCKED). `--trim`
+removes the packages and source bundles after the report is written; the report and `logs/` are
+always kept, and the report's last step checks that every log it cites is there.
 
 The CI job `release-dry-run` runs the same command on a hosted Windows runner without the UI, and
 the job `windows-ui` runs it with the UI and Qt 6.12.1. Neither uploads anything; their logs are
@@ -70,6 +72,7 @@ package (CMake install component `devtools`).
 | Allow-list | `deploy.py` | a file is not on the list, a file matches a forbidden pattern (GPL-only Qt modules such as Charts or Quick 3D, the software OpenGL renderer, shader compilers, debug libraries, PDB files, translations, TLS or QML debugging plugins), or a required program or document is missing |
 | Import closure | `deploy.py` | a binary imports (directly or delay-loaded) a DLL that is neither in the package nor part of Windows, or imports the debug run-time; the C++ run-time must come with the package |
 | Network imports | `deploy.py` | one of handuPHASE's own programs imports a network library (`ws2_32`, `winhttp`, `wininet`, ...) that the allow-list does not name for it; only the UI may import WinHTTP, for the update check |
+| Qt plug-in folders | `handuphase.exe` with `QT_DEBUG_PLUGINS` on the test-only copy (below) | Qt searches a folder named by `QT_PLUGIN_PATH`, `QT_QPA_PLATFORM_PLUGIN_PATH`, `QML_IMPORT_PATH`, `QML2_IMPORT_PATH` or `-platformpluginpath` (ADR 0001, ADR 0013 rule 1) |
 | SBOM | `sbom.py --check` | a shipped dependency is missing or has another commit or licence, or there is a component that is not a shipped dependency, Qt or the C++ run-time |
 | Reproducible SBOM and notices | generated twice | the two runs differ |
 | Hardening | `tools/ci/check_hardening.ps1` on every shipped program | ASLR, NX, CFG, CET, `/GS`, the dependent load flag or W^X is missing |
@@ -80,6 +83,12 @@ package (CMake install component `devtools`).
 | UI behaviour of the check | `ctest -L ui` | the first-start question pre-selects a choice or sends a request before an answer, "Leave off" or the settings switch leaves a check running, "Open releases page" sends a request, or the notice shows or opens anything from the response |
 | Source bundle | `source_bundle.py` twice, then `--verify` | the two bundles differ, or a file does not match the manifest |
 | Negative controls | the dry run plants a GPL-only Qt module and the software renderer in a copy of the package, runs the Qt policy on Charts, and runs `netcheck.py` on a process with a loopback socket | a planted violation is not reported |
+
+The network-import check covers only handuPHASE's own programs (`handuphase.exe`, `hp-render.exe`,
+`hp-scanner.exe`), not the Qt libraries. In particular it does not check `Qt6Network.dll`: the
+package contains it because Qt Qml and Qt Quick load it, and handuPHASE's own code does not use
+Qt Network. That such a library opens no connection with the update check off is shown only by
+the socket check and, once it can run, the packet capture (below).
 
 ## The update check request (SEC-001 a)
 
@@ -121,11 +130,20 @@ under the sampler with `--min-processes 3`, so the scanner processes it starts a
 they load and describe plugins; the test starts the build's `hp-scanner.exe`, which the dry run
 first checks is byte-identical to the packaged one), `hp-timing-harness
 --simulate` (no audio device is opened) and, in a build with the UI, the packaged
-`handuphase.exe` itself: it runs on the offscreen platform (the platform plug-in is loaded from
-the Qt installation, because the package does not ship it) for five seconds and then closes its
-window, once with an empty settings folder (a first start: the question is shown and not
-answered) and once with "Leave off" stored. Both runs must also leave no `update-state.txt`. In
-a build without the UI the Qt stand-in runs instead. A
+`handuphase.exe` itself: it runs on the offscreen platform with the software Qt Quick back end
+for five seconds and then closes its window, once with an empty settings folder (a first start:
+the question is shown and not answered) and once with "Leave off" stored. Both runs must also
+leave no `update-state.txt`. The package does not ship the offscreen platform plug-in, and
+`handuphase.exe` loads plug-ins only from its own folder (it removes `QT_PLUGIN_PATH`,
+`QT_QPA_PLATFORM_PLUGIN_PATH`, `QML_IMPORT_PATH` and `QML2_IMPORT_PATH` from its environment and
+drops `-platformpluginpath` from its arguments before Qt starts; `-platform` and
+`QT_QPA_PLATFORM` still choose among the plug-ins in that folder). These runs, the notices check
+and the plug-in folder check therefore use a throwaway test-only copy of the package
+(`package-headless-test-only`) with `qoffscreen.dll` from the Qt installation added to its
+`platforms/` folder. The package and `deploy-allowlist.json` are not changed: afterwards the dry
+run checks that the package has the files it was deployed with and passes the allow-list, that
+the same allow-list refuses the copy because of the offscreen plug-in, and removes the copy. In
+a build without the UI the Qt stand-in runs instead, also from a test-only copy. A
 socket that is opened and closed between two samples is not seen, and name resolution done by a
 system service on the program's behalf leaves no row for the program; the packet capture below
 closes these gaps.
