@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -442,6 +443,42 @@ TEST_CASE("instances keep their module alive", "[clap]") {
     CHECK_FALSE(weak.expired());
     instance.reset();
     CHECK(weak.expired());
+}
+
+TEST_CASE("a note-on without a concrete port, channel or key is not passed on", "[clap]") {
+    const auto module = open_good();
+    auto synth = create(module, kSynthId);
+    REQUIRE(synth->activate(48000.0, 1, 64));
+    plugin::Event wildcard_port = plugin::Event::note_on(0, 60, 0.5);
+    wildcard_port.port = -1;
+    const plugin::Event invalid[] = {plugin::Event::note_on(0, -1, 0.5), plugin::Event::note_on(0, 60, 0.5, -1),
+                                     wildcard_port, plugin::Event::note_on(0, 128, 0.5),
+                                     plugin::Event::note_on(0, 60, 0.5, 16)};
+    // A valid note-on with no note id (-1) still sounds.
+    const plugin::Event valid[] = {plugin::Event::note_on(8, 60, 0.25)};
+    Buffers silent(2, 64, -1.0f);
+    Buffers sounding(2, 64, -1.0f);
+    on_audio_thread([&] {
+        if (!synth->start_processing()) {
+            return;
+        }
+        for (auto [events, out] : {std::pair{std::span<const plugin::Event>(invalid), &silent},
+                                   std::pair{std::span<const plugin::Event>(valid), &sounding}}) {
+            const plugin::AudioBus outputs[] = {out->bus()};
+            plugin::ProcessContext context;
+            context.frames = 64;
+            context.outputs = outputs;
+            context.in_events = events;
+            (void)synth->process(context);
+        }
+        synth->stop_processing();
+    });
+    synth->deactivate();
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        CHECK(std::all_of(silent.rows[c].begin(), silent.rows[c].end(), [](float v) { return v == 0.0f; }));
+        CHECK(sounding.rows[c][7] == 0.0f);
+        CHECK(sounding.rows[c][8] == 0.25f);
+    }
 }
 
 namespace requests {

@@ -654,6 +654,15 @@ private:
         case plugin::EventType::NoteOff:
         case plugin::EventType::NoteChoke:
         case plugin::EventType::NoteEnd:
+            // CLAP addresses notes by (port, channel, key, note_id), where -1 is a wildcard. A
+            // note-on must name a concrete port, channel (0..15) and key (0..127): one without is
+            // invalid, and some plugins misbehave on it, so it is not passed on. Off, choke and
+            // end events may use wildcards ("every voice on channel 3"), and note_id -1 means
+            // "no note id" everywhere; both are passed through unchanged.
+            if (event.type == plugin::EventType::NoteOn &&
+                (event.port < 0 || event.channel < 0 || event.channel > 15 || event.key < 0 || event.key > 127)) {
+                return false;
+            }
             header.size = static_cast<std::uint32_t>(sizeof(clap_event_note_t));
             header.type = static_cast<std::uint16_t>(event.type == plugin::EventType::NoteOn    ? CLAP_EVENT_NOTE_ON
                                                      : event.type == plugin::EventType::NoteOff ? CLAP_EVENT_NOTE_OFF
