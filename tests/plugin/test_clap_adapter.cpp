@@ -4,8 +4,11 @@
 // Tests for the CLAP adapter against the in-tree test plugins, linked in statically so that the
 // tests run on every platform without loading modules from disk.
 
+#include "hp/engine/engine.hpp"
+#include "hp/engine/graph_controller.hpp"
 #include "hp/engine/worker_pool.hpp"
 #include "hp/plugin_api/placeholder.hpp"
+#include "hp/plugin_api/plugin_host.hpp"
 #include "hp/plugin_api/plugin_node.hpp"
 #include "hp/plugin_clap/clap.hpp"
 #include "hp/rtcheck/rtcheck.hpp"
@@ -16,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -599,3 +603,136 @@ TEST_CASE("host requests are handled on the main thread and reported to the host
     CHECK(thread_errors(*instance) == 0.0);
     hp_test_requests_set_latency(0);
 }
+
+// ---- host side of the requests, with the engine running ------------------------------------------
+
+namespace hosting {
+
+struct Listener final : plugin::IPluginHostListener {
+    int dirty = 0;
+    int params_changed = 0;
+    std::vector<std::uint32_t> latencies;
+    std::vector<bool> restarted;
+    void plugin_state_dirty(engine::NodeId) override { ++dirty; }
+    void plugin_params_changed(engine::NodeId) override { ++params_changed; }
+    void plugin_latency_changed(engine::NodeId, std::uint32_t samples) override { latencies.push_back(samples); }
+    void plugin_restarted(engine::NodeId, bool active) override { restarted.push_back(active); }
+};
+
+/// Renders 64-frame blocks of the engine on its own thread until destroyed.
+class AudioThread {
+public:
+    explicit AudioThread(engine::Engine& engine) : engine_(engine), thread_([this] { run(); }) {}
+    ~AudioThread() {
+        stop_.store(true);
+        thread_.join();
+    }
+    AudioThread(const AudioThread&) = delete;
+    AudioThread& operator=(const AudioThread&) = delete;
+    AudioThread(AudioThread&&) = delete;
+    AudioThread& operator=(AudioThread&&) = delete;
+
+    [[nodiscard]] std::uint64_t blocks() const noexcept { return blocks_.load(); }
+    void wait_blocks(std::uint64_t count) const {
+        const std::uint64_t target = blocks() + count;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (blocks() < target && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    void run() {
+        std::vector<float> left(64);
+        std::vector<float> right(64);
+        float* out[] = {left.data(), right.data()};
+        std::int64_t time = 0;
+        while (!stop_.load()) {
+            engine_.process(engine::BlockContext{64, time, 48000.0}, out, 2);
+            time += 64;
+            blocks_.fetch_add(1);
+        }
+    }
+
+    engine::Engine& engine_;
+    std::atomic<bool> stop_{false};
+    std::atomic<std::uint64_t> blocks_{0};
+    std::thread thread_;
+};
+
+template <class Tick, class Done>
+bool tick_until(Tick&& tick, Done&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+} // namespace hosting
+
+TEST_CASE("the host carries out a CLAP plugin's requests while the engine renders", "[clap][requests][threads]") {
+    std::string error;
+    const auto module = ClapModule::open(&hp_test_requests_entry, "/static/requests.clap", nullptr, error);
+    INFO(error);
+    REQUIRE(module != nullptr);
+    hp_test_requests_set_latency(0);
+
+    engine::Engine eng;
+    engine::GraphController graph(eng, engine::GraphFormat{48000.0, 64, 2});
+    hosting::Listener listener;
+    plugin::PluginHost host(graph, &listener);
+    auto owned = create(module, requests::kId);
+    const plugin::PluginInstance* instance = owned.get();
+    auto node = std::make_shared<plugin::PluginNode>(std::move(owned));
+    REQUIRE(host.add_plugin(1, node, "requests"));
+    REQUIRE(node->active());
+    CHECK(node->params().size() == 2);
+    graph.set_output(1);
+    REQUIRE(graph.commit());
+
+    {
+        hosting::AudioThread audio(eng);
+        audio.wait_blocks(4);
+
+        SECTION("a restart requested from process() changes the latency and the plan") {
+            const unsigned activations = hp_test_requests_count(requests::kActivations);
+            const unsigned deactivations = hp_test_requests_count(3);
+            hp_test_requests_set_latency(64);
+            hp_test_requests_send_from_process(requests::kRestart);
+            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] { return !listener.restarted.empty(); }));
+            CHECK(listener.restarted == std::vector<bool>{true});
+            CHECK(hp_test_requests_count(requests::kActivations) == activations + 1);
+            CHECK(hp_test_requests_count(3) == deactivations + 1);
+            CHECK(listener.latencies == std::vector<std::uint32_t>{64});
+            CHECK(node->latency_samples() == 64);
+            audio.wait_blocks(4);
+            CHECK(eng.plan_latency_seen() == 64);
+            // The plugin's own latency report from activate() changes nothing more.
+            (void)host.tick();
+            CHECK(listener.latencies.size() == 1);
+        }
+        SECTION("state, parameter and callback requests from the audio thread") {
+            const unsigned callbacks = hp_test_requests_count(requests::kCallbacks);
+            hp_test_requests_send_from_process(requests::kCallback | requests::kStateDirty | requests::kParamsRescan);
+            REQUIRE(hosting::tick_until([&] { (void)host.tick(); }, [&] { return listener.dirty == 1; }));
+            CHECK(listener.params_changed == 1);
+            CHECK(hp_test_requests_count(requests::kCallbacks) == callbacks + 1);
+        }
+        SECTION("an active plugin's flush happens in its next process() call") {
+            const unsigned flushes = hp_test_requests_count(requests::kFlushes);
+            hp_test_requests_send(requests::kParamsFlush);
+            (void)host.tick();
+            CHECK(host.stats().process_requests == 1);
+            CHECK_FALSE(graph.restart_pending(1));
+            CHECK(hp_test_requests_count(requests::kFlushes) == flushes); // processed, not flushed
+        }
+    }
+    CHECK(thread_errors(*instance) == 0.0);
+    hp_test_requests_set_latency(0);
+}
+

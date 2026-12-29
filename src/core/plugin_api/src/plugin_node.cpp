@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -87,6 +88,28 @@ void PluginNode::prepare(double sample_rate, std::uint32_t max_block, std::uint3
         latency_ = instance_->latency();
     }
     steady_time_ = 0;
+    refresh_params();
+}
+
+bool PluginNode::refresh_latency() {
+    const std::uint32_t latency = instance_->is_active() ? instance_->latency() : 0;
+    if (latency == latency_) {
+        return false;
+    }
+    latency_ = latency;
+    return true;
+}
+
+void PluginNode::refresh_params() {
+    const std::uint32_t count = std::min(instance_->param_count(), kMaxParams);
+    std::vector<ParamInfo> infos;
+    infos.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (std::optional<ParamInfo> info = instance_->param_info(i)) {
+            infos.push_back(std::move(*info));
+        }
+    }
+    param_infos_ = std::move(infos);
 }
 
 bool PluginNode::set_param(std::uint32_t id, double value) noexcept {

@@ -14,7 +14,8 @@
 //   log, params, state, latency, audio-ports, tail: requests (from any thread) only set flags;
 //                 main_thread_tick() runs the main-thread callback, flushes the parameters of an
 //                 inactive plugin, and returns the rest as hp::plugin::kHostRequest* bits for
-//                 the host (restart, process, latency, parameter rescan, state dirty)
+//                 the host (restart, process, latency, parameter rescan, state dirty), which
+//                 hp::plugin::PluginHost carries out
 //
 // Every value read from the plugin is bounded: strings are cut to the hp::plugin limits and
 // checked as UTF-8, port and parameter counts are capped, and state is limited to

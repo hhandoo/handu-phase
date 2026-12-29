@@ -27,6 +27,7 @@ add_executable(hp_core_tests
     core/test_device_manager.cpp
     core/test_engine.cpp
     core/test_fuzz_smoke.cpp
+    core/test_graph_controller.cpp
     core/test_latency.cpp
     core/test_offline_render.cpp
     core/test_plugin_api.cpp
