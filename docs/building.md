@@ -225,8 +225,10 @@ success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for an
 `hp-timing-harness` (Windows) measures dropouts during live graph edits: it plays digital silence
 through the device manager while publishing graph edits, and fails a run on any late callback,
 missed deadline, discontinuity, underrun or stream loss. Its results count only on the prepared
-reference machine; it has not been run there yet. `--simulate` replaces the device by a timer
-thread to check the harness itself; such runs are not measurements.
+reference machine; it has not been run there yet. `--simulate` replaces the device by a thread
+paced by a high-resolution timer to check the harness itself; such runs are not measurements, but
+they are judged like real ones, so they pass on an idle machine and fail on late callbacks or
+missed deadlines (`--simulate-stall MS` stalls the simulated device once per run to show that).
 
 ## Audio device tests
 

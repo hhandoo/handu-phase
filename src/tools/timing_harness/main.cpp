@@ -20,8 +20,12 @@
 //     underruns and stalls (stream counters) and stream losses (device manager).
 // A run passes when every counter is zero, no stream was lost and every edit was published.
 //
-// --simulate replaces the device by a sleep-paced thread on this machine: a smoke test of the
-// harness itself, never evidence.
+// --simulate replaces the device by a thread on this machine that is paced by a high-resolution
+// waitable timer and registered with MMCSS like the device thread: a smoke test of the harness
+// itself, never evidence. A simulated run is judged like a real one, so it passes on an idle
+// machine and fails when callbacks are late or miss their deadline. --simulate-stall MS makes
+// the simulated device thread stall once per run, half-way through, for MS milliseconds (as a
+// preempted audio thread would), to check that such a run fails.
 //
 // Exit status: 0 all runs passed, 1 a run failed, 2 usage or set-up error.
 
@@ -43,6 +47,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <ratio>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -65,6 +70,7 @@ struct Options {
     std::string device;
     unsigned workers = 0; // 0: hardware threads - 1
     bool simulate = false;
+    unsigned simulate_stall_ms = 0; // 0: none
 };
 
 template <class T>
@@ -86,7 +92,7 @@ bool exclusive_allowed() {
 void usage() {
     std::cerr << "usage: hp-timing-harness [--runs N] [--minutes M | --seconds S] [--edits N] [--period FRAMES]\n"
                  "                         [--rate HZ] [--mode shared|exclusive] [--device ID] [--workers N]\n"
-                 "                         [--simulate]\n";
+                 "                         [--simulate [--simulate-stall MS]]\n";
 }
 
 std::optional<Options> parse(int argc, char** argv) {
@@ -96,6 +102,12 @@ std::optional<Options> parse(int argc, char** argv) {
         const auto next = [&]() -> std::string_view { return i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{}; };
         if (a == "--simulate") {
             o.simulate = true;
+        } else if (a == "--simulate-stall") {
+            const auto v = number<unsigned>(next());
+            if (!v || *v == 0 || *v > 10000) {
+                return std::nullopt;
+            }
+            o.simulate_stall_ms = *v;
         } else if (a == "--runs") {
             const auto v = number<unsigned>(next());
             if (!v || *v == 0) {
@@ -144,7 +156,7 @@ std::optional<Options> parse(int argc, char** argv) {
             return std::nullopt;
         }
     }
-    if (o.period == 0 || o.period > 8192 || o.rate < 8000) {
+    if (o.period == 0 || o.period > 8192 || o.rate < 8000 || (o.simulate_stall_ms != 0 && !o.simulate)) {
         return std::nullopt;
     }
     return o;
@@ -209,19 +221,70 @@ struct RunResult {
     bool passed = false;
 };
 
-/// Sleep-paced stand-in for a device (smoke test only).
+/// Waits until a steady-clock time point. std::this_thread::sleep_until wakes up only at the
+/// system timer resolution (about 15.6 ms by default), later than a device period of a few
+/// milliseconds, so a high-resolution waitable timer is used where the system has one (Windows 10
+/// version 1803 and later).
+class PeriodTimer {
+public:
+    PeriodTimer() noexcept
+        : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {}
+    ~PeriodTimer() {
+        if (timer_ != nullptr) {
+            CloseHandle(timer_);
+        }
+    }
+    PeriodTimer(const PeriodTimer&) = delete;
+    PeriodTimer& operator=(const PeriodTimer&) = delete;
+    PeriodTimer(PeriodTimer&&) = delete;
+    PeriodTimer& operator=(PeriodTimer&&) = delete;
+
+    [[nodiscard]] bool high_resolution() const noexcept { return timer_ != nullptr; }
+
+    void wait_until(std::chrono::steady_clock::time_point due) const {
+        using Hns = std::chrono::duration<std::int64_t, std::ratio<1, 10'000'000>>;
+        const auto left = std::chrono::ceil<Hns>(due - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            return;
+        }
+        if (timer_ != nullptr) {
+            LARGE_INTEGER relative{};
+            relative.QuadPart = -left.count(); // negative: relative to now
+            if (SetWaitableTimer(timer_, &relative, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0) {
+                return;
+            }
+        }
+        std::this_thread::sleep_until(due);
+    }
+
+private:
+    HANDLE timer_;
+};
+
+/// Timer-paced stand-in for a device (smoke test only).
 void simulate(audio::IRenderCallback& callback, const Options& o, const std::atomic<bool>& stop) {
+    const win::MmcssScope mmcss; // like the device thread
+    const PeriodTimer timer;
     std::vector<float> left(o.period);
     std::vector<float> right(o.period);
     float* rows[2] = {left.data(), right.data()};
     const auto period = std::chrono::duration<double>(static_cast<double>(o.period) / o.rate);
-    auto due = std::chrono::steady_clock::now();
+    const auto started = std::chrono::steady_clock::now();
+    auto due = started;
+    const auto stall_at = started + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                        std::chrono::duration<double>(0.5 + o.seconds / 2.0));
+    bool stalled = o.simulate_stall_ms == 0;
     const auto budget = static_cast<std::uint64_t>(static_cast<double>(o.period) / o.rate *
                                                    static_cast<double>(win::qpc_frequency()));
     std::int64_t frame = 0;
     bool first = true;
     while (!stop.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_until(due);
+        timer.wait_until(due);
+        if (!stalled && std::chrono::steady_clock::now() >= stall_at) {
+            stalled = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(o.simulate_stall_ms));
+        }
         audio::RenderBlock b;
         b.out = rows;
         b.channels = 2;
