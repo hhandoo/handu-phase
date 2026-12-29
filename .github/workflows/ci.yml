@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 #
-# Continuous integration: repository checks, Windows builds (MSVC debug and release, clang-cl)
-# and Linux builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang
-# with ThreadSanitizer), the project-saving kill test, and time-boxed libFuzzer runs (longer on
-# the weekly schedule). Rules for this file are in .github/workflows/README.md and are enforced
-# by tools/ci/check_action_pins.py.
+# Continuous integration: repository checks, a configure that fetches every dependency and
+# verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl) and Linux
+# builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang with
+# ThreadSanitizer), the project-saving kill test, and time-boxed libFuzzer runs (longer on the
+# weekly schedule). Rules for this file are in .github/workflows/README.md and are enforced by
+# tools/ci/check_action_pins.py.
 
 name: CI
 
@@ -93,6 +94,33 @@ jobs:
           "$HP_PY" -I -m unittest discover -s tests/tools -p "test_*.py" -v; rc=$?
           echo "tool tests exit code: $rc"; exit $rc
 
+  dependencies:
+    name: Dependency pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Ninja
+        run: |
+          set +e
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build; rc=$?
+          echo "apt-get exit code: $rc"; exit $rc
+
+      # Fetches every dependency declared in cmake/Dependencies.cmake from its upstream repository
+      # (network access is needed) and stops if any clone is not at its pinned commit or not clean.
+      - name: Fetch every dependency and verify its pin
+        run: |
+          set +e
+          cmake --preset linux-gcc-release -B out/build/fetch-all -DHP_FETCH_ALL_DEPENDENCIES=ON; rc=$?
+          echo "configure (HP_FETCH_ALL_DEPENDENCIES=ON) exit code: $rc"; exit $rc
+
   windows:
     name: Windows (${{ matrix.preset }})
     runs-on: windows-2025
@@ -103,12 +131,19 @@ jobs:
         include:
           - preset: win-msvc-debug
             clang: false
+            asan: false
             kill: false
           - preset: win-msvc-release
             clang: false
+            asan: false
             kill: true
+          - preset: win-msvc-asan
+            clang: false
+            asan: true
+            kill: false
           - preset: win-clangcl-release
             clang: true
+            asan: false
             kill: false
     defaults:
       run:
@@ -116,6 +151,7 @@ jobs:
     env:
       PRESET: ${{ matrix.preset }}
       USE_CLANG: ${{ matrix.clang }}
+      USE_ASAN: ${{ matrix.asan }}
     steps:
       - name: Check out
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -155,15 +191,33 @@ jobs:
           python -I tests/kill/kill_test.py "out/build/$env:PRESET/tests/hp_kill_child.exe" --iterations 1000
           $rc = $LASTEXITCODE; "kill test exit code: $rc"; exit $rc
 
-      - name: Check core test binary imports
+      # The core binaries (the core test binary and hp-render) may import only the C and C++ run-time
+      # libraries; the platform test binary may also import the operating-system libraries on the
+      # platform allow-list.
+      - name: Check binary imports
         run: |
-          python -I tools/ci/check_osfree.py --no-sources --binary "out/build/$env:PRESET/tests/hp_core_tests.exe"
+          python -I tools/ci/check_osfree.py --no-sources --binary "out/build/$env:PRESET/tests/hp_core_tests.exe" --binary "out/build/$env:PRESET/src/tools/hp-render.exe" --platform-binary "out/build/$env:PRESET/tests/hp_platform_win_tests.exe"
           $rc = $LASTEXITCODE; "check_osfree exit code: $rc"; exit $rc
 
-      - name: Check binary hardening
+      # AddressSanitizer builds omit /DEPENDENTLOADFLAG (the run-time DLL is found through PATH),
+      # so that check is skipped for them; every other flag is required.
+      - name: Check core binary hardening
         run: |
-          ./tools/ci/check_hardening.ps1 -Path "out/build/$env:PRESET/tests/hp_core_tests.exe"
-          $rc = $LASTEXITCODE; "check_hardening exit code: $rc"; exit $rc
+          $extra = @{}; if ($env:USE_ASAN -eq 'true') { $extra = @{ NoDependentLoadFlag = $true } }
+          $bins = @(
+            "out/build/$env:PRESET/tests/hp_core_tests.exe",
+            "out/build/$env:PRESET/src/tools/hp-render.exe")
+          ./tools/ci/check_hardening.ps1 -Path $bins @extra
+          $rc = $LASTEXITCODE; "check_hardening (core) exit code: $rc"; exit $rc
+
+      - name: Check platform binary hardening
+        run: |
+          $extra = @{}; if ($env:USE_ASAN -eq 'true') { $extra = @{ NoDependentLoadFlag = $true } }
+          $bins = @(
+            "out/build/$env:PRESET/tests/hp_platform_win_tests.exe",
+            "out/build/$env:PRESET/src/tools/hp-timing-harness.exe")
+          ./tools/ci/check_hardening.ps1 -Path $bins @extra
+          $rc = $LASTEXITCODE; "check_hardening (platform) exit code: $rc"; exit $rc
 
   linux:
     name: Linux (${{ matrix.preset }})
@@ -217,10 +271,10 @@ jobs:
           python3 -I tests/kill/kill_test.py "out/build/$PRESET/tests/hp_kill_child" --iterations 1000; rc=$?
           echo "kill test exit code: $rc"; exit $rc
 
-      - name: Check core test binary imports
+      - name: Check core binary imports
         run: |
           set +e
-          python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests"; rc=$?
+          python3 -I tools/ci/check_osfree.py --no-sources --binary "out/build/$PRESET/tests/hp_core_tests" --binary "out/build/$PRESET/src/tools/hp-render"; rc=$?
           echo "check_osfree exit code: $rc"; exit $rc
 
   fuzz:

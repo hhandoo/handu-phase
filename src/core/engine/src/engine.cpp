@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace hp::engine {
 
@@ -21,7 +22,9 @@ Engine::Engine(const EngineConfig& config)
       plan_(domain_),
       pool_(config.pool),
       xrun_(config.xrun),
-      detector_(config.xrun_detector) {
+      detector_(config.xrun_detector),
+      clock_now_(config.clock_now),
+      clock_context_(config.clock_context) {
     if (!slot_.valid()) {
         // The domain is private to this engine and has many slots, so this cannot happen.
         throw std::logic_error("hp::engine::Engine: no epoch reader slot");
@@ -29,6 +32,15 @@ Engine::Engine(const EngineConfig& config)
 }
 
 Engine::~Engine() {
+    // Helpers may still be inside the current plan's work() after the last process() returned.
+    // They leave within the time it takes them to notice the block is complete (or to come back
+    // from a test hook); wait for that before the plan can be destroyed.
+    while (pool_ != nullptr && !pool_->helpers_idle()) {
+        std::this_thread::yield();
+    }
+    if (in_section_) {
+        domain_.exit(slot_);
+    }
     domain_.unregister_reader(slot_);
 }
 
@@ -49,12 +61,42 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
     const rtcheck::ScopedRealtime realtime;
     callbacks_.fetch_add(1, std::memory_order_relaxed);
     if (xrun_ != nullptr) {
+        if (info.stream_restarted) {
+            detector_.reset();
+        }
         detector_.observe(CallbackObservation{info.start_ticks, ctx.sample_time, ctx.frames, ctx.sample_rate,
                                               info.device_discontinuity},
                           *xrun_);
     }
 
-    const rt::EpochGuard guard(domain_, slot_);
+    // Epoch read-side section. Helpers are not epoch readers, so the audio thread holds the
+    // section for them: it is left at the end of a callback only if no helper is inside a job,
+    // otherwise it stays open (the slot keeps its older epoch, which protects every plan retired
+    // since) and is renewed at the start of the first later callback that finds the helpers idle.
+    // Neither path waits. helpers_idle() is read with no run open, so a true result means no
+    // helper is in, or can still enter, any plan rendered so far.
+    if (!in_section_ || helpers_idle()) {
+        domain_.enter(slot_);
+        in_section_ = true;
+    } else {
+        held_sections_.fetch_add(1, std::memory_order_relaxed);
+    }
+    render(ctx, out, out_channels);
+    if (helpers_idle()) {
+        domain_.exit(slot_);
+        in_section_ = false;
+    }
+
+    if (xrun_ != nullptr && clock_now_ != nullptr && info.budget_ticks != 0 && info.start_ticks != 0) {
+        const std::uint64_t end = clock_now_(clock_context_);
+        const std::uint64_t deadline = info.start_ticks + info.budget_ticks;
+        if (end > deadline) {
+            xrun_->deadline_miss(ctx.sample_time, end - deadline);
+        }
+    }
+}
+
+void Engine::render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept {
     RenderPlan* plan = plan_.load();
     const std::size_t total_bytes = sizeof(float) * ctx.frames;
     if (plan == nullptr) {
@@ -64,6 +106,7 @@ void Engine::process(const BlockContext& ctx, float* const* out, std::uint32_t o
         silent_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    plan_latency_.store(plan->output_latency(), std::memory_order_relaxed);
     version_seen_.store(plan->version(), std::memory_order_relaxed);
 
     std::uint32_t done = 0;

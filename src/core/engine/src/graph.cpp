@@ -341,6 +341,7 @@ CompileResult PlanBuilder::build(const GraphDesc& graph, const PlanOptions& opti
     }
     plan->pending_ = std::make_unique<std::atomic<std::uint32_t>[]>(n);
     plan->ready_ = std::make_unique<rt::MpmcQueue<std::uint32_t>>(n);
+    plan->overflow_next_ = std::make_unique<std::uint32_t[]>(n);
 
     CompileResult result;
     result.plan = std::move(plan);

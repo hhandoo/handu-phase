@@ -21,9 +21,21 @@ The tag in the table is for reference only; the commit hash is authoritative.
 | `clap` | declared with `FetchContent_Declare`; made available through `hp_require_dependency(clap)`; header-only | the plugin interface and its adapter once they exist | compiled into handuPHASE binaries once used |
 
 All three are added with `SYSTEM` and `EXCLUDE_FROM_ALL`, so their headers do not trigger
-handuPHASE warnings and none of their own targets are built unless something uses them. Setting
-`HP_FETCH_ALL_DEPENDENCIES=ON` fetches every declared dependency, which lets CI check that all
-pins resolve.
+handuPHASE warnings and none of their own targets are built unless something uses them.
+
+### How the pins are verified
+
+Every source tree is checked against its pin when it is made available
+(`cmake/HpDependencyPins.cmake`): it must be the root of a git checkout whose `HEAD` is the pinned
+commit, with a clean working tree (no modified, staged or untracked files; files matched by the
+dependency's own `.gitignore` are allowed). A wrong commit or a dirty tree stops the configure
+step. This applies to clones that FetchContent makes and to local copies given through
+`FETCHCONTENT_SOURCE_DIR_<NAME>`; a local copy that is not a git checkout only gives a warning.
+
+Setting `HP_FETCH_ALL_DEPENDENCIES=ON` makes every declared dependency available, including those
+no target uses yet, and turns a local copy that cannot be verified into an error. The
+`dependencies` job in CI configures with it ON (fetching from upstream), so every pin in the
+table above is resolved and verified on every run.
 
 For offline builds, see [building.md](building.md#offline-builds).
 
