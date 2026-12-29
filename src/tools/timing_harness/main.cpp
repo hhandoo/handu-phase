@@ -309,7 +309,8 @@ RunResult run_once(const Options& o, unsigned index) {
               << " frames, " << workers << " helper threads, " << o.seconds << " s, " << o.edits << " edits\n";
     // Let the stream settle before the first edit, and forget anything counted during start-up.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    xruns.reset();
+    // A baseline, not XrunCounter::reset(): the audio thread is already reporting.
+    const engine::XrunCounts baseline = xruns.counts();
     const auto start = std::chrono::steady_clock::now();
     const auto length = std::chrono::duration<double>(o.seconds);
     for (unsigned e = 0; e < o.edits; ++e) {
@@ -325,7 +326,7 @@ RunResult run_once(const Options& o, unsigned index) {
     }
     std::this_thread::sleep_until(start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(length));
 
-    r.xruns = xruns.counts();
+    r.xruns = engine::counts_since(xruns.counts(), baseline);
     if (o.simulate) {
         stop_sim.store(true, std::memory_order_release);
         sim.join();
