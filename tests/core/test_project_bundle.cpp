@@ -87,6 +87,96 @@ TEST_CASE("each save keeps the previous document as a numbered backup", "[projec
     CHECK(count_temps(fs) == 0);
 }
 
+TEST_CASE("backup numbering survives gaps, strange names and taken names", "[project][bundle]") {
+    const std::string gen1 = text_of(hp::test::make_generation(1, 2000));
+    const Project gen2 = hp::test::make_generation(2, 2000);
+    const auto backups_of = [](MemoryFs& fs) {
+        std::vector<NumberedFile> out;
+        REQUIRE(list_numbered(fs, "backups", "project-", ".hdp.json", out).ok());
+        std::vector<std::string> paths;
+        for (const NumberedFile& f : out) {
+            paths.push_back(f.path);
+        }
+        return paths;
+    };
+
+    SECTION("gaps and names that are not numbers") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put("backups/project-000001.hdp.json", gen1);
+        fs.put("backups/project-000007.hdp.json", gen1);
+        fs.put("backups/project-abcdef.hdp.json", "x");
+        fs.put("backups/project-12.hdp.json", "x");             // fewer than 6 digits
+        fs.put("backups/project-+00009.hdp.json", "x");
+        fs.put("backups/project-0000000000000000009.hdp.json", "x"); // 19 digits
+        SaveOptions options;
+        options.keep_backups = 2;
+        const SaveResult r = save_project(fs, gen2, options);
+        REQUIRE(r.ok());
+        CHECK(r.backup == "backups/project-000008.hdp.json");
+        CHECK(backups_of(fs) ==
+              std::vector<std::string>{"backups/project-000007.hdp.json", "backups/project-000008.hdp.json"});
+        CHECK(fs.has("backups/project-abcdef.hdp.json")); // not part of the series: never removed
+        CHECK(fs.has("backups/project-12.hdp.json"));
+    }
+    SECTION("a folder or link holding the next number does not block saving") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put("backups/project-000001.hdp.json", gen1);
+        fs.put_folder("backups/project-000002.hdp.json");
+        fs.put_link("backups/project-000003.hdp.json");
+        const SaveResult r = save_project(fs, gen2);
+        REQUIRE(r.ok());
+        CHECK(r.backup == "backups/project-000004.hdp.json");
+        CHECK(fs.get("backups/project-000004.hdp.json") == gen1);
+    }
+    SECTION("an exhausted series is renumbered in order") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put("backups/project-000005.hdp.json", "oldest");
+        fs.put("backups/project-999999999999999998.hdp.json", "older");
+        fs.put("backups/project-999999999999999999.hdp.json", "newest");
+        for (int round = 0; round < 2; ++round) {
+            const SaveResult r = save_project(fs, gen2);
+            REQUIRE(r.ok());
+            CHECK(r.backup == (round == 0 ? "backups/project-000004.hdp.json" : "backups/project-000005.hdp.json"));
+        }
+        CHECK(backups_of(fs) == std::vector<std::string>{
+                                    "backups/project-000001.hdp.json", "backups/project-000002.hdp.json",
+                                    "backups/project-000003.hdp.json", "backups/project-000004.hdp.json",
+                                    "backups/project-000005.hdp.json"});
+        CHECK(fs.get("backups/project-000001.hdp.json") == "oldest");
+        CHECK(fs.get("backups/project-000002.hdp.json") == "older");
+        CHECK(fs.get("backups/project-000003.hdp.json") == "newest");
+        CHECK(fs.get("backups/project-000004.hdp.json") == gen1);
+    }
+    SECTION("the last number held by a folder") {
+        MemoryFs fs;
+        REQUIRE(create_layout(fs).ok());
+        fs.put("project.hdp.json", gen1);
+        fs.put_folder("backups/project-999999999999999999.hdp.json");
+        fs.put_folder("backups/project-000001.hdp.json");
+        const SaveResult r = save_project(fs, gen2);
+        REQUIRE(r.ok());
+        CHECK(r.backup == "backups/project-000002.hdp.json");
+        CHECK(save_project(fs, gen2).backup == "backups/project-000003.hdp.json");
+    }
+}
+
+TEST_CASE("snapshot numbering uses the same rules", "[project][bundle]") {
+    MemoryFs fs;
+    REQUIRE(create_layout(fs).ok());
+    fs.put_folder("snapshots/autosave-000001.hdp.json");
+    fs.put("snapshots/autosave-999999999999999999.hdp.json", "planted");
+    std::string path;
+    REQUIRE(write_snapshot(fs, hp::test::make_generation(3, 1000), 5, path).ok());
+    CHECK(path == "snapshots/autosave-000003.hdp.json");
+    CHECK(fs.get("snapshots/autosave-000002.hdp.json") == "planted");
+}
+
 TEST_CASE("a project whose file-based state is missing is not saved", "[project][bundle]") {
     MemoryFs fs;
     REQUIRE(create_layout(fs).ok());

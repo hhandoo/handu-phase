@@ -142,12 +142,11 @@ FsStatus write_snapshot(IBundleFileSystem& fs, const Project& project, std::size
     if (!st.ok()) {
         return st;
     }
-    std::vector<NumberedFile> existing;
-    st = list_numbered(fs, layout::snapshots, layout::snapshot_prefix, layout::snapshot_suffix, existing);
+    std::uint64_t next = 0;
+    st = next_numbered(fs, layout::snapshots, layout::snapshot_prefix, layout::snapshot_suffix, next);
     if (!st.ok()) {
         return st;
     }
-    const std::uint64_t next = existing.empty() ? 1 : existing.back().number + 1;
     path_out = numbered_path(layout::snapshots, layout::snapshot_prefix, next, layout::snapshot_suffix);
     st = fs.write_atomic(path_out, s.text);
     if (!st.ok()) {

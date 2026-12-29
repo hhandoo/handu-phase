@@ -71,6 +71,19 @@ struct NumberedFile {
 FsStatus list_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
                        std::string_view suffix, std::vector<NumberedFile>& out);
 
+/// Highest number a numbered file can carry (18 digits).
+inline constexpr std::uint64_t kMaxSeriesNumber = 999'999'999'999'999'999ULL;
+
+/// The number for the next file of a series: one above the highest number used by any entry
+/// of that name form (files, links, folders alike, so that a name taken by something that is
+/// not a file never blocks the series), 1 for an empty series. Gaps and names that are not of
+/// the form are ignored. If the highest number is kMaxSeriesNumber, the series is renumbered
+/// first: its files are renamed, oldest first, to 1, 2, 3, ... (renames that keep the order,
+/// so a crash part-way leaves a valid series), and the next number follows them, skipping any
+/// number that something other than a file holds.
+FsStatus next_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
+                       std::string_view suffix, std::uint64_t& next);
+
 /// Bundle path for number `n` in a numbered series.
 [[nodiscard]] std::string numbered_path(std::string_view folder, std::string_view prefix,
                                         std::uint64_t n, std::string_view suffix);

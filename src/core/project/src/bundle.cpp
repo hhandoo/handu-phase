@@ -166,6 +166,59 @@ std::string numbered_path(std::string_view folder, std::string_view prefix, std:
     return join(folder, name);
 }
 
+FsStatus next_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
+                       std::string_view suffix, std::uint64_t& next) {
+    next = 0;
+    std::vector<DirEntry> entries;
+    FsStatus st = fs.list(folder, entries);
+    if (!st.ok()) {
+        return st;
+    }
+    std::uint64_t highest = 0;
+    std::unordered_set<std::uint64_t> not_files; // numbers held by links, folders, ...
+    for (const DirEntry& e : entries) {
+        if (const auto n = parse_numbered(e.name, prefix, suffix)) {
+            highest = std::max(highest, *n);
+            if (e.kind != EntryKind::file) {
+                not_files.insert(*n);
+            }
+        }
+    }
+    if (highest < kMaxSeriesNumber) {
+        next = highest + 1;
+        return FsStatus::success();
+    }
+    // Exhausted (only reachable through files planted or damaged with huge numbers): renumber.
+    // The files have distinct numbers in ascending order; each moves down to the lowest number
+    // not yet given out and not held by something else, which is never above its own number and
+    // is free once the files below it have moved. A rename never replaces anything.
+    std::vector<NumberedFile> files;
+    st = list_numbered(fs, folder, prefix, suffix, files);
+    if (!st.ok()) {
+        return st;
+    }
+    const auto free_after = [&not_files](std::uint64_t k) {
+        do {
+            ++k;
+        } while (not_files.count(k) != 0);
+        return k;
+    };
+    std::uint64_t n = 0;
+    for (const NumberedFile& f : files) {
+        n = free_after(n);
+        const std::string target = numbered_path(folder, prefix, n, suffix);
+        if (f.path == target) {
+            continue;
+        }
+        st = fs.rename(f.path, target, /*replace=*/false);
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    next = free_after(n);
+    return FsStatus::success();
+}
+
 FsStatus prune_numbered(IBundleFileSystem& fs, std::string_view folder, std::string_view prefix,
                         std::string_view suffix, std::size_t keep) {
     std::vector<NumberedFile> files;
@@ -195,12 +248,11 @@ SaveResult save_document_text(IBundleFileSystem& fs, std::string_view text, cons
         FsStatus st = fs.read_file(layout::document, options.maxima.document_bytes, current);
         if (st.ok()) {
             st = fs.create_folder(layout::backups);
-            std::vector<NumberedFile> existing;
+            std::uint64_t next = 0;
             if (st.ok()) {
-                st = list_numbered(fs, layout::backups, layout::backup_prefix, layout::backup_suffix, existing);
+                st = next_numbered(fs, layout::backups, layout::backup_prefix, layout::backup_suffix, next);
             }
             if (st.ok()) {
-                const std::uint64_t next = existing.empty() ? 1 : existing.back().number + 1;
                 result.backup = numbered_path(layout::backups, layout::backup_prefix, next, layout::backup_suffix);
                 st = fs.write_atomic(result.backup, current);
             }

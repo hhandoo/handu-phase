@@ -23,6 +23,12 @@ migration.
 
 Temporary files are named `<target>.tmp-<16 hex digits>` next to their target.
 
+Backups and snapshots are numbered series (6 to 18 digits). The next number is one above the
+highest number any entry of that name form uses, whatever its kind, so a folder or link planted
+at a number cannot block saving; names that are not of the form are ignored and never removed.
+If the highest number is the 18-digit maximum, the series' files are first renamed, oldest first,
+to 1, 2, 3, ..., which keeps their order even if a crash interrupts it.
+
 ## Document
 
 The document is canonical JSON: two-space indentation, a final newline, no carriage returns,
