@@ -15,6 +15,12 @@ longer fuzz runs):
   hardening check on the test binaries, `hp-render`, `hp-timing-harness`, `hp-scanner.exe` and the
   plugin and scanner test binaries. AddressSanitizer builds do not set `/DEPENDENTLOADFLAG`, so the
   hardening check skips only that flag for them.
+- **windows-ui** (windows-2025): installs Qt 6.12.1 for MSVC (only the `qtbase` and `qtdeclarative`
+  archives, through the SHA-pinned `jurplel/install-qt-action`), builds `handuphase.exe` and
+  `hp_ui_tests.exe` with `HP_BUILD_UI=ON` (MSVC release), runs the UI tests (ctest label `ui`) on
+  the offscreen platform, checks the imports of both executables against the UI allow-list
+  (`check_osfree.py --ui-binary`: run-time and platform libraries plus the allowed Qt modules) and
+  checks their hardening flags.
 - **fuzz-scan** (windows-2025): a clang-cl build with `HP_BUILD_FUZZERS=ON` and two minutes of
   libFuzzer on each of the scanner-protocol and scan-cache decoders, starting from their seeds.
 - **linux** (ubuntu-24.04): GCC release, Clang with AddressSanitizer and
@@ -34,7 +40,8 @@ Rules for every workflow. `tools/ci/check_action_pins.py` enforces the commit pi
 and of `secrets.` references, and the `run:` expression rule; the rest is checked in review:
 
 - Every `uses:` reference is pinned to a full 40-character commit hash, with the release tag as a
-  comment. Only `actions/checkout` is used; tools come from the runner image or apt.
+  comment. Only `actions/checkout` and, in the UI job, `jurplel/install-qt-action` (which installs
+  Qt with aqtinstall) are used; other tools come from the runner image or apt.
 - Top-level `permissions: contents: read`, widened per job only where needed.
 - No `pull_request_target`, no secrets, and `persist-credentials: false` on every checkout.
 - No `${{ }}` expressions inside `run:` scripts: values reach scripts through `env:`, so that
@@ -46,5 +53,5 @@ and of `secrets.` references, and the `run:` expression rule; the rest is checke
 and still checks for personal paths.
 
 To update a pin, resolve the tag read-only, for example
-`gh api repos/actions/checkout/git/ref/tags/<tag>`; if the result is an annotated tag
+`gh api repos/actions/checkout/git/ref/tags/<tag>` (or `repos/jurplel/install-qt-action/...`); if the result is an annotated tag
 (`"type": "tag"`), dereference it with `gh api repos/actions/checkout/git/tags/<sha>`.

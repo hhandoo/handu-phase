@@ -535,6 +535,24 @@ class CheckOsFreeBinaryTest(TempRepoCase):
                 self.assertExit(result, 1)
                 self.assertIn(f"'{dll}', which is not on the PE platform allow-list", result.stdout)
 
+    def test_ui_binary_may_import_allowed_qt_modules(self) -> None:
+        self.assertExit(self.run_kind("--ui-binary", "KERNEL32.dll", "bcrypt.dll", "Qt6Core.dll",
+                                      "Qt6Guid.dll", "Qt6Widgets.dll", "Qt6Quick.dll", "Qt6Test.dll",
+                                      "MSVCP140.dll"), 0)
+
+    def test_seeded_ui_binary_with_forbidden_qt_module_fails(self) -> None:
+        for dll in ("Qt6Charts.dll", "Qt6Quick3D.dll", "Qt6Network.dll", "Qt6OpenGL.dll",
+                    "Qt6VirtualKeyboard.dll", "Qt6Multimediad.dll", "USER32.dll"):
+            with self.subTest(dll=dll):
+                result = self.run_kind("--ui-binary", "KERNEL32.dll", "Qt6Core.dll", dll)
+                self.assertExit(result, 1)
+                self.assertIn(f"'{dll}', which is not on the PE UI allow-list", result.stdout)
+
+    def test_core_and_platform_binaries_may_not_import_qt(self) -> None:
+        for option in ("--binary", "--platform-binary"):
+            with self.subTest(option=option):
+                self.assertExit(self.run_kind(option, "KERNEL32.dll", "Qt6Core.dll"), 1)
+
     def test_parsers_and_allow_lists(self) -> None:
         sys.path.insert(0, str(CI))
         try:
@@ -579,6 +597,14 @@ class CheckOsFreeBinaryTest(TempRepoCase):
         # The platform list extends the run-time list; it never drops an entry.
         for pattern in osfree.PE_ALLOWED:
             self.assertIn(pattern, osfree.PE_PLATFORM_ALLOWED)
+        # The UI list extends the platform list with the allowed Qt modules only.
+        for pattern in osfree.PE_PLATFORM_ALLOWED:
+            self.assertIn(pattern, osfree.PE_UI_ALLOWED)
+        for name in ("Qt6Core.dll", "Qt6Cored.dll", "qt6quick.dll", "Qt6QuickWidgetsd.dll", "Qt6Svg.dll"):
+            self.assertTrue(allowed(name, osfree.PE_UI_ALLOWED), name)
+        for name in ("Qt6Charts.dll", "Qt6Quick3D.dll", "Qt6Network.dll", "Qt6Cored2.dll", "Qt5Core.dll",
+                     "Qt6Graphs.dll", "Qt6QuickTimeline.dll"):
+            self.assertFalse(allowed(name, osfree.PE_UI_ALLOWED), name)
 
 
 GOOD_DUMPBIN = """\
