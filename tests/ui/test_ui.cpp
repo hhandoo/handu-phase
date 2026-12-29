@@ -19,13 +19,21 @@
 #include "render_list.hpp"
 #include "shell_widgets.hpp"
 #include "timeline_model.hpp"
+#include "update_ui.hpp"
 
 #include "hp/platform/bundle_fs.hpp"
 #include "hp/project/bundle.hpp"
 #include "hp/project/model.hpp"
+#include "hp/update/endpoint.hpp"
+#include "hp/update/state.hpp"
 
 #include <QAccessible>
 #include <QApplication>
+#include <QCheckBox>
+#include <QDesktopServices>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
@@ -39,12 +47,16 @@
 #include <QTest>
 #include <QToolButton>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <string>
 
 using namespace hp::ui;
 
@@ -84,6 +96,83 @@ bool write_file(const QString& path, const QByteArray& bytes) {
     return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
 }
 
+
+/// A probe that answers from memory and counts its requests. It can hold its answer until
+/// released, to test what happens while a check is in flight.
+class FakeProbe final : public hp::update::IUpdateProbe {
+public:
+    explicit FakeProbe(std::string body, bool hold = false) : body_(std::move(body)), hold_(hold) {}
+
+    hp::update::ProbeResult fetch_latest_release() override {
+        calls.fetch_add(1);
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [this] { return !hold_; });
+        }
+        hp::update::ProbeResult r;
+        r.requests = 1;
+        r.http_status = 200;
+        r.body = body_;
+        return r;
+    }
+    void release() {
+        {
+            const std::lock_guard lock(mutex_);
+            hold_ = false;
+        }
+        cv_.notify_all();
+    }
+
+    std::atomic<int> calls{0};
+
+private:
+    std::string body_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool hold_;
+};
+
+/// Hands out one shared FakeProbe (the controller owns what the factory returns, so the factory
+/// returns a forwarding wrapper).
+struct ProbeHandle final : hp::update::IUpdateProbe {
+    explicit ProbeHandle(std::shared_ptr<FakeProbe> p) : probe(std::move(p)) {}
+    hp::update::ProbeResult fetch_latest_release() override { return probe->fetch_latest_release(); }
+    std::shared_ptr<FakeProbe> probe;
+};
+
+std::shared_ptr<UpdateController> make_update(const QString& folder, const std::shared_ptr<FakeProbe>& probe,
+                                              std::int64_t now = 1'767'052'800) {
+    UpdateControllerOptions o;
+    o.settings_folder = folder;
+    o.probe_factory = [probe]() -> std::unique_ptr<hp::update::IUpdateProbe> {
+        return std::make_unique<ProbeHandle>(probe);
+    };
+    o.current = hp::update::Version{0, 1, 0};
+    o.now = [now] { return now; };
+    return std::make_shared<UpdateController>(std::move(o));
+}
+
+std::unique_ptr<MainWindow> make_update_window(std::shared_ptr<UpdateController> update) {
+    MainWindowOptions options;
+    options.run_engine = false;
+    options.update = std::move(update);
+    auto w = std::make_unique<MainWindow>(options);
+    w->setModel(make_demo_model(2, 2.0));
+    return w;
+}
+
+} // namespace
+
+/// Records the addresses the application asks the desktop to open, instead of opening a browser.
+class UrlRecorder final : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+public slots:
+    void handle(const QUrl& url) { urls << url; }
+};
+
+namespace {
 } // namespace
 
 class UiTests final : public QObject {
@@ -117,12 +206,31 @@ private slots:
     void denseViewFillsWindow();
     void frameRecorderKeepsNoSamplesOutsideRecording();
     void measureWritesReport();
+
+    void updateSettingsFile();
+    void updateQuestionIsNeutral();
+    void updateTurnOnRunsOneCheck();
+    void updateCheckNowWhileOff();
+    void updateSwitchOffHidesResult();
+    void aboutBoxNamesPackagedNotices();
+    void cleanupTestCase();
+
+private:
+    UrlRecorder urls_;
 };
 
 void UiTests::initTestCase() {
     QStandardPaths::setTestModeEnabled(true); // never touch the real per-user folders
     install_accessibility();
     QAccessible::setActive(true);
+    // No test may open a browser: every web address goes to the recorder.
+    QDesktopServices::setUrlHandler(QStringLiteral("https"), &urls_, "handle");
+    QDesktopServices::setUrlHandler(QStringLiteral("http"), &urls_, "handle");
+}
+
+void UiTests::cleanupTestCase() {
+    QDesktopServices::unsetUrlHandler(QStringLiteral("https"));
+    QDesktopServices::unsetUrlHandler(QStringLiteral("http"));
 }
 
 void UiTests::renderListTimeline() {
@@ -543,20 +651,21 @@ void UiTests::noticesPlaceholderAndFile() {
     QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("bin")));
     const QString app_dir = dir.filePath(QStringLiteral("bin"));
     const QStringList candidates = notices_candidates(app_dir);
-    QCOMPARE(candidates.size(), 3);
-    QCOMPARE(candidates[0], QDir::cleanPath(dir.filePath(QStringLiteral("share/handuphase/NOTICES.txt"))));
-    QCOMPARE(candidates[2], QStringLiteral(":/handuphase/NOTICES.txt"));
+    QCOMPARE(candidates.size(), 4);
+    QCOMPARE(candidates[0], QDir::cleanPath(dir.filePath(QStringLiteral("bin/NOTICES.txt"))));
+    QCOMPARE(candidates[1], QDir::cleanPath(dir.filePath(QStringLiteral("share/handuphase/NOTICES.txt"))));
+    QCOMPARE(candidates[3], QStringLiteral(":/handuphase/NOTICES.txt"));
 
-    const NoticesText missing = load_notices(candidates.mid(0, 2));
+    const NoticesText missing = load_notices(candidates.mid(0, 3));
     QVERIFY(!missing.found);
     QCOMPARE(missing.text, notices_placeholder());
 
     QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("share/handuphase")));
     const QByteArray text = "Third-party notices\n\xC3\xA9 UTF-8 text\n";
-    QVERIFY(write_file(candidates[0], text));
+    QVERIFY(write_file(candidates[1], text));
     const NoticesText found = load_notices(candidates);
     QVERIFY(found.found);
-    QCOMPARE(found.source, candidates[0]);
+    QCOMPARE(found.source, candidates[1]);
     QCOMPARE(found.text, QString::fromUtf8(text));
 
     LicenceDialog dialog(found);
@@ -707,6 +816,227 @@ void UiTests::measureWritesReport() {
     QCOMPARE(r.value(QStringLiteral("samples_over_capacity")).toInt(-1), 0);
     QVERIFY(!w->denseView()->recorder().recording());
     QVERIFY(!w->engine()->playing()); // the run stops the transport
+}
+
+void UiTests::updateSettingsFile() {
+    QTemporaryDir dir;
+    const AppSettings settings(dir.filePath(QStringLiteral("cfg")));
+    QCOMPARE(settings.loadUpdateChoice(), UpdateChoice::unanswered); // first start
+    QVERIFY(!settings.saveUpdateChoice(UpdateChoice::unanswered));
+    QVERIFY(settings.saveUpdateChoice(UpdateChoice::on));
+    QCOMPARE(settings.loadUpdateChoice(), UpdateChoice::on);
+    QVERIFY(settings.saveUpdateChoice(UpdateChoice::off));
+    QCOMPARE(settings.loadUpdateChoice(), UpdateChoice::off);
+
+    const QList<QByteArray> damaged = {
+        "", "{", "[]", R"({"format":"handuPHASE-settings","version":1})",
+        R"({"format":"handuPHASE-settings","version":2,"updateCheck":"on"})",
+        R"({"format":"other","version":1,"updateCheck":"on"})",
+        R"({"format":"handuPHASE-settings","version":1,"updateCheck":true})",
+        R"({"format":"handuPHASE-settings","version":1,"updateCheck":"on","extra":1})",
+        QByteArray(R"({"format":"handuPHASE-settings","version":1,"updateCheck":"on"})") +
+            QByteArray(AppSettings::kMaxSettingsBytes, ' '),
+    };
+    for (const QByteArray& bytes : damaged) {
+        QVERIFY(write_file(settings.file(), bytes));
+        QCOMPARE(settings.loadUpdateChoice(), UpdateChoice::unanswered);
+    }
+}
+
+void UiTests::updateQuestionIsNeutral() {
+    QTemporaryDir dir;
+    const QString folder = dir.filePath(QStringLiteral("cfg"));
+    auto probe = std::make_shared<FakeProbe>(R"({"tag_name":"v9.0.0"})");
+    auto update = make_update(folder, probe);
+    QCOMPARE(update->choice(), UpdateChoice::unanswered);
+    auto w = make_update_window(update);
+    w->show();
+    QVERIFY(QTest::qWaitForWindowExposed(w.get()));
+    w->startUpdateServices();
+
+    UpdateQuestionDialog* q = w->updateQuestion();
+    QVERIFY(q != nullptr);
+    QTRY_VERIFY(q->isVisible());
+    // Two equal choices, neither one the default or holding the focus.
+    const QList<QPushButton*> buttons = q->findChildren<QPushButton*>();
+    QCOMPARE(buttons.size(), 2);
+    for (QPushButton* b : buttons) {
+        QVERIFY(!b->isDefault());
+        QVERIFY(!b->autoDefault());
+        QVERIFY(!b->hasFocus());
+    }
+    QCOMPARE(q->turnOnButton()->text(), QStringLiteral("Turn on"));
+    QCOMPARE(q->leaveOffButton()->text(), QStringLiteral("Leave off"));
+    QVERIFY(q->findChildren<QCheckBox*>().isEmpty());
+    QCOMPARE(q->message()->focusPolicy(), Qt::StrongFocus);
+    // Nothing is created or sent before an answer.
+    QCOMPARE(update->probesCreated(), 0);
+    QVERIFY(!QFile::exists(QDir(folder).filePath(QStringLiteral("settings.json"))));
+
+    QTest::mouseClick(q->leaveOffButton(), Qt::LeftButton);
+    QTRY_VERIFY(!q->isVisible());
+    QCOMPARE(update->choice(), UpdateChoice::off);
+    QCOMPARE(AppSettings(folder).loadUpdateChoice(), UpdateChoice::off);
+    QTest::qWait(50);
+    QCOMPARE(update->probesCreated(), 0);
+    QCOMPARE(probe->calls.load(), 0);
+    QVERIFY(!update->running());
+    QVERIFY(!QFile::exists(QDir(folder).filePath(QString::fromLatin1(hp::update::kStateFileName.data(),
+                                                                       hp::update::kStateFileName.size()))));
+
+    // The next start does not ask again and makes no request.
+    auto again = make_update(folder, probe);
+    auto w2 = make_update_window(again);
+    w2->startUpdateServices();
+    QVERIFY(w2->updateQuestion() == nullptr);
+    QCOMPARE(again->probesCreated(), 0);
+}
+
+void UiTests::updateTurnOnRunsOneCheck() {
+    QTemporaryDir dir;
+    const QString folder = dir.filePath(QStringLiteral("cfg"));
+    // The response carries other addresses and text; none of it may be shown or opened.
+    auto probe = std::make_shared<FakeProbe>(
+        R"({"tag_name":"v9.1.0","html_url":"https://example.invalid/evil","name":"Click here","body":"<a href='https://example.invalid/'>x</a>"})");
+    auto update = make_update(folder, probe);
+    auto w = make_update_window(update);
+    w->show();
+    QVERIFY(QTest::qWaitForWindowExposed(w.get()));
+    w->startUpdateServices();
+    QTRY_VERIFY(w->updateQuestion()->isVisible());
+    QSignalSpy finished(update.get(), &UpdateController::checkFinished);
+    QTest::mouseClick(w->updateQuestion()->turnOnButton(), Qt::LeftButton);
+    QCOMPARE(update->choice(), UpdateChoice::on);
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(probe->calls.load(), 1);
+    QCOMPARE(update->probesCreated(), 1);
+    QVERIFY(update->lastResult().has_value());
+    QCOMPARE(update->lastResult()->outcome, hp::update::Outcome::newer_available);
+
+    QTRY_VERIFY(w->updateNotice()->isVisible());
+    const QString notice = w->updateNotice()->findChild<QLabel*>(QStringLiteral("updateNoticeText"))->text();
+    QVERIFY(notice.contains(QStringLiteral("v9.1.0")));
+    QVERIFY(!notice.contains(QStringLiteral("example")));
+    QVERIFY(!notice.contains(QStringLiteral("Click")));
+    urls_.urls.clear();
+    QTest::mouseClick(w->viewReleaseButton(), Qt::LeftButton);
+    QCOMPARE(urls_.urls.size(), 1);
+    QCOMPARE(urls_.urls[0].toString(), QStringLiteral("https://github.com/hhandoo/handu-phase/releases/tag/v9.1.0"));
+
+    // Once per start: a second automatic check in this run is refused without a request.
+    QVERIFY(!update->startAutomatic() || (update->waitForIdle(), update->lastResult()->outcome ==
+                                                                    hp::update::Outcome::not_run));
+    update->waitForIdle();
+    QCOMPARE(probe->calls.load(), 1);
+
+    // Once a day: the next start within a day makes no request, a start two days later does.
+    {
+        auto next = make_update(folder, probe, 1'767'052'800 + 3600);
+        QVERIFY(next->startAutomatic());
+        next->waitForIdle();
+        QCOMPARE(next->lastResult()->outcome, hp::update::Outcome::not_run);
+        QCOMPARE(next->lastResult()->decision, hp::update::Decision::too_soon);
+        QCOMPARE(probe->calls.load(), 1);
+    }
+    {
+        auto later = make_update(folder, probe, 1'767'052'800 + 2 * 86'400);
+        QVERIFY(later->startAutomatic());
+        later->waitForIdle();
+        QCOMPARE(probe->calls.load(), 2);
+        QCOMPARE(later->lastResult()->outcome, hp::update::Outcome::newer_available);
+    }
+}
+
+void UiTests::updateCheckNowWhileOff() {
+    QTemporaryDir dir;
+    const QString folder = dir.filePath(QStringLiteral("cfg"));
+    QVERIFY(AppSettings(folder).saveUpdateChoice(UpdateChoice::off));
+    auto probe = std::make_shared<FakeProbe>(R"({"tag_name":"v0.1.0"})");
+    auto update = make_update(folder, probe);
+    auto w = make_update_window(update);
+    w->startUpdateServices();
+    QVERIFY(w->updateQuestion() == nullptr);
+    QVERIFY(!update->startAutomatic());
+    QCOMPARE(update->probesCreated(), 0);
+
+    w->showSettings();
+    SettingsDialog* s = w->settingsDialog();
+    QVERIFY(s != nullptr);
+    QVERIFY(!s->updateSwitch()->isChecked());
+
+    // "Open releases page" opens the fixed address in the browser and sends nothing.
+    urls_.urls.clear();
+    QTest::mouseClick(s->releasesButton(), Qt::LeftButton);
+    QCOMPARE(urls_.urls.size(), 1);
+    QCOMPARE(urls_.urls[0].toString(), QStringLiteral("https://github.com/hhandoo/handu-phase/releases"));
+    QCOMPARE(update->probesCreated(), 0);
+    QCOMPARE(probe->calls.load(), 0);
+
+    // "Check now" sends one request even though automatic checks are off.
+    QSignalSpy finished(update.get(), &UpdateController::checkFinished);
+    QTest::mouseClick(s->checkNowButton(), Qt::LeftButton);
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(finished[0][0].toBool(), true);
+    QCOMPARE(probe->calls.load(), 1);
+    QCOMPARE(update->lastResult()->outcome, hp::update::Outcome::up_to_date);
+    QVERIFY(s->status()->text().contains(QStringLiteral("up to date")));
+    QVERIFY(!s->viewReleaseButton()->isVisible());
+    QVERIFY(!w->updateNotice()->isVisible());
+    QVERIFY(s->checkNowButton()->isEnabled());
+    QCOMPARE(update->choice(), UpdateChoice::off);
+}
+
+void UiTests::updateSwitchOffHidesResult() {
+    QTemporaryDir dir;
+    const QString folder = dir.filePath(QStringLiteral("cfg"));
+    QVERIFY(AppSettings(folder).saveUpdateChoice(UpdateChoice::on));
+    auto probe = std::make_shared<FakeProbe>(R"({"tag_name":"v9.0.0"})", /*hold=*/true);
+    auto update = make_update(folder, probe);
+    auto w = make_update_window(update);
+    w->showSettings();
+    SettingsDialog* s = w->settingsDialog();
+    QVERIFY(s->updateSwitch()->isChecked());
+    QSignalSpy finished(update.get(), &UpdateController::checkFinished);
+    w->startUpdateServices(); // answered before: the automatic check starts
+    QTRY_COMPARE(probe->calls.load(), 1);
+    QVERIFY(update->running());
+
+    // Turning the switch off takes effect at once: stored, and the result in flight is not shown.
+    s->updateSwitch()->setChecked(false);
+    QCOMPARE(update->choice(), UpdateChoice::off);
+    QCOMPARE(AppSettings(folder).loadUpdateChoice(), UpdateChoice::off);
+    probe->release();
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(finished[0][0].toBool(), false);
+    QVERIFY(!w->updateNotice()->isVisible());
+    update->waitForIdle();
+    QVERIFY(!update->startAutomatic());
+    QCOMPARE(probe->calls.load(), 1);
+}
+
+void UiTests::aboutBoxNamesPackagedNotices() {
+    // The curated package puts NOTICES.txt next to the executable; it is the first candidate.
+    QTemporaryDir dir;
+    const QStringList candidates = notices_candidates(dir.path());
+    QCOMPARE(candidates[0], QDir::cleanPath(dir.filePath(QStringLiteral("NOTICES.txt"))));
+    const QByteArray text = "handuPHASE third-party notices\nQt 6 LGPL-3.0\n";
+    QVERIFY(write_file(candidates[0], text));
+    const NoticesText notices = load_notices(candidates);
+    QVERIFY(notices.found);
+    QCOMPARE(notices.source, candidates[0]);
+
+    bool licences_shown = false;
+    QMessageBox* box = make_about_box(nullptr, notices, [&] { licences_shown = true; });
+    QVERIFY(box->text().contains(QDir::toNativeSeparators(candidates[0]).toHtmlEscaped()));
+    QVERIFY(box->text().contains(QStringLiteral("GPL-3.0-or-later")));
+    auto* button = box->findChild<QPushButton*>(QStringLiteral("aboutLicencesButton"));
+    QVERIFY(button != nullptr);
+    button->click();
+    QVERIFY(licences_shown);
+    delete box;
+
+    const NoticesText missing = load_notices({dir.filePath(QStringLiteral("none.txt"))});
+    QVERIFY(about_text(missing).contains(QStringLiteral("was not found")));
 }
 
 QTEST_MAIN(UiTests)

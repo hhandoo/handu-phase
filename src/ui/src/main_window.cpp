@@ -8,11 +8,13 @@
 #include "layout_store.hpp"
 #include "notices.hpp"
 #include "shell_widgets.hpp"
+#include "update_ui.hpp"
 
 #include "hp/platform/bundle_fs.hpp"
 #include "hp/project/bundle.hpp"
 
 #include <QAction>
+#include <QCheckBox>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCoreApplication>
@@ -20,9 +22,11 @@
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QLabel>
 #include <QListView>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QStatusBar>
 #include <QTimer>
@@ -77,6 +81,33 @@ MainWindow::MainWindow(MainWindowOptions options, QWidget* parent)
 
     buildMenus();
     statusBar()->showMessage(tr("No audio device is used: the engine renders to memory only."));
+    if (options_.update) {
+        // Notice only (ADR 0012 item 8): a fixed text with the validated version, and a button
+        // that opens the address the application assembles itself.
+        notice_ = new QWidget(this);
+        notice_->setObjectName(QStringLiteral("updateNotice"));
+        auto* row = new QHBoxLayout(notice_);
+        row->setContentsMargins(0, 0, 0, 0);
+        notice_text_ = new QLabel(notice_);
+        notice_text_->setObjectName(QStringLiteral("updateNoticeText"));
+        notice_text_->setTextFormat(Qt::PlainText);
+        notice_view_ = new QPushButton(tr("View release"), notice_);
+        notice_view_->setObjectName(QStringLiteral("noticeViewReleaseButton"));
+        auto* dismiss = new QPushButton(tr("Dismiss"), notice_);
+        dismiss->setObjectName(QStringLiteral("noticeDismissButton"));
+        row->addWidget(notice_text_);
+        row->addWidget(notice_view_);
+        row->addWidget(dismiss);
+        notice_->hide();
+        statusBar()->addPermanentWidget(notice_);
+        connect(notice_view_, &QPushButton::clicked, this, [this] {
+            if (notice_url_.isValid()) {
+                (void)UpdateController::openInBrowser(notice_url_);
+            }
+        });
+        connect(dismiss, &QPushButton::clicked, notice_, &QWidget::hide);
+        connect(options_.update.get(), &UpdateController::checkFinished, this, &MainWindow::onUpdateFinished);
+    }
     resize(1280, 800);
     default_state_ = saveState(LayoutStore::kDockStateVersion);
 
@@ -88,6 +119,8 @@ MainWindow::MainWindow(MainWindowOptions options, QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    delete settings_; // refers to the update controller, which may go away with options_
+    settings_ = nullptr;
     poll_->stop();
     dense_->setModel(nullptr);
     runner_.reset();
@@ -113,6 +146,10 @@ void MainWindow::buildMenus() {
     QMenu* file = menuBar()->addMenu(tr("&File"));
     QAction* open = file->addAction(tr("&Open project folder..."), this, &MainWindow::openProjectDialog);
     open->setShortcut(QKeySequence::Open);
+    if (options_.update) {
+        QAction* settings = file->addAction(tr("&Settings..."), this, &MainWindow::showSettings);
+        settings->setObjectName(QStringLiteral("settingsAction"));
+    }
     file->addSeparator();
     QAction* quit = file->addAction(tr("&Quit"), this, &QWidget::close);
     quit->setShortcut(QKeySequence::Quit);
@@ -141,6 +178,12 @@ void MainWindow::buildMenus() {
     help->addAction(tr("&About handuPHASE"), this, &MainWindow::showAbout);
     help->addAction(tr("&Licences"), this, &MainWindow::showLicences);
     help->addAction(tr("About &Qt"), qApp, &QApplication::aboutQt);
+    if (options_.update) {
+        help->addSeparator();
+        QAction* releases = help->addAction(tr("Open &releases page"), this,
+                                            [] { (void)UpdateController::openInBrowser(UpdateController::releasesPageUrl()); });
+        releases->setObjectName(QStringLiteral("openReleasesAction"));
+    }
 }
 
 void MainWindow::setModel(TimelineModel model) {
@@ -329,7 +372,64 @@ void MainWindow::resetLayout() {
     }
 }
 
-void MainWindow::showAbout() { show_about(this); }
+void MainWindow::showAbout() {
+    const NoticesText notices = load_notices(notices_candidates(QCoreApplication::applicationDirPath()));
+    make_about_box(this, notices, [this] { showLicences(); })->open();
+}
+
+void MainWindow::showSettings() {
+    if (!options_.update) {
+        return;
+    }
+    if (settings_ == nullptr) {
+        settings_ = new SettingsDialog(*options_.update, this);
+    }
+    settings_->show();
+    settings_->raise();
+    settings_->activateWindow();
+}
+
+void MainWindow::startUpdateServices() {
+    UpdateController* update = options_.update.get();
+    if (update == nullptr) {
+        return;
+    }
+    if (update->choice() != UpdateChoice::unanswered) {
+        (void)update->startAutomatic();
+        return;
+    }
+    if (question_ != nullptr) {
+        return;
+    }
+    question_ = new UpdateQuestionDialog(this);
+    connect(question_, &UpdateQuestionDialog::answered, this, [this](UpdateChoice choice) {
+        QString error;
+        if (!options_.update->setChoice(choice, &error)) {
+            statusBar()->showMessage(tr("The update setting was not saved: %1").arg(error));
+            return;
+        }
+        if (settings_ != nullptr) {
+            settings_->updateSwitch()->setChecked(options_.update->enabled());
+        }
+        (void)options_.update->startAutomatic(); // does nothing for "Leave off"
+    });
+    question_->open();
+}
+
+void MainWindow::onUpdateFinished(bool show) {
+    const auto& r = options_.update->lastResult();
+    if (!show || !r) {
+        return;
+    }
+    if (r->outcome == update::Outcome::newer_available && r->latest) {
+        notice_url_ = UpdateController::releasePageUrl(*r->latest);
+        notice_text_->setText(tr("handuPHASE %1 has been published.")
+                                  .arg(QString::fromStdString(update::format_tag(*r->latest))));
+        notice_->show();
+    } else if (options_.update->lastTrigger() == update::Trigger::manual) {
+        statusBar()->showMessage(UpdateController::describe(*r), 10000);
+    }
+}
 
 void MainWindow::showLicences() {
     auto* dialog = new LicenceDialog(load_notices(notices_candidates(QCoreApplication::applicationDirPath())), this);

@@ -46,11 +46,13 @@ add_library(hp_ui STATIC
     src/shell_widgets.hpp
     src/timeline_model.cpp
     src/timeline_model.hpp
+    src/update_ui.cpp
+    src/update_ui.hpp
     src/win_process.cpp)
 target_include_directories(hp_ui PUBLIC src)
 target_link_libraries(hp_ui PUBLIC
     Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Quick
-    hp::engine hp::peaks hp::render hp::project hp::platform_fs hp::platform_win)
+    hp::engine hp::peaks hp::render hp::project hp::update hp::platform_fs hp::platform_win)
 target_compile_definitions(hp_ui PUBLIC
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII QT_NO_URL_CAST_FROM_STRING
@@ -87,11 +89,17 @@ endfunction()
 
 # The application. Console subsystem entry point (main) with a GUI subsystem, so that Qt's static
 # entry-point library is not needed: no Qt library is linked statically (ADR 0001).
+# Only the application links the WinHTTP update probe (ADR 0012): the UI library and its tests use
+# a probe factory, so hp_ui_tests imports no network library.
 add_executable(handuphase app/main.cpp)
-target_link_libraries(handuphase PRIVATE hp_ui)
+target_link_libraries(handuphase PRIVATE hp_ui hp::update_probe_win)
 target_link_options(handuphase PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
 set_target_properties(handuphase PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${HP_UI_RUNTIME_DIR}"
     FOLDER "ui")
 hp_target_defaults(handuphase)
 hp_ui_deploy_runtime(handuphase)
+
+# The curated package (tools/release/deploy.py) installs the application with the command-line
+# programs; windeployqt then adds the Qt libraries and plug-ins it needs.
+install(TARGETS handuphase RUNTIME DESTINATION "." COMPONENT runtime)

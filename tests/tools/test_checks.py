@@ -548,6 +548,16 @@ class CheckOsFreeBinaryTest(TempRepoCase):
                 self.assertExit(result, 1)
                 self.assertIn(f"'{dll}', which is not on the PE UI allow-list", result.stdout)
 
+    def test_only_ui_binaries_may_import_winhttp(self) -> None:
+        # The update check (ADR 0012) lives in handuphase.exe; nothing else may import WinHTTP.
+        self.assertExit(self.run_kind("--ui-binary", "KERNEL32.dll", "Qt6Core.dll", "WINHTTP.dll"), 0)
+        for option in ("--binary", "--platform-binary"):
+            with self.subTest(option=option):
+                self.assertExit(self.run_kind(option, "KERNEL32.dll", "WINHTTP.dll"), 1)
+        for dll in ("WININET.dll", "WS2_32.dll"):
+            with self.subTest(dll=dll):
+                self.assertExit(self.run_kind("--ui-binary", "KERNEL32.dll", dll), 1)
+
     def test_core_and_platform_binaries_may_not_import_qt(self) -> None:
         for option in ("--binary", "--platform-binary"):
             with self.subTest(option=option):

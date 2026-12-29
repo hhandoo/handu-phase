@@ -3,28 +3,48 @@
 
 // handuphase: the application.
 //
-//   handuphase [--project FOLDER] [--tracks N]
+//   handuphase [--project FOLDER] [--tracks N] [--settings-dir DIR] [--quit-after MS]
 //   handuphase --measure SECONDS --out FILE.json [--window WxH | --fullscreen] [--tracks N]
+//   handuphase --notices-report FILE.json
 //
 // The engine runs without an audio device (it renders to memory), so the application makes no
 // sound. --measure scrolls and zooms the timeline programmatically, writes frame-time statistics
-// and the cold-start time to FILE.json and exits; it does not read or write the saved layout.
+// and the cold-start time to FILE.json and exits; it does not read or write the saved layout or
+// the settings, and it never runs the update check.
+//
+// --settings-dir replaces the per-user settings folder (settings.json, update-state.txt,
+// layout.json), for tests and the release dry run. --quit-after closes the window after MS
+// milliseconds. --notices-report writes which licence notices the About box and the licence page
+// would show (source, size, SHA-256) and exits without opening a window.
+//
+// The update check (ADR 0012) is off until the user turns it on; the first start asks once. It
+// runs on a background thread after start-up; with it off the application opens no connection.
 //
 // Exit status: 0 success, 2 usage error, 3 report not written, 4 no frame presented,
-// 70 the DLL search could not be restricted.
+// 5 notices not found (--notices-report), 70 the DLL search could not be restricted.
 
 #include "accessibility.hpp"
 #include "layout_store.hpp"
 #include "main_window.hpp"
 #include "measure.hpp"
+#include "notices.hpp"
 #include "process_clock.hpp"
 #include "timeline_model.hpp"
+#include "update_ui.hpp"
 
 #include "hp/platform/win/library.hpp"
+#include "hp/platform/win/update_probe.hpp"
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QDockWidget>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QTimer>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QStringList>
@@ -35,7 +55,30 @@
 namespace {
 
 constexpr int kExitUsage = 2;
+constexpr int kExitReport = 3;
+constexpr int kExitNoNotices = 5;
 constexpr int kExitDllSearch = 70;
+
+/// --notices-report: what the About box and the licence page show, as JSON.
+int write_notices_report(const QString& out_file) {
+    const hp::ui::NoticesText notices =
+        hp::ui::load_notices(hp::ui::notices_candidates(QCoreApplication::applicationDirPath()));
+    const QByteArray bytes = notices.text.toUtf8();
+    QJsonObject o;
+    o.insert(QStringLiteral("found"), notices.found);
+    o.insert(QStringLiteral("source"), QDir::toNativeSeparators(notices.source));
+    o.insert(QStringLiteral("bytes"), static_cast<qint64>(bytes.size()));
+    o.insert(QStringLiteral("sha256"),
+             QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()));
+    o.insert(QStringLiteral("aboutNamesSource"),
+             notices.found && hp::ui::about_text(notices).contains(QDir::toNativeSeparators(notices.source).toHtmlEscaped()));
+    QSaveFile f(out_file);
+    const QByteArray json = QJsonDocument(o).toJson();
+    if (!f.open(QIODevice::WriteOnly) || f.write(json) != json.size() || !f.commit()) {
+        return kExitReport;
+    }
+    return notices.found ? 0 : kExitNoNotices;
+}
 
 bool parse_size(const QString& text, int& w, int& h) {
     const QStringList parts = text.split(QLatin1Char('x'));
@@ -93,8 +136,33 @@ int main(int argc, char* argv[]) {
                                         QStringLiteral("Window size in device pixels, for example 1920x1080."),
                                         QStringLiteral("WxH"));
     const QCommandLineOption fullscreen_opt(QStringLiteral("fullscreen"), QStringLiteral("Full-screen window."));
-    parser.addOptions({project_opt, tracks_opt, measure_opt, out_opt, window_opt, fullscreen_opt});
+    const QCommandLineOption settings_opt(QStringLiteral("settings-dir"),
+                                          QStringLiteral("Folder for the settings, the update state and the layout."),
+                                          QStringLiteral("folder"));
+    const QCommandLineOption quit_opt(QStringLiteral("quit-after"),
+                                      QStringLiteral("Close the window after this many milliseconds."),
+                                      QStringLiteral("ms"));
+    const QCommandLineOption notices_opt(QStringLiteral("notices-report"),
+                                         QStringLiteral("Write which licence notices would be shown, then exit."),
+                                         QStringLiteral("file"));
+    parser.addOptions({project_opt, tracks_opt, measure_opt, out_opt, window_opt, fullscreen_opt, settings_opt,
+                       quit_opt, notices_opt});
     parser.process(app);
+
+    if (parser.isSet(notices_opt)) {
+        return write_notices_report(parser.value(notices_opt));
+    }
+    int quit_after = 0;
+    if (parser.isSet(quit_opt)) {
+        bool quit_ok = false;
+        quit_after = parser.value(quit_opt).toInt(&quit_ok);
+        if (!quit_ok || quit_after < 1 || quit_after > 3'600'000) {
+            std::fputs("handuphase: --quit-after must be 1..3600000 milliseconds\n", stderr);
+            return kExitUsage;
+        }
+    }
+    const QString settings_dir =
+        parser.isSet(settings_opt) ? QDir(parser.value(settings_opt)).absolutePath() : hp::ui::AppSettings::defaultFolder();
 
     bool ok = false;
     const int tracks = parser.value(tracks_opt).toInt(&ok);
@@ -120,7 +188,14 @@ int main(int argc, char* argv[]) {
 
     hp::ui::MainWindowOptions options;
     if (!measure) {
-        options.layout = std::make_shared<hp::ui::LayoutStore>(hp::ui::LayoutStore::defaultFile());
+        options.layout = std::make_shared<hp::ui::LayoutStore>(
+            parser.isSet(settings_opt) ? QDir(settings_dir).filePath(QStringLiteral("layout.json"))
+                                       : hp::ui::LayoutStore::defaultFile());
+        hp::ui::UpdateControllerOptions uo;
+        uo.settings_folder = settings_dir;
+        // The only place a network probe is created; it is created when the first check starts.
+        uo.probe_factory = [] { return hp::platform::win::make_update_probe(); };
+        options.update = std::make_shared<hp::ui::UpdateController>(std::move(uo));
     }
     hp::ui::MainWindow window(options);
     if (parser.isSet(project_opt)) {
@@ -162,6 +237,13 @@ int main(int argc, char* argv[]) {
         window.showFullScreen();
     } else {
         window.show();
+    }
+    if (!measure) {
+        // Once start-up has finished (the first event-loop turn after the window is shown).
+        QTimer::singleShot(0, &window, &hp::ui::MainWindow::startUpdateServices);
+    }
+    if (quit_after > 0) {
+        QTimer::singleShot(quit_after, &window, &QWidget::close);
     }
     return app.exec();
 }

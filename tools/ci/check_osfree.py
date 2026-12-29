@@ -130,6 +130,8 @@ QT_UI_MODULES = ("Core", "Gui", "Widgets", "Svg", "Qml", "QmlMeta", "QmlModels",
                  "Quick", "QuickWidgets", "QuickControls2", "QuickTemplates2", "Test")
 PE_UI_ALLOWED = PE_PLATFORM_ALLOWED + [
     re.compile(rf"Qt6{module}d?\.dll", re.IGNORECASE) for module in QT_UI_MODULES
+] + [
+    re.compile(r"winhttp\.dll", re.IGNORECASE),  # the update check of handuphase.exe (ADR 0012)
 ]
 
 ALLOW_LISTS = {

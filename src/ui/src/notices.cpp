@@ -14,6 +14,8 @@
 #include <QVBoxLayout>
 #include <QtGlobal>
 
+#include <utility>
+
 #ifndef HP_VERSION_STRING
 #define HP_VERSION_STRING "0.0.0"
 #endif
@@ -23,6 +25,7 @@ namespace hp::ui {
 QStringList notices_candidates(const QString& app_dir) {
     const QDir dir(app_dir);
     return {
+        QDir::cleanPath(dir.filePath(QStringLiteral("NOTICES.txt"))),
         QDir::cleanPath(dir.filePath(QStringLiteral("../share/handuphase/NOTICES.txt"))),
         QDir::cleanPath(dir.filePath(QStringLiteral("share/handuphase/NOTICES.txt"))),
         QStringLiteral(":/handuphase/NOTICES.txt"),
@@ -69,8 +72,39 @@ QString about_text() {
         .arg(QStringLiteral(HP_VERSION_STRING), QString::fromLatin1(qVersion()));
 }
 
-void show_about(QWidget* parent) {
-    QMessageBox::about(parent, QObject::tr("About handuPHASE"), about_text());
+QString about_text(const NoticesText& notices) {
+    QString source = notices.found ? notices.source.toHtmlEscaped() : QString();
+    if (notices.found && !source.startsWith(QLatin1Char(':'))) {
+        source = QDir::toNativeSeparators(notices.source).toHtmlEscaped();
+    }
+    const QString paragraph =
+        notices.found
+            ? QObject::tr("<p>Third-party licence notices: <code>%1</code> (Help &gt; Licences, or the "
+                          "button below).</p>")
+                  .arg(source)
+            : QObject::tr("<p>The licence notices file (NOTICES.txt) was not found; this build is not a "
+                          "release.</p>");
+    QString text = about_text();
+    return text.replace(QStringLiteral("<p>See Help &gt; Licences for the third-party notices.</p>"), paragraph);
+}
+
+QMessageBox* make_about_box(QWidget* parent, const NoticesText& notices, std::function<void()> show_licences) {
+    auto* box = new QMessageBox(parent);
+    box->setObjectName(QStringLiteral("aboutBox"));
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowTitle(QObject::tr("About handuPHASE"));
+    box->setTextFormat(Qt::RichText);
+    box->setText(about_text(notices));
+    box->setIcon(QMessageBox::NoIcon);
+    QPushButton* licences = box->addButton(QObject::tr("Licences..."), QMessageBox::ActionRole);
+    licences->setObjectName(QStringLiteral("aboutLicencesButton"));
+    box->addButton(QMessageBox::Close);
+    QObject::connect(licences, &QPushButton::clicked, box, [show = std::move(show_licences)] {
+        if (show) {
+            show();
+        }
+    });
+    return box;
 }
 
 LicenceDialog::LicenceDialog(const NoticesText& notices, QWidget* parent) : QWidget(parent, Qt::Dialog) {

@@ -10,13 +10,16 @@
 
 #include <QMainWindow>
 #include <QString>
+#include <QUrl>
 
 #include <memory>
 #include <vector>
 
 class QDockWidget;
+class QLabel;
 class QListView;
 class QHBoxLayout;
+class QPushButton;
 class QTimer;
 
 namespace hp::ui {
@@ -25,14 +28,20 @@ class DenseView;
 class EngineRunner;
 class LayoutStore;
 class MixerStrip;
+class SettingsDialog;
 class TrackListModel;
 class TransportBar;
+class UpdateController;
+class UpdateQuestionDialog;
 
 struct MainWindowOptions {
     /// Where the layout is saved; null disables layout persistence.
     std::shared_ptr<LayoutStore> layout;
     /// Start the engine thread (off in tests that drive the engine by hand).
     bool run_engine = true;
+    /// The update check (ADR 0012); null leaves it out (measure mode and most tests): then there
+    /// is no question, no settings switch and no check.
+    std::shared_ptr<UpdateController> update;
 };
 
 class MainWindow final : public QMainWindow {
@@ -66,12 +75,23 @@ public:
     /// Reads the meters and the playhead once (normally done by a timer).
     void pollEngine();
 
+    /// Called once start-up has finished: asks the first-start question if the update check was
+    /// never answered, otherwise starts the automatic check (which does nothing while it is off).
+    void startUpdateServices();
+    [[nodiscard]] UpdateController* updateController() const noexcept { return options_.update.get(); }
+    [[nodiscard]] UpdateQuestionDialog* updateQuestion() const noexcept { return question_; }
+    [[nodiscard]] SettingsDialog* settingsDialog() const noexcept { return settings_; }
+    /// The notice shown in the status bar when a newer version was found.
+    [[nodiscard]] QWidget* updateNotice() const noexcept { return notice_; }
+    [[nodiscard]] QPushButton* viewReleaseButton() const noexcept { return notice_view_; }
+
 public slots:
     void play();
     void stop();
     void rewind();
     void showAbout();
     void showLicences();
+    void showSettings();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -82,6 +102,7 @@ private:
     void rebuildMixer();
     void applyStripControls();
     void openProjectDialog();
+    void onUpdateFinished(bool show);
 
     MainWindowOptions options_;
     TimelineModel model_;
@@ -98,6 +119,12 @@ private:
     QByteArray default_state_;
     std::vector<float> peak_hold_;
     std::vector<float> rms_hold_;
+    UpdateQuestionDialog* question_ = nullptr;
+    SettingsDialog* settings_ = nullptr;
+    QWidget* notice_ = nullptr;
+    QLabel* notice_text_ = nullptr;
+    QPushButton* notice_view_ = nullptr;
+    QUrl notice_url_;
 };
 
 } // namespace hp::ui
