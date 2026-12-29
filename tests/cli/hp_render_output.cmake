@@ -5,7 +5,8 @@
 #   cmake -DHP_RENDER=<hp-render executable> -DWORK=<scratch folder> -P hp_render_output.cmake
 # A leftover FILE.partial that is a hard link to another file must not be written through with
 # --force (the tool creates a new temporary file instead of truncating the old one); without
-# --force a new output is created, an existing one is refused, and no temporary file is left.
+# --force a new output is created, an existing one is refused, and no temporary file is left. A
+# FILE.partial that --force cannot remove is reported as such.
 
 foreach(var HP_RENDER WORK)
     if(NOT DEFINED ${var})
@@ -73,5 +74,24 @@ file(CREATE_LINK "${victim}" "${out}")
 render(3)
 expect_victim_unchanged("refused output")
 expect_no_partial("refused output")
+
+# 5. --force with a FILE.partial that cannot be removed (here a folder that is not empty): the
+#    error says so, rather than asking for the --force that was given.
+file(REMOVE "${out}")
+file(WRITE "${out}.partial/keep.txt" "${content}")
+execute_process(COMMAND "${HP_RENDER}" --graph silence --frames 10 --quiet --force --out "${out}"
+    RESULT_VARIABLE rc OUTPUT_QUIET ERROR_VARIABLE err)
+if(rc EQUAL 0)
+    message(FATAL_ERROR "--force over an unremovable FILE.partial: succeeded")
+endif()
+if(err MATCHES "use --force")
+    message(FATAL_ERROR "--force over an unremovable FILE.partial: asks for --force: ${err}")
+endif()
+if(NOT err MATCHES "cannot remove the temporary file")
+    message(FATAL_ERROR "--force over an unremovable FILE.partial: unexpected error: ${err}")
+endif()
+if(EXISTS "${out}")
+    message(FATAL_ERROR "--force over an unremovable FILE.partial: an output file was written")
+endif()
 
 file(REMOVE_RECURSE "${WORK}")

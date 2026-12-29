@@ -270,6 +270,10 @@ bool write_file(const std::filesystem::path& path, const std::vector<std::byte>&
     // --force a leftover is removed and a new file created in its place, never written through.
     if (force) {
         std::filesystem::remove(partial, ec);
+        if (ec) {
+            error = "cannot remove the temporary file FILE.partial";
+            return false;
+        }
     }
     bool existed = false;
     std::FILE* file = create_new(partial, existed);
