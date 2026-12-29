@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <set>
 #include <system_error>
 #include <type_traits>
@@ -348,8 +349,13 @@ const ModuleReport* ScanReport::find(const std::string& path) const {
     return nullptr;
 }
 
-std::vector<std::filesystem::path> list_modules(std::span<const std::filesystem::path> roots,
-                                                const ScanOptions& options, bool* truncated) {
+namespace {
+
+/// list_modules(), and also the roots whose listing ran to the end: a root that is missing, is
+/// not a directory or failed part-way says nothing about which modules under it are gone.
+std::vector<std::filesystem::path> list_modules_into(std::span<const std::filesystem::path> roots,
+                                                     const ScanOptions& options, bool& truncated,
+                                                     std::vector<std::filesystem::path>* complete_roots) {
     std::set<std::filesystem::path> found;
     bool cut = false;
     for (const std::filesystem::path& root : roots) {
@@ -378,25 +384,42 @@ std::vector<std::filesystem::path> list_modules(std::span<const std::filesystem:
         if (cut) {
             break;
         }
+        if (!ec && complete_roots != nullptr) {
+            complete_roots->push_back(root);
+        }
     }
+    truncated = cut;
+    return {found.begin(), found.end()};
+}
+
+} // namespace
+
+std::vector<std::filesystem::path> list_modules(std::span<const std::filesystem::path> roots,
+                                                const ScanOptions& options, bool* truncated) {
+    bool cut = false;
+    std::vector<std::filesystem::path> found = list_modules_into(roots, options, cut, nullptr);
     if (truncated != nullptr) {
         *truncated = cut;
     }
-    return {found.begin(), found.end()};
+    return found;
 }
 
 ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cache, IScannerLauncher& launcher,
                     const ScanOptions& options, const std::atomic<bool>* cancel, ScanProgress* progress) {
     const auto start = Clock::now();
     ScanReport report;
-    const std::vector<std::filesystem::path> modules = list_modules(roots, options, &report.truncated);
+    std::vector<std::filesystem::path> listed_roots;
+    const std::vector<std::filesystem::path> modules =
+        list_modules_into(roots, options, report.truncated, &listed_roots);
     if (progress != nullptr) {
         progress->total.store(static_cast<std::uint32_t>(modules.size()), std::memory_order_relaxed);
         progress->done.store(0, std::memory_order_relaxed);
     }
 
     // Drop entries for files that are gone from the scanned roots. When the listing was cut
-    // short nothing is dropped, because absence then proves nothing.
+    // short nothing is dropped, and nothing under a root that could not be listed completely
+    // (missing, for example an unplugged drive, or failing part-way), because absence then
+    // proves nothing.
     std::set<std::string> present;
     for (const std::filesystem::path& module : modules) {
         present.insert(path_to_utf8(module));
@@ -404,7 +427,7 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
     if (!report.truncated) {
         std::vector<std::string> gone;
         for (const auto& [path, entry] : cache.entries()) {
-            if (!present.contains(path) && is_under(path_from_utf8(path), roots)) {
+            if (!present.contains(path) && is_under(path_from_utf8(path), listed_roots)) {
                 gone.push_back(path);
             }
         }
@@ -448,7 +471,10 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             // An earlier scan was stopped (the application ended) while it probed this module.
             entry->state = EntryState::Crashed;
             entry->detail = "an earlier scan stopped while loading this module";
-            if (!options.retry_failed) {
+            // Blame only the file that was being probed: a module replaced since then is new and
+            // is probed below like any changed module.
+            const bool unchanged = entry->fingerprint.size == stat->size && entry->fingerprint.mtime == stat->mtime;
+            if (unchanged && !options.retry_failed) {
                 report.modules.push_back(make_report(key, Outcome::Interrupted, entry));
                 finish_module();
                 continue;
@@ -482,6 +508,11 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             continue;
         }
 
+        // What the cache knew before this probe; put back if the probe does not happen.
+        std::optional<CacheEntry> previous;
+        if (entry != nullptr) {
+            previous = *entry;
+        }
         CacheEntry fresh;
         fresh.path = key;
         fresh.fingerprint = *fingerprint;
@@ -509,15 +540,22 @@ ScanReport run_scan(std::span<const std::filesystem::path> roots, ScanCache& cac
             cache.put(fresh);
             report.modules.push_back(make_report(key, Outcome::Scanned, cache.find(key)));
         } else {
-            // Not probed: forget the InProgress mark so the module is probed next time.
-            cache.erase(key);
+            // Not probed: replace the InProgress mark with what was known before (a failure
+            // record that was being retried, or the entry of an older version of the file, which
+            // no longer matches and is probed next time), or with nothing.
+            if (previous) {
+                cache.put(std::move(*previous));
+            } else {
+                cache.erase(key);
+            }
             if (outcome == Session::Probe::LaunchFailed) {
                 launch_failed = true;
             } else {
                 report.cancelled = true;
             }
             report.modules.push_back(make_report(
-                key, outcome == Session::Probe::LaunchFailed ? Outcome::LaunchFailed : Outcome::Cancelled, nullptr));
+                key, outcome == Session::Probe::LaunchFailed ? Outcome::LaunchFailed : Outcome::Cancelled,
+                cache.find(key)));
         }
         finish_module();
     }
