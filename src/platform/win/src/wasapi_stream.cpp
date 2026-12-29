@@ -8,6 +8,7 @@
 
 #include "hp/audio/sample_format.hpp"
 #include "hp/platform/win/win.hpp"
+#include "hp/rt/callback_gate.hpp"
 #include "hp/rt/fpenv.hpp"
 
 #include <algorithm>
@@ -55,11 +56,15 @@ audio::OpenResult failure(audio::OpenError error, HRESULT hr, const std::string&
 
 // ---- session notifications ----------------------------------------------------------------------
 
+// The audio service calls OnSessionDisconnected on a thread of its own, and nothing documents
+// that UnregisterAudioSessionNotification waits for a call that is already running. A call that
+// has passed the gate keeps detach() (and so the stream's destruction) waiting until it is done.
 class SessionEvents final : public IAudioSessionEvents {
 public:
     explicit SessionEvents(WasapiStream* owner) noexcept : owner_(owner) {}
 
-    void detach() noexcept { owner_.store(nullptr, std::memory_order_release); }
+    /// Not real-time. After it returns, no notification uses the owner any more.
+    void detach() noexcept { gate_.close(); }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -88,8 +93,9 @@ public:
     HRESULT STDMETHODCALLTYPE OnGroupingParamChanged(LPCGUID, LPCGUID) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnStateChanged(AudioSessionState) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnSessionDisconnected(AudioSessionDisconnectReason reason) override {
-        if (WasapiStream* owner = owner_.load(std::memory_order_acquire); owner != nullptr) {
-            owner->post(audio::StreamEventKind::Disconnected, map_reason(reason), S_OK);
+        if (gate_.enter()) {
+            owner_->post(audio::StreamEventKind::Disconnected, map_reason(reason), S_OK);
+            gate_.leave();
         }
         return S_OK;
     }
@@ -97,7 +103,8 @@ public:
 private:
     ~SessionEvents() = default;
     std::atomic<ULONG> refs_{1};
-    std::atomic<WasapiStream*> owner_;
+    WasapiStream* const owner_;
+    rt::CallbackGate gate_;
 };
 
 // ---- stream -------------------------------------------------------------------------------------

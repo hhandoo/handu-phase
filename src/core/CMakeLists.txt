@@ -32,6 +32,7 @@ find_package(Threads REQUIRED)
 
 hp_add_core_library(rt
     SOURCES
+        rt/include/hp/rt/callback_gate.hpp
         rt/include/hp/rt/cpu.hpp
         rt/include/hp/rt/epoch.hpp
         rt/include/hp/rt/fixed_pool.hpp
