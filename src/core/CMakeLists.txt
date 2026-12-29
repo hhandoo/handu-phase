@@ -204,9 +204,31 @@ hp_add_core_library(project
 target_compile_definitions(hp_project PUBLIC JSON_USE_IMPLICIT_CONVERSIONS=0)
 target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
 
+# Update check (ADR 0012): release-tag parsing, the strict latest-release decoder, the
+# once-per-start and once-a-day policy, the two-value local state and the check itself. The
+# network request goes through an IUpdateProbe that only the platform layer implements.
+hp_add_core_library(update
+    SOURCES
+        update/include/hp/update/checker.hpp
+        update/include/hp/update/endpoint.hpp
+        update/include/hp/update/policy.hpp
+        update/include/hp/update/response.hpp
+        update/include/hp/update/state.hpp
+        update/include/hp/update/version.hpp
+        update/src/checker.cpp
+        update/src/endpoint.cpp
+        update/src/policy.cpp
+        update/src/response.cpp
+        update/src/state.cpp
+        update/src/version.cpp
+    DEPENDS
+        hp::project
+        Threads::Threads)
+target_compile_definitions(hp_update PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
+
 # Convenience target that pulls in every core library.
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
 target_link_libraries(hp_core INTERFACE
     hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan hp::audio hp::render
-    hp::project)
+    hp::project hp::update)

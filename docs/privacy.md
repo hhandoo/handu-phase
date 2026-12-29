@@ -10,8 +10,9 @@ on.
 - Crash reports stay on your machine. handuPHASE never uploads them; you decide whether to share
   one, and the report has your home directory and account name removed.
 - Your projects, recordings and settings stay on your machine.
-- With the update check off, handuPHASE makes no network connections. This is tested by
-  monitoring the network traffic of a scripted session on a clean installation.
+- With the update check off, handuPHASE makes no network connections. The release dry run checks
+  that the shipped programs open no socket while they run, and the release process adds a packet
+  capture of a scripted session on a clean installation ([release.md](release.md)).
 
 **Plugins are outside this promise.** Third-party plugins are software written by other people.
 They have the same rights as your user account, handuPHASE does not vet them, and they can open
@@ -52,6 +53,43 @@ number is taken from it. No text, link or other content from the response is sho
 a newer version exists, handuPHASE shows a notice with a button that opens the release page; the
 address of that page is built from the project's fixed repository address and the version number.
 
-**Before release.** The exact request is captured on a test machine and documented here before the
-first release that contains the check. Any change to the default, the frequency, the request or
-the server is a new decision and is described on this page.
+## The exact request
+
+The update check code exists (`src/core/update` for the version and response handling,
+`src/platform/win` for the Windows request); the application that will offer the switch does not
+yet. A test records what the Windows code sends to a server on the same machine
+([release.md](release.md#the-update-check-request-sec-001-a)). It is exactly one request:
+
+```
+GET /repos/hhandoo/handu-phase/releases/latest HTTP/1.1
+Connection: Close
+Accept: application/vnd.github+json
+User-Agent: handuPHASE
+Host: api.github.com
+```
+
+sent over HTTPS (TLS 1.2 or 1.3, with the operating system's normal certificate checks) to
+`api.github.com`, port 443. There is no other header: no language, no compression preference, no
+cookies, no credentials, no referrer, no version and no identifier. The request does not use a
+proxy and does not look for one, so on a network that only allows Internet access through a proxy
+the check fails silently. A redirect is followed only to another address on `api.github.com`
+(at most three); any other redirect, an authentication request or an answer larger than 128 KiB
+ends the check. The check gives up after 10 seconds without a connection and after 30 seconds in
+total, and it runs on its own thread, never in the audio engine, the plugin scanner or the
+renderer.
+
+When Windows checks the server's certificate, it may itself contact the certificate authority to
+fetch a missing intermediate certificate or revocation information. Those connections come from
+the operating system's certificate service, not from handuPHASE, and are documented with the
+first capture.
+
+**Stored state.** A small text file, `update-state.txt`, with at most two values: the time of the
+most recent check (as a number of seconds) and the newest version it reported. It is replaced
+atomically, so an interrupted write leaves the previous file. If it is damaged, it is ignored and
+the next check writes a new one.
+
+**Before release.** The request above is recorded against a local test server. Before the first
+release that contains the check, the real request and the absence of any other traffic are also
+captured on a clean test machine (this needs administrator rights and is listed as blocked in
+[release.md](release.md)). Any change to the default, the frequency, the request or the server is
+a new decision and is described on this page.

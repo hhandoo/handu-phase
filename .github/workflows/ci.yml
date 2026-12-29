@@ -5,7 +5,8 @@
 # verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl) and Linux
 # builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang with
 # ThreadSanitizer), the project-saving kill test, time-boxed libFuzzer runs of the project-format
-# targets (longer on the weekly schedule) and of the scanner decoders (clang-cl). Rules for this
+# targets (longer on the weekly schedule) and of the scanner decoders (clang-cl), and the release
+# mechanics dry run (nothing published). Rules for this
 # file are in .github/workflows/README.md and are enforced by tools/ci/check_action_pins.py.
 
 name: CI
@@ -219,9 +220,49 @@ jobs:
             "out/build/$env:PRESET/src/tools/hp-timing-harness.exe",
             "out/build/$env:PRESET/src/scanner/hp-scanner.exe",
             "out/build/$env:PRESET/tests/hp_plugin_clap_tests.exe",
-            "out/build/$env:PRESET/tests/hp_scanner_win_tests.exe")
+            "out/build/$env:PRESET/tests/hp_scanner_win_tests.exe",
+            "out/build/$env:PRESET/tests/hp_update_probe_tests.exe")
           ./tools/ci/check_hardening.ps1 -Path $bins @extra
           $rc = $LASTEXITCODE; "check_hardening (platform) exit code: $rc"; exit $rc
+
+  # Release mechanics dry run (roadmap M2.6): curated deployment of a release build against the
+  # allow-list, SBOM and notices, hardening of the shipped programs, the update probe's loopback
+  # request test, socket sampling of the shipped programs with the update check off, and the
+  # reproducible source bundle (tools/release/dry_run.py, docs/release.md). Nothing is uploaded,
+  # signed or published; the job keeps no artifacts beyond its log. Qt is not installed on the
+  # runner, so the UI package steps are skipped there.
+  release-dry-run:
+    name: Release dry run (Windows, nothing published)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          ./tools/ci/export_msvc_env.ps1
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      - name: Configure
+        run: |
+          cmake --preset win-msvc-release
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build --preset win-msvc-release
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Dry run
+        run: |
+          python -I tools/release/dry_run.py --build-dir out/build/win-msvc-release --out out/release-dry-run
+          $rc = $LASTEXITCODE; "dry run exit code: $rc"; exit $rc
 
   # Coverage-guided fuzzing of the scanner-protocol and scan-cache decoders (ADR 0013 rule 2),
   # with libFuzzer from the clang-cl toolchain. Every build also replays a fixed mutation run
@@ -333,7 +374,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [document, json, bundle_path]
+        target: [document, json, bundle_path, update_response]
     defaults:
       run:
         shell: bash
@@ -369,6 +410,7 @@ jobs:
           set +e
           case "$TARGET" in
             bundle_path) seeds=tests/fuzz/corpus/bundle_path ;;
+            update_response) seeds=tests/fuzz/corpus/update_response ;;
             *) seeds=tests/fuzz/corpus/document ;;
           esac
           mkdir -p out/fuzz/corpus out/fuzz/crashes

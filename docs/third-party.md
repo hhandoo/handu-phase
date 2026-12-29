@@ -90,6 +90,13 @@ option, denied if every option is GPL-only or commercial-only, and flagged for r
 licence data is missing. Any deployed file that is not on the allowed list fails the check. The
 CMake `find_package(Qt6 COMPONENTS ...)` list is checked against the allowed modules.
 
+The deployment part of this gate exists: `tools/release/deploy.py` runs `windeployqt` with the
+options in `tools/release/deploy-allowlist.json`, refuses every file that is not on that list or
+matches a forbidden pattern, and `tools/release/sbom.py` applies the licence rule above to every
+deployed Qt module and plugin using the installation's `sbom/*.cdx.json` files. The release dry run
+exercises both with a small Qt stand-in program while the UI is not in the build
+([release.md](release.md)). The `find_package` check is added together with the UI.
+
 **LGPL duties for releases:** Qt libraries stay replaceable by the user; the LGPL and GPL texts and
 a Qt notice ship with the application and appear in the About box; the exact Qt sources used for
 a release are published next to it.

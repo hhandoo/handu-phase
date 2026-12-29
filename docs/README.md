@@ -11,5 +11,6 @@ Project documentation lives here. It is being written as the foundations are bui
 - [third-party.md](third-party.md): third-party dependencies, pins, licences and the Qt module
   policy.
 - [privacy.md](privacy.md): the offline promise and the optional update check.
+- [release.md](release.md): release mechanics, the release checks and the dry run.
 
 User documentation will follow once there is an application to use.
