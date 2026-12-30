@@ -55,13 +55,16 @@ do not have to be retrofitted.
 10. **Supply chain and release.** Dependencies are pinned by full commit hash. Each release has a
     software bill of materials checked against the dependency list, and a written patch policy.
     CI actions are pinned to full commit hashes with read-only default permissions. Releases are
-    built only in CI, never on a workstation or on the self-hosted test machine, and are published
-    with checksums and provenance attestation. Two-factor authentication, branch and tag
+    built only in CI, never on a workstation or on the reference machine (ADR 0009 item 11), and
+    are published with checksums and provenance attestation. Two-factor authentication, branch and tag
     protection and private vulnerability reporting are in place before contributions are
     accepted.
-11. **Code signing.** Who signs the binaries is settled before any binary is published; until
-    that is done, every release says that it is unsigned. No signature or hash check may prevent a user from replacing a
-    Qt library (ADR 0001).
+11. **Code signing.** Releases ship unsigned, with SHA-256 checksums, until a signing service is
+    chosen (D-65); every unsigned release says that it is unsigned. No signature or hash check may
+    prevent a user from replacing a Qt library (ADR 0001); the signed-swap test
+    ([release.md](../release.md#signed-swap-test)) checks this with a local, throwaway,
+    self-signed test certificate in the current user's store, which the test creates and deletes
+    and which is never used for a release or published.
 12. **Update check** as described in ADR 0012.
 13. **Local control interfaces** (remote control, scripting, network sync) are off by default
     and, if offered, use owner-only local channels rather than open network ports.
@@ -71,5 +74,11 @@ do not have to be retrofitted.
 - The first milestones carry extra work (a file-system layer, bounded decoders, CI checks) in
   exchange for not retrofitting defences against the most likely attacks.
 - Rules 1 and 9 get Linux and macOS equivalents when those ports start.
-- Revisit if a test shows that a rule is not sufficient, or if a portable (unpacked) distribution
-  format is wanted.
+- Revisit if a test shows that a rule is not sufficient, if a portable (unpacked) distribution
+  format is wanted, or when a signing service is chosen.
+
+## Revision
+
+- 2026-12-30: item 11 records decision D-65: releases are unsigned with SHA-256 checksums until a
+  signing service is chosen, and a throwaway self-signed test certificate is approved only for
+  the signed-swap test.
