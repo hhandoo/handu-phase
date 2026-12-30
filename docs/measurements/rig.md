@@ -24,21 +24,29 @@ evidence.
 Each check is made before a measurement session, and its state is written down with the
 results. `tools/sessions/rig-check.ps1` records the state: it needs no administrator rights,
 changes no setting, prints what it found and writes the same record as `rig.txt` in the
-session's output folder. A check it cannot read is reported as unknown, not as met.
+session's output folder. A check it cannot read is reported as unknown, not as met, and makes
+the record say `prepared: no`, unless the owner confirms that check's state by hand when the
+script asks; the record then says so. The session scripts in `tools/sessions` run rig-check
+first and also record the power plan in effect during their runs; a session counts as prepared
+only when `rig.txt` says `prepared: yes` and High performance was active during the runs.
 
 | Check | Required state | What is recorded and how |
 |---|---|---|
-| Power plan | High performance | the active power scheme (name and GUID), read from the power configuration; the owner switches the plan and restores it afterwards |
+| Power plan | High performance | the active power scheme (name and GUID), read from the power configuration. The session scripts switch to High performance for their runs and restore exactly the plan that was active (they change nothing when High performance is already active), and record the plan at the start and the end of the runs |
 | Power source | on AC | whether the machine runs on AC power, read from the system power status |
 | Quiet machine | no builds, no other heavy applications | the processes using the most processor time and memory at the start, the processor load over a short sample, and a free-text note from the owner of anything else running |
-| Wi-Fi and Bluetooth | off | the state of the wireless and Bluetooth adapters as Windows reports them; the owner turns them off by hand, the script only reads the state |
+| Wi-Fi and Bluetooth | off | the radio state as Windows reports it, and the wireless and Bluetooth adapters; the owner turns them off by hand, the script only reads the state, and asks the owner to confirm it by hand when the radio state cannot be read |
 | Antivirus real-time protection | recorded (either state) | whether real-time protection is on or off, as far as it can be read without elevation; otherwise unknown with a note from the owner |
-| Device rate | 48 kHz | the shared-mode format of the USB audio interface (rate, channels, period), read from the device's properties |
+| Device rate | 48 kHz | the rate and period of the shared-mode stream that `hp-timing-harness` opens on the output device in a 2 s probe (digital silence); the timing session probes the device it measures. UI sessions, which use no audio device, record "not probed" |
 | Performance trace | available when the session is elevated | whether the prompt is elevated and the Windows performance recorder (`wpr`) is present; only an elevated session can record an ETW trace, so an unelevated run records "no trace" |
 | Trusted branch | trusted branches only | the commit, the branch and whether the working tree is clean; pull requests from forks are never built or run on the machine |
 | Machine identity | for comparison between sessions | Windows build, processor, logical processor count, memory, display resolution and scale, and the time of the record |
 
-The record contains no account names or home folders.
+The record contains no account names or home folders, and names no product: the processor by
+its model number, the audio device by its rate and period, antivirus products and Bluetooth
+adapters by number. It does list process names as Windows reports them. The programs' own logs
+(`*.log`) next to it can contain the audio device's name and the output folder's path; they are
+kept with the results but are not published.
 
 ## Sessions
 
@@ -46,22 +54,28 @@ The project owner runs these sessions on the prepared machine. Tools never set
 `HP_ALLOW_EXCLUSIVE_TEST` or elevate a prompt themselves; the owner does both before starting
 the session that needs them. The device receives digital silence only.
 
-- **Live-edit timing, shared mode:** the runs of [m2.1-timing.md](m2.1-timing.md) at the device's
-  480-frame shared-mode period.
-- **Live-edit timing, exclusive mode, 256 frames:** the owner sets `HP_ALLOW_EXCLUSIVE_TEST=1`
-  and runs `hp-timing-harness --mode exclusive --period 256`. Exclusive mode stops all other audio
-  on the device while it runs.
-- **Elevated trace session:** the same runs from an elevated prompt with a WPR trace recorded,
-  with `--events FILE`, so that every late start or deadline miss can be matched with the trace.
-- **UI frame times:** the runs of [m2.5-ui.md](m2.5-ui.md), repeated on the prepared machine.
-  Scales other than 175 % come from `QT_SCALE_FACTOR` for that run only.
-- **Cold start:** after a reboot, with the High performance plan, the application's first frame
-  must come less than 1.5 s after process creation; three runs.
-- **Device recovery (guided):** recovery of the device manager when another application takes
-  the device in exclusive mode, when the USB audio interface is unplugged and plugged back in,
-  when the default device changes and when the device rate changes.
-- **Screen readers (guided):** Narrator and NVDA announce the track names, the arm, mute and
-  solo states and the fader values.
+Each session has a guided script in [tools/sessions](../../tools/sessions/README.md):
+
+- **Live-edit timing, shared mode** (`timing-session.ps1`): the runs of
+  [m2.1-timing.md](m2.1-timing.md) at the device's 480-frame shared-mode period.
+- **Live-edit timing, exclusive mode, 256 frames** (`timing-session.ps1`, with
+  `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner before starting it): after the shared-mode runs,
+  `hp-timing-harness --mode exclusive --period 256`. Exclusive mode stops all other audio on the
+  device while it runs.
+- **Elevated trace session** (`timing-session.ps1` started from an elevated prompt): the same
+  runs with a WPR trace recorded per run and `--events FILE`, so that every late start or
+  deadline miss can be matched with the trace.
+- **UI frame times** (`ui-frame-session.ps1`): the runs of [m2.5-ui.md](m2.5-ui.md), repeated on
+  the prepared machine. Scales other than 175 % come from `QT_SCALE_FACTOR` for that run only.
+- **Cold start** (`cold-start-session.ps1`, once after each of three reboots): with the High
+  performance plan, the application's first frame must come less than 1.5 s after process
+  creation in every run.
+- **Device recovery, guided** (`device-recovery-session.ps1`): recovery of the device manager
+  when another application takes the device in exclusive mode, when the USB audio interface is
+  unplugged and plugged back in, when the default device changes and when the device rate
+  changes.
+- **Screen readers, guided** (`screen-reader-session.ps1`): Narrator and NVDA announce the track
+  names, the arm, mute and solo states and the fader values.
 
 ## Known limits
 

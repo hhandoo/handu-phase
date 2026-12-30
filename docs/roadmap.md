@@ -18,44 +18,106 @@ with the core libraries also built and tested on Linux. Nothing in M2 is a relea
 | **M2.5 UI shell** | Widgets shell with docking, one dense view (timeline peaks and meters) on the Qt Quick scene graph, accessibility tree for transport, track list and mixer, layout persistence | Frame-time goals are met on the reference machine at several display scales, or the fallback drawing path is started with recorded evidence |
 | **M2.6 Release mechanics (dry run)** | Curated deployment, notices generated from the dependency list, source bundle, licence page and About box, the update check behind its off default, a network test of a clean installation | All release checks pass on a local dry run; with the update check off, no connections are made; nothing is published |
 
+### Reference machine and owner's sessions
+
+On 2026-12-30 the project owner decided that their development desktop is the reference machine
+for audio timing and devices (RIG-A) and for UI frame times (RIG-B), once it is prepared to the
+written checklist in [measurements/rig.md](measurements/rig.md) (ADR 0009 item 11). A run counts
+as gate evidence only when its preparation record (`rig.txt`, written by
+`tools/sessions/rig-check.ps1`) says `prepared: yes` and the High performance plan was active
+during the runs. **No run has been made on the prepared machine yet**, so no gate below passes.
+The machine's accepted limits (no loopback cable, no MIDI test devices, no integrated GPU, no
+mixed-DPI monitors, no onboard audio device, Windows build 26300 outside the planned 24H2/25H2
+window) leave the criteria that need that hardware BLOCKED.
+
+The sessions are run by the owner with the guided scripts in
+[tools/sessions](../tools/sessions/README.md). No script sets `HP_ALLOW_EXCLUSIVE_TEST` or
+elevates a prompt; the owner does both for the sessions that need them. The device receives
+digital silence only.
+
+### M2.1 status
+
+**DONE:**
+
+- The reference machine is named and its preparation checklist is written
+  ([measurements/rig.md](measurements/rig.md)); `rig-check.ps1` records the checklist (read
+  only) and reports a check it cannot read as not met unless the owner confirms it by hand.
+- The tools: `hp-timing-harness` with live-edit timing runs, `--events FILE` (every late start
+  and deadline miss with its time, for matching with a trace) and the `--device-session` mode for
+  the recovery session; the guided session scripts for every session below.
+- Substitute runs on the same machine before it was prepared, at 480 frames in shared mode,
+  recorded in [measurements/m2.1-timing.md](measurements/m2.1-timing.md). They led to the engine
+  changes described under M2.2 and are **not** evidence.
+
+**WAITS FOR THE OWNER'S SESSION:**
+
+- Live-edit timing in shared mode at the device's 480-frame period: `timing-session.ps1`.
+- Live-edit timing in exclusive mode at 256 frames: `timing-session.ps1`, with
+  `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner before starting it.
+- The same runs with a WPR trace per run: `timing-session.ps1` started from an elevated prompt.
+- Device recovery (takeover by an exclusive-mode stream, unplug and replug, default-device
+  change, rate change): `device-recovery-session.ps1`.
+- Cold start, UI frame times and screen readers: see M2.5.
+- Updating the decision records where these results require it.
+
+**BLOCKED:**
+
+- Round-trip (loopback) latency, and latency calibration against a measured loop: no loopback
+  cable.
+- MIDI input timing and jitter: no MIDI test devices.
+- Timing and recovery on an onboard audio device: the machine has none; only the USB audio
+  interface is measured.
+- Results on Windows 11 24H2 or 25H2: the machine runs build 26300; its results are labelled
+  with that build.
+
 ### M2.2 status
 
-The engine additions, the WASAPI back end, the device manager, `hp-render` and the tests are in
-place. The render hashes are checked by the unit tests and by `hp-render --expect-hash` in CI;
-the device manager's recovery paths are tested against a scripted back end. Not yet done: the
-timing goal for live graph edits needs the reference machine. `hp-timing-harness` is written
-for it but **has not yet been run there**, and results from any other machine (including its
-`--simulate` mode) are not evidence. The guided recovery session with real devices is also
-still open. The helper wake-up fix (a block wakes only the helpers its plan can use, chains
-render without the pool, and the default helper count is sized to the performance cores,
-leaving out efficiency cores and second hardware threads; helpers are not pinned to cores)
-came from the M2.1 timing run, which traced missed deadlines to pre-empted helpers when every
-helper was woken for every block. The fix lowers the
-chance of a stall but does not remove it: a pre-empted helper holding a node still holds up the
-block, and a plan as wide as the helper count still wakes every helper. Each chosen helper that
-has parked costs the audio thread one wake-up call, so when the helpers' spin window is shorter
-than the callback period a block makes up to one call per chosen helper. A 10-minute device run
-with that fix still failed (2 late starts, 5 deadline misses; about nine in ten woken helpers
-arrived after the block was done, because the test graph's blocks cost well under 0.5 ms of
-their 10 ms). Parallel rendering is therefore now gated on measured block cost: a block below
-the larger of 25 % of its budget and 0.5 ms renders on the audio thread without waking any
-helper, and an expensive block asks for helpers in proportion to its cost (ADR 0007).
-A block whose own cost reaches its budget makes the next block a one-off parallel probe, so a
-step above the budget costs one late block instead of two. `hp-timing-harness` prints the gate
-counters; `--node-cost-us N` makes the test graph heavier so that the parallel path is
-exercised on the device, and `--insert-cost-us N` makes only the edited insert node heavier, so
-that the cost changes with every edit. Short device runs (60 s each, on a development machine,
-not the reference machine, so not evidence) with the gate: the plain graph ran every block on
-the audio thread with no xruns; a 32 x 400 us graph (about 12.8 ms of node work per 10 ms
-block, which one thread cannot finish in time) rendered every block in parallel with no
-deadline misses in two runs, one of which had 4 late starts while the helpers kept the machine
-busy; and a 3 ms insert node switched the gate 20 times over 20 edits with no xruns. Ten-minute
-device runs with the gate then passed with no xruns, with the default and with 19 helpers on the
-plain graph and with a heavier graph rendered in parallel; before the fixes the same run had
-19 to 35 deadline misses. These runs are recorded in
-[measurements/m2.1-timing.md](measurements/m2.1-timing.md) as a RIG-A substitute at a 480-frame
-period; they are not evidence, and the gate stays open until the runs are made on the reference
-machine at 256 frames.
+**DONE (code):** the engine additions, the WASAPI back end, the device manager, `hp-render` and
+the tests. The render hashes are checked by the unit tests and by `hp-render --expect-hash` in
+CI; the device manager's recovery paths are tested against a scripted back end.
+
+Two engine changes came from the substitute timing runs, which traced missed deadlines to
+pre-empted helpers when every helper was woken for every block:
+
+- Helper wake-ups: a block wakes only the helpers its plan can use, chains render without the
+  pool, and the default helper count is sized to the performance cores, leaving out efficiency
+  cores and second hardware threads; helpers are not pinned to cores. This lowers the chance of a
+  stall but does not remove it: a pre-empted helper holding a node still holds up the block, a
+  plan as wide as the helper count still wakes every helper, and each chosen helper that has
+  parked costs the audio thread one wake-up call. A 10-minute device run with that fix alone
+  still failed (2 late starts, 5 deadline misses; about nine in ten woken helpers arrived after
+  the block was done, because the test graph's blocks cost well under 0.5 ms of their 10 ms).
+- A cost gate (ADR 0007): a block below the larger of 25 % of its budget and 0.5 ms renders on
+  the audio thread without waking any helper, and an expensive block asks for helpers in
+  proportion to its cost. A block whose own cost reaches its budget makes the next block a
+  one-off parallel probe, so a step above the budget costs one late block instead of two.
+  `hp-timing-harness` prints the gate counters; `--node-cost-us N` makes the test graph heavier
+  so that the parallel path is exercised on the device, and `--insert-cost-us N` makes only the
+  edited insert node heavier, so that the cost changes with every edit.
+
+With both changes, the substitute runs at 480 frames (in
+[measurements/m2.1-timing.md](measurements/m2.1-timing.md)) passed: short runs had no xruns on
+the plain graph, no deadline misses on a 32 x 400 us graph that one thread cannot finish in time
+(one of two runs had 4 late starts), and no xruns while a 3 ms insert node switched the gate
+20 times; ten-minute runs passed with no xruns with the default and with 19 helpers on the plain
+graph and with a heavier graph rendered in parallel, where the same run had 19 to 35 deadline
+misses before the fixes. These runs were not made on the prepared machine and are **not**
+evidence.
+
+**WAITS FOR THE OWNER'S SESSION:**
+
+- The gate "live graph edits run without dropouts on the reference machine": the shared-mode
+  480-frame and exclusive-mode 256-frame runs of `timing-session.ps1` on the prepared machine
+  (exclusive mode with `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner), and the elevated run with
+  WPR traces to attribute any remaining event.
+- The gate "recovery from device changes works in a guided session":
+  `device-recovery-session.ps1` with the USB audio interface (takeover, unplug and replug,
+  default-device change, rate change). The default-device step needs a second output device.
+
+**BLOCKED:**
+
+- Latency calibration against a measured loop: no loopback cable.
+- Recovery on an onboard audio device: the machine has none.
 
 ### M2.5 status
 
@@ -65,20 +127,30 @@ folder read-only and runs the engine without an audio device. The dense view (ti
 the peak cache, and level meters fed through lock-free rings) is drawn on the Qt Quick scene
 graph. Accessibility names, roles and values, layout persistence and the measure mode are in
 place and tested on the offscreen platform. Frame-time runs at three display scales and three
-cold starts are recorded in [measurements/m2.5-ui.md](measurements/m2.5-ui.md) as a RIG-A
-substitute for RIG-B (one 3840x2160 monitor at 175 %, discrete GPU); they meet the goal there.
-
-**BLOCKED:**
-
-- The frame-time gate itself, until the same runs are made on RIG-B (the reference machine is
-  not available).
-- Screen-reader sessions with Narrator and NVDA, for the project owner; the accessibility tree is
-  checked by the UI tests only.
+starts are recorded in [measurements/m2.5-ui.md](measurements/m2.5-ui.md); they were made on the
+same machine (one 3840x2160 monitor at 175 %, discrete GPU) before it was prepared to the
+checklist, so they are a substitute and not gate evidence, although they meet the goal there.
 
 The CI job `windows-ui` passes on GitHub. It installs Qt with
 `tools/ci/fetch_qt.py`, which downloads only the archives pinned by SHA-256 in
 `tools/ci/qt-6.12.1-msvc2022_64.json` and checks every digest before extracting anything; no
 package index is involved.
+
+**WAITS FOR THE OWNER'S SESSION:**
+
+- The frame-time gate: the six runs of m2.5-ui.md (`QT_SCALE_FACTOR` 1.0, 1.5 and 2.0, window
+  and full screen) on the prepared machine: `ui-frame-session.ps1`.
+- Cold start: the first frame under 1.5 s after process creation, after a reboot, with the High
+  performance plan, in each of three runs: `cold-start-session.ps1`, once after each reboot.
+- Narrator and NVDA announce the track names, the arm, mute and solo states and the fader
+  values: `screen-reader-session.ps1`. Until then the accessibility tree is checked by the UI
+  tests only.
+
+**BLOCKED:**
+
+- Frame times on an integrated GPU or on a switch between GPUs: no integrated GPU.
+- Frame times and layout when a window moves between monitors of different scales: no
+  mixed-DPI monitors. Other uniform scales are covered by `QT_SCALE_FACTOR` on top of 175 %.
 
 ### M2.6 status
 
@@ -100,6 +172,13 @@ package index is involved.
   (`tools/release`, [release.md](release.md)). The application loads Qt plug-ins only from its
   own folder; the plug-in path variables and `-platformpluginpath` are ignored, which the dry run
   checks.
+- Signing (D-65, 2026-12-30): releases ship unsigned, with SHA-256 checksums, until a signing
+  service is chosen. The signed-swap test (`tools/release/signed_swap.ps1`) ran on a UI package
+  from the dry run and passed: with every program and DLL signed by a throwaway self-signed test
+  certificate and `Qt6Core.dll` replaced by an unsigned copy, every program still starts
+  ([measurements/m2.6-signed-swap.md](measurements/m2.6-signed-swap.md)). The certificate is
+  created and deleted by the test, never used for a release and never published. The dry run
+  lists the test as "run separately".
 - The result "no connections with the update check off" comes from sampling the socket tables
   while the application runs on the offscreen platform with the software Qt Quick back end. That
   sampling cannot see sockets that open and close between two samples, or name lookups that the
@@ -111,9 +190,9 @@ package index is involved.
 **BLOCKED:**
 
 - Packet capture of a clean installation, and the capture of the real request to
-  `api.github.com`: they need administrator rights and a network-connected test machine.
-- The signed-swap test: it needs a test signing certificate, and who signs releases is not
-  decided (D-65).
+  `api.github.com`: they need an isolated clean test machine or Windows Sandbox, with
+  administrator rights on it. None has been approved, and the reference machine is not used for
+  it. Until then the gate "with the update check off, no connections are made" stays open.
 
 ## Not in M2
 

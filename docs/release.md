@@ -221,21 +221,29 @@ sign nothing and hold no certificate.
 The test shows that signing a package does not stop a user from replacing a Qt library (ADR 0001,
 ADR 0013 item 11). For this test only, D-65 approves a local, throwaway, self-signed code-signing
 test certificate in the current user's certificate store. It is never used for a release, never
-published and never trusted outside the test, and the test creates and deletes it itself.
+published and never put into a trusted store, and the test creates and deletes it itself.
 
 `tools/release/signed_swap.ps1` runs the test on a deployed package (from the dry run) without
-administrator rights:
+administrator rights or network access:
 
-1. Create the throwaway self-signed code-signing certificate in the current user's store.
-2. Copy the deployed package and sign every program and DLL of the copy with that certificate.
-   The deployed package itself is not changed.
-3. Replace `Qt6Core.dll` in the signed copy with an unsigned copy of the same file.
-4. Start each program of the copy: it must start and run with the replaced library. No signature
+1. Copy the deployed package to a temporary folder next to it; the deployed package itself is not
+   changed. With `-QtDir`, the offscreen platform plug-in is added to the copy so that
+   `handuphase.exe` can run without a display.
+2. Remove leftovers of an interrupted earlier run (certificates with the test subject in any
+   current-user store), then create the throwaway certificate in `Cert:\CurrentUser\My`. Windows
+   also puts a copy without the private key into `Cert:\CurrentUser\CA`. The script checks that
+   it is in no trusted store.
+3. Sign every program and DLL of the copy with that certificate (SHA-256, no time stamp server).
+4. Replace `Qt6Core.dll` in the signed copy with an unsigned copy of the same file.
+5. Start each program of the copy: it must start and run with the replaced library. No signature
    or hash check may stop it.
-5. Remove the certificate from the store, also when an earlier step failed, and write a result
-   file with the outcome of each step and each program.
+6. Remove the certificate from every current-user store that holds it, also when an earlier step
+   failed, check that no certificate with the test subject is left in any current-user store,
+   delete the temporary folder, and write a result file with the outcome of each step and each
+   program.
 
-Result: see docs/measurements/m2.6-signed-swap.md
+The dry run lists the test as SKIP ("run separately"), because it changes the user's certificate
+store. Result: [measurements/m2.6-signed-swap.md](measurements/m2.6-signed-swap.md).
 
 ## What is BLOCKED and why
 

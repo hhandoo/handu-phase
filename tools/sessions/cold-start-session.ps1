@@ -22,6 +22,12 @@
     Because the results accumulate over several boots, -Out defaults to a fixed folder,
     .\cold-start-session, not to a timestamped one. Use the same -Out for all three runs.
 
+    Just before the application is started, the script writes boot<N>.started with this boot's
+    time. A boot that has such a marker never gets another run, even when the first attempt
+    failed or wrote no result: a second start in the same boot would read the files from the
+    cache and would not be a cold start. A run counts as prepared only when rig-check found
+    every check met and the High performance plan was active during the run.
+
 .PARAMETER App
     Path of handuphase.exe.
 .PARAMETER Out
@@ -64,6 +70,11 @@ $uptime = (Get-Date) - $boot
 
 $previous = @()
 if (Test-Path -LiteralPath $resultsFile) { $previous = @(Import-Csv -LiteralPath $resultsFile) }
+# Boots in which the application was already started by this script (boot<N>.started).
+$startedBoots = @{}
+foreach ($m in @(Get-ChildItem -LiteralPath $Out -Filter 'boot*.started' -File -ErrorAction SilentlyContinue)) {
+    $startedBoots[(Get-Content -LiteralPath $m.FullName -TotalCount 1).Trim()] = $m.Name
+}
 
 function Show-Results($rows) {
     if (@($rows).Count -eq 0) { return }
@@ -79,8 +90,8 @@ Write-HpNote "results:     $resultsFile"
 Write-HpNote ("this boot:   {0} (up {1:N0} min)" -f $bootKey, $uptime.TotalMinutes)
 Show-Results $previous
 
-if (@($previous | Where-Object { $_.boot_utc -eq $bootKey }).Count -gt 0) {
-    Write-HpWarn 'this boot already has a run; a second start would read the files from the cache'
+if (@($previous | Where-Object { $_.boot_utc -eq $bootKey }).Count -gt 0 -or $startedBoots.ContainsKey($bootKey)) {
+    Write-HpWarn 'this boot already has a run or an attempt; a second start would read the files from the cache'
     Write-HpNote ("{0} of {1} runs done. Reboot by hand, sign in, then run this script again with the same -Out." -f $previous.Count, $Runs)
     exit 0
 }
@@ -100,29 +111,38 @@ if (-not (Read-HpYesNo 'Has handuphase NOT been started since this boot (nothing
 $restorePlan = $null
 $exitCode = 0
 $runNumber = $previous.Count + 1
+# Attempt numbers keep failed attempts' files apart from later runs.
+$attempt = $startedBoots.Count + 1
 try {
     Write-HpStep 'step 1: rig check (no device probe)'
-    $prepared = Invoke-HpRigCheck -Out (Join-Path $Out "boot$runNumber") -Arguments @{ NoDeviceProbe = $true }
+    $rigPrepared = Invoke-HpRigCheck -Out (Join-Path $Out "boot$attempt") -Arguments @{ NoDeviceProbe = $true }
 
     Write-HpStep 'step 2: power plan'
     if (Confirm-HpStep 'Switch to the High performance plan for the run (restored right after)?') {
         $restorePlan = Enter-HpHighPerformance
     }
-    $planDuringRun = (Get-HpPowerPlan).Name
+    $planDuringRun = Format-HpPowerPlan
+    $highDuringRun = Test-HpHighPerformance
+    if (-not $highDuringRun) {
+        Write-HpWarn "the power plan is $planDuringRun, not High performance; this run would not be evidence"
+    }
 
     Write-HpStep "step 3: cold start, run $runNumber of $Runs"
-    $json = Join-Path $Out "boot$runNumber.json"
+    $json = Join-Path $Out "boot$attempt.json"
     $runArgs = @('--measure', '2', '--out', $json, '--tracks', '64', '--window', '1920x1080')
     Write-HpNote ("command: handuphase {0}" -f ($runArgs -join ' '))
     Write-HpNote 'The window opens for about 3 s and closes by itself. Hands off the mouse and keyboard.'
     if (-not (Confirm-HpStep 'Start the application now?')) {
         throw 'the run was skipped'
     }
-    $r = Invoke-HpProcess -FilePath $exe -Arguments $runArgs -LogFile (Join-Path $Out "boot$runNumber.log") -TimeoutSeconds 120
+    # From here on this boot is used up, whatever the outcome.
+    Set-Content -LiteralPath (Join-Path $Out "boot$attempt.started") -Value $bootKey -Encoding ASCII
+    $r = Invoke-HpProcess -FilePath $exe -Arguments $runArgs -LogFile (Join-Path $Out "boot$attempt.log") -TimeoutSeconds 120
+    $highDuringRun = $highDuringRun -and (Test-HpHighPerformance)
     Exit-HpHighPerformance -Restore $restorePlan
     $restorePlan = $null
     if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $json)) {
-        throw "the application exited with code $($r.ExitCode); see boot$runNumber.log"
+        throw "the application exited with code $($r.ExitCode); see boot$attempt.log (this boot cannot be used again)"
     }
     $j = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
     $first = [double]$j.cold_start.process_to_first_frame_ms
@@ -137,7 +157,8 @@ try {
         goal_ms = $GoalMs
         result = $(if ($first -ge 0 -and $first -lt $GoalMs) { 'PASS' } else { 'FAIL' })
         power_plan = $planDuringRun
-        rig_prepared = $(if ($prepared) { 'yes' } else { 'no' })
+        rig_prepared = $(if ($rigPrepared -and $highDuringRun) { 'yes' } else { 'no' })
+        attempt = $attempt
         commit = (Get-HpCommit)
     }
     $row | Export-Csv -LiteralPath $resultsFile -NoTypeInformation -Encoding UTF8 -Append

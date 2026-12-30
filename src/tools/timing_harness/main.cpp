@@ -77,7 +77,9 @@
 // when none runs) and the running counters recoveries, losses and underruns (summed over the
 // streams opened in turn). The file is flushed after every row, so a crash keeps what was written.
 // Standard input is read on its own thread; the main thread polls the device manager every 20 ms
-// and writes the rows in time order. A notice's time is the manager's (millisecond resolution); a
+// and writes the rows in time order. The underrun count is read from the running stream at each
+// poll, so underruns a stream reports in its last 20 ms before the device manager closes it
+// (after a loss) are not counted. A notice's time is the manager's (millisecond resolution); a
 // state change's is when it was seen. When the session ends it prints a summary. With --simulate
 // the device manager drives the timer-paced simulated device instead of a real one (a smoke test
 // of the session itself). Exclusive mode needs HP_ALLOW_EXCLUSIVE_TEST=1 as for timing runs.
@@ -104,6 +106,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -1180,10 +1183,11 @@ int device_session(const Options& o) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
-    if (input.finished.load(std::memory_order_acquire)) {
-        reader.join();
-    } else {
+    const bool reader_detached = !input.finished.load(std::memory_order_acquire);
+    if (reader_detached) {
         reader.detach();
+    } else {
+        reader.join();
     }
     eng.publish(nullptr);
     (void)eng.collect();
@@ -1196,9 +1200,18 @@ int device_session(const Options& o) {
               << "  ended by: " << (end_reason.empty() ? "write error" : end_reason) << "\n";
     if (write_failed) {
         std::cerr << "cannot write " << o.out << "\n";
-        return 2;
     }
-    return 0;
+    const int status = write_failed ? 2 : 0;
+    if (reader_detached) {
+        // The reader thread may still be inside std::cin. Returning from main() would destroy the
+        // standard streams under it, so end the process without running static destructors. The
+        // CSV file has been flushed row by row; flush the console streams first.
+        out.close();
+        std::cout.flush();
+        std::cerr.flush();
+        std::quick_exit(status);
+    }
+    return status;
 }
 
 } // namespace

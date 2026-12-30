@@ -365,7 +365,9 @@ There is one row per device-manager notice (`kind` is `started`, `lost`, `recove
 manager's state (`state`), per rise of the underrun count (`underrun`) and per marker (`mark`),
 between a `session-start` and a `session-end` row. A notice's time is the device manager's, to the
 millisecond. When the session ends it prints a summary: the rows of each kind, the counters, the
-longest outage and the last state. Exclusive mode needs `HP_ALLOW_EXCLUSIVE_TEST=1`, as for timing
+longest outage and the last state. The underrun count is read from the running stream every
+20 ms, so underruns that a stream reports in its last 20 ms before the device manager closes it
+after a loss are not counted. Exclusive mode needs `HP_ALLOW_EXCLUSIVE_TEST=1`, as for timing
 runs. `--simulate` runs the session on the simulated device, as the smoke test does. Exit codes: 0
 when the session ended on `quit` or the end of the input, 2 for a usage error or a file that
 cannot be written.

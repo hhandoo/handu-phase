@@ -10,14 +10,20 @@ Safety rules shared by every script:
 
 - The audio device receives **digital silence only**.
 - The only system setting a script changes is the **power plan**: it switches to High
-  performance for the runs and restores the previous plan in a `finally` block, before
-  anything else, also when the session fails or is stopped with Ctrl+C. If High performance was
-  already active at the start, Balanced is restored. Wi-Fi, Bluetooth, the device format and the
-  default device are changed by you, by hand, when a step asks for it.
+  performance for the runs and restores exactly the plan that was active, in a `finally` block,
+  before anything else, also when the session fails or is stopped with Ctrl+C. If High
+  performance is already active, or the active plan cannot be read, the script changes nothing.
+  Wi-Fi, Bluetooth, the device format and the default device are changed by you, by hand, when a
+  step asks for it.
 - No script sets `HP_ALLOW_EXCLUSIVE_TEST`. Exclusive-mode steps run only if you set it to `1`
   yourself before starting the script, and are skipped otherwise.
 - No script elevates itself or registers anything to run at sign-in. Traces are recorded only
   when you start the session from an elevated prompt.
+- Summaries and `rig.txt` name no home folder and no product: programs are named relative to the
+  repository (or by file name only), the audio device by its rate and period, antivirus products
+  and Bluetooth adapters by number. `rig.txt` does list process names as Windows reports them.
+  The `*.log` files hold the programs' own output, which can include the audio device's name and
+  the output folder's path; publish the summaries, not the logs.
 
 Run a script with, for example:
 
@@ -43,11 +49,21 @@ processes by memory, displays, whether a WPR trace can be recorded, a free-text 
 `-Harness`, the default render device with the rate and period of its shared-mode stream (a 2 s
 probe that plays digital silence).
 
-Exit code 0 when prepared, 1 with the list of what is not prepared. A fact that cannot be read is
-"unknown": a warning normally, a reason for "not prepared" with `-Strict`. `-PlanSetLater` is
-used by the session scripts, which switch the plan themselves. Every other script runs
-rig-check first, writing it to `rig\rig.txt` in its own output folder, and asks whether to go on
-if the rig is not prepared (the results are then not evidence).
+Exit code 0 when prepared (`prepared: yes`, every check met), 1 with the list of what is not
+prepared. A check that cannot be read is "unknown" and makes the rig not prepared, unless you
+confirm its state by hand when the script asks (Wi-Fi or Bluetooth radio, power source,
+antivirus state); `rig.txt` then says "confirmed by hand" or "recorded by hand". With `-Yes`
+nothing is confirmed by hand, so a dry run with `-Yes` is never "prepared". `-Device ID` probes
+that device instead of the default one; `-NoDeviceProbe` is for sessions that use no audio
+device. `-PlanSetLater` is used by the session scripts, which switch the plan themselves and
+check it during their runs.
+
+The timing, UI frame-time, cold-start and device-recovery scripts run rig-check first, writing
+it to `rig\rig.txt` in their own output folder (`bootN\rig\rig.txt` for cold start), and ask
+whether to go on if the rig is not prepared (the results are then not evidence). The timing, UI
+and cold-start sessions also record the power plan in effect during their runs, and count as
+prepared only when rig-check was met **and** High performance was active during the runs. The
+screen-reader session does not run rig-check: it measures no timing.
 
 ## timing-session.ps1
 
@@ -61,8 +77,10 @@ Rig check, High performance, then shared mode: `-Runs` runs of `-Minutes` minute
 `-Runs` times. When the prompt is elevated, each run is wrapped in
 `wpr -start CPU -start Audio -filemode` and `wpr -stop FILE.etl`, if the output drive has 30 GB
 free (`-NoTrace` skips the traces). The plan is restored at the end. Per run: `MODE-runN.log`,
-`MODE-runN-events.csv` and its `.summary.csv` sidecar, and the trace if any; `summary.txt` has one
-line per run with PASS or FAIL and the harness counters. `-Simulate` passes `--simulate` (no
+`MODE-runN-events.csv` and its `.summary.csv` sidecar, and the trace if any; `summary.txt` has the
+power plan during the runs, whether the session counts as prepared, and one line per run with
+PASS or FAIL and the harness counters. `-Device ID` passes `--device` to every run and to the
+rig-check probe. `-Simulate` passes `--simulate` (no
 device, never evidence; the exclusive step is skipped) to test the script itself.
 
 ## ui-frame-session.ps1
@@ -74,8 +92,8 @@ ui-frame-session.ps1 -App PATH\handuphase.exe
 Rig check, High performance, then the six runs of
 [m2.5-ui.md](../../docs/measurements/m2.5-ui.md): `QT_SCALE_FACTOR` 1.0, 1.5 and 2.0, each with
 `--window 1920x1080` and `--fullscreen`, `--measure 20 --tracks 64`. Writes the JSON reports,
-`summary.md` (the table of m2.5-ui.md) and `summary.csv`. Hands off the mouse and keyboard
-during a run.
+`summary.md` (the table of m2.5-ui.md, with the power plan during the runs and whether the
+session counts as prepared) and `summary.csv`. Hands off the mouse and keyboard during a run.
 
 ## cold-start-session.ps1
 
@@ -87,9 +105,11 @@ One run per boot, three boots. Run it as the first thing after signing in; it ch
 boot has no run yet and asks whether the application has been started since the boot, then
 measures `handuphase --measure 2 --out FILE.json --tracks 64 --window 1920x1080` with the High
 performance plan and appends `cold_start.process_to_first_frame_ms` to
-`cold-start-results.csv`. The goal is under 1.5 s (`-GoalMs`). It says how many runs remain;
-reboot by hand and run it again with the same `-Out` (the default is the fixed folder
-`.\cold-start-session`, so that the runs accumulate).
+`cold-start-results.csv`, with the power plan during the run. The goal is under 1.5 s
+(`-GoalMs`). Just before it starts the application it writes `bootN.started` with the boot
+time, so a boot whose attempt failed cannot be used again for a warm second start. It says how
+many runs remain; reboot by hand and run it again with the same `-Out` (the default is the
+fixed folder `.\cold-start-session`, so that the runs accumulate).
 
 ## screen-reader-session.ps1
 
@@ -117,11 +137,11 @@ Drives the device-session mode of the harness:
 hp-timing-harness --device-session --out FILE.csv
 ```
 
-It plays digital silence through the device manager and appends one CSV row per device-manager
-event (`utc_iso8601`, `qpc_ticks`, `kind`, `detail`, `stream_state`, the stream's rate and period
-and the running loss, recovery and underrun counters; see docs/building.md) until it reads the
-line `quit` on its
-standard input; a line `mark TEXT` writes a marker row. The script marks the start and end of
+It plays digital silence through the device manager and writes a new CSV file with one row per
+device-manager event (`utc_iso8601`, `qpc_ticks`, `kind`, `detail`, `stream_state`, the stream's
+`rate` and `period` and the running `recoveries`, `losses` and `underruns`; see
+[docs/building.md](../../docs/building.md)) until it reads the line `quit` on its standard
+input; a line `mark TEXT` writes a marker row. The script marks the start and end of
 every step (`mark unplug 3 start`, `mark unplug 3 end`) and asks you to make the change in
 between: a takeover by an exclusive-mode stream (a second harness in exclusive mode for 10 s if
 `HP_ALLOW_EXCLUSIVE_TEST` is `1`, otherwise any application that takes exclusive mode),
@@ -129,4 +149,9 @@ unplugging and replugging the USB audio interface, changing the default output d
 (alternately away and back; needs a second output device) and changing the device format
 (alternately 44100 Hz and back to 48000 Hz). At the end it sends `quit` and writes
 `summary.txt`: per step, the losses, the recoveries and the steps after which the stream was not
-running again. `-Summarize FILE.csv` only prints that summary for an existing file.
+running again. It also flags, and fails on, a takeover that did not happen (the second,
+exclusive-mode harness could not open the device, for example because "Give exclusive mode
+applications priority" is off in the interface's Advanced properties; both that box and "Allow
+applications to take exclusive control of this device" must be on) and any takeover or unplug
+step with no loss ("no disturbance seen"). `-Summarize FILE.csv` only prints that summary for an
+existing file.

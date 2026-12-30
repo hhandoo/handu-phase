@@ -10,16 +10,22 @@
     (ADR 0001, ADR 0013 item 11). Decision D-65 approves, for this test only, a local, throwaway,
     self-signed code-signing certificate in the current user's store. It is never used for a
     release and never published. This script creates it and removes it again, also when a step
-    fails. No administrator rights and no network access are needed.
+    fails. New-SelfSignedCertificate puts the certificate into Cert:\CurrentUser\My and a copy
+    (without the private key) into Cert:\CurrentUser\CA; the script removes it from every
+    current-user store it is found in, and checks all of them afterwards. No administrator rights
+    and no network access are needed.
 
     Steps:
       1. copy the package to a temporary folder next to it (same drive); the package itself is not
          changed. With -QtDir, the offscreen platform plug-in (platforms/qoffscreen.dll) is added to
          the copy, as in the dry run's test-only copy, so that handuphase.exe can run without a
          display;
-      2. create the certificate in Cert:\CurrentUser\My with New-SelfSignedCertificate
-         -Type CodeSigningCert, subject "CN=handuPHASE signed-swap test (throwaway)", valid for one
-         day, private key not exportable. It is not added to any trusted root store;
+      2. remove leftovers of an interrupted earlier run (certificates with the test subject in any
+         current-user store), then create the certificate in Cert:\CurrentUser\My with
+         New-SelfSignedCertificate -Type CodeSigningCert, subject
+         "CN=handuPHASE signed-swap test (throwaway)", valid for one day, private key not
+         exportable. It is never put into a trusted store (Root, AuthRoot, TrustedPublisher,
+         TrustedPeople), and the script checks that it is in none of them;
       3. sign every .exe and .dll of the copy with signtool (/sha1 <thumbprint> /fd SHA256, no time
          stamp server);
       4. check that every file carries a signature by that certificate (Get-AuthenticodeSignature;
@@ -31,7 +37,9 @@
          must exit with 0; the script also records which Qt6Core.dll the process loaded),
          hp-render.exe --help (exit 0) and hp-scanner.exe without arguments (exit 2, the usage
          error it returns after restricting its DLL search; 3 would mean that restriction failed);
-      7. finally: remove the certificate by thumbprint and delete the temporary folder;
+      7. finally: remove the certificate by thumbprint from every current-user store it is in
+         (My, with its private key, and CA), check that no certificate with the test subject is
+         left in any current-user store, and delete the temporary folder;
       8. write signed-swap-result.json and signed-swap-result.md to -Out.
 
     Exit codes: 0 every step passed, 1 a step failed, 2 usage or configuration error.
@@ -98,6 +106,41 @@ function Get-RelativePath([string] $Base, [string] $Full) {
         return $Full.Substring($b.Length).Replace('\', '/')
     }
     return $Full
+}
+
+function Get-TestCertificate {
+    <# Every certificate with the test subject (or the given thumbprint) in any current-user store. #>
+    param([string] $Subject, [string] $Thumbprint)
+    $found = @()
+    foreach ($store in Get-ChildItem Cert:\CurrentUser) {
+        # Build the path from the store name: a store's own PSPath does not name the location.
+        $items = @()
+        try { $items = @(Get-ChildItem -LiteralPath ('Cert:\CurrentUser\' + $store.Name) -ErrorAction Stop) } catch { continue }
+        foreach ($c in $items) {
+            if (-not ($c -is [System.Security.Cryptography.X509Certificates.X509Certificate2])) { continue }
+            if (($Subject -and $c.Subject -eq $Subject) -or ($Thumbprint -and $c.Thumbprint -eq $Thumbprint)) {
+                $found += [pscustomobject]@{ Store = $store.Name; Thumbprint = $c.Thumbprint; HasPrivateKey = $c.HasPrivateKey }
+            }
+        }
+    }
+    return $found
+}
+
+function Remove-TestCertificate {
+    <# Removes the listed certificates; the private key goes with the copy that holds it. Returns the number removed. #>
+    param([object[]] $Certificates)
+    $removed = 0
+    foreach ($c in $Certificates) {
+        $path = 'Cert:\CurrentUser\{0}\{1}' -f $c.Store, $c.Thumbprint
+        try {
+            if ($c.HasPrivateKey) { Remove-Item -LiteralPath $path -DeleteKey -ErrorAction Stop }
+            else { Remove-Item -LiteralPath $path -ErrorAction Stop }
+            $removed++
+        } catch {
+            Write-Host ("could not remove {0}: {1}" -f $path, $_.Exception.Message)
+        }
+    }
+    return $removed
 }
 
 function Invoke-Program {
@@ -192,7 +235,8 @@ $result = [ordered]@{
     windows           = [System.Environment]::OSVersion.Version.ToString()
     signtool          = (Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $SignTool))) + '/x64/signtool.exe'
     certificate       = [ordered]@{ subject = $CertSubject; thumbprint = ''; not_after = ''; exportable = $false;
-                                    in_trusted_root = $false; removed = $false; leftovers_removed = 0 }
+                                    stores = @(); in_trusted_store = $false; removed = $false;
+                                    leftovers_found = 0; leftovers_removed = 0; left_after = @() }
     steps             = @()
     signed            = @()
     swap              = $null
@@ -228,23 +272,39 @@ try {
     Add-Step 'copy the package to a temporary folder on the same drive' $sameDrive `
         ("{0} files copied{1}" -f (Get-ChildItem -LiteralPath $copy -Recurse -File).Count, $extra)
 
-    # 2. The throwaway certificate. Leftovers of an interrupted earlier run (same subject) go first.
-    $leftovers = @(Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $CertSubject })
-    foreach ($l in $leftovers) { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $l.Thumbprint) -DeleteKey }
-    $result.certificate.leftovers_removed = $leftovers.Count
+    # 2. The throwaway certificate. Leftovers of an interrupted earlier run (same subject, in any
+    #    current-user store) go first.
+    $leftovers = @(Get-TestCertificate -Subject $CertSubject)
+    $result.certificate.leftovers_found = $leftovers.Count
+    $result.certificate.leftovers_removed = Remove-TestCertificate $leftovers
+    $leftoverText = 'none'
+    if ($leftovers.Count -gt 0) {
+        $leftoverText = ('{0} of {1} removed ({2})' -f $result.certificate.leftovers_removed, $leftovers.Count,
+            (($leftovers | ForEach-Object { '{0} in {1}' -f $_.Thumbprint, $_.Store }) -join ', '))
+    }
+    Add-Step 'remove leftovers of earlier runs from every current-user store' `
+        ($result.certificate.leftovers_removed -eq $leftovers.Count) $leftoverText
     $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject `
         -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1) `
         -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256
     $result.certificate.thumbprint = $cert.Thumbprint
     $result.certificate.not_after = $cert.NotAfter.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $inRoot = @(Get-ChildItem Cert:\CurrentUser\Root, Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-                Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count -gt 0
-    $result.certificate.in_trusted_root = $inRoot
+    $stores = @(Get-TestCertificate -Thumbprint $cert.Thumbprint | ForEach-Object { $_.Store } | Sort-Object -Unique)
+    $result.certificate.stores = $stores
+    $trustedNames = @('Root', 'AuthRoot', 'TrustedPublisher', 'TrustedPeople')
+    $inTrusted = @($stores | Where-Object { $trustedNames -contains $_ }).Count -gt 0
+    if (-not $inTrusted) {
+        $inTrusted = @(foreach ($n in $trustedNames) {
+                Get-ChildItem -LiteralPath "Cert:\LocalMachine\$n" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
+            }).Count -gt 0
+    }
+    $result.certificate.in_trusted_store = $inTrusted
     $ekuOk = @($cert.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq '1.3.6.1.5.5.7.3.3' }).Count -eq 1
     Add-Step 'create the throwaway code-signing certificate (current user, 1 day, key not exportable)' `
-        ($ekuOk -and -not $inRoot -and $cert.HasPrivateKey) `
-        ("thumbprint {0}, valid until {1}, code-signing usage: {2}, in a trusted root store: {3}" -f `
-            $cert.Thumbprint, $result.certificate.not_after, $ekuOk, $inRoot)
+        ($ekuOk -and -not $inTrusted -and $cert.HasPrivateKey -and ($stores -contains 'My')) `
+        ("thumbprint {0}, valid until {1}, code-signing usage: {2}, current-user stores holding it: {3}, in a trusted store: {4}" -f `
+            $cert.Thumbprint, $result.certificate.not_after, $ekuOk, ($stores -join ', '), $inTrusted)
 
     # 3./4. Sign every .exe and .dll of the copy and check each signature.
     $files = @(Get-ChildItem -LiteralPath $copy -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' } |
@@ -252,8 +312,12 @@ try {
     $signFailures = 0
     foreach ($f in $files) {
         $before = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-        $signOut = & $SignTool sign /sha1 $cert.Thumbprint /s My /fd SHA256 /q $f.FullName 2>&1
-        $signExit = $LASTEXITCODE
+        # Through Process, not "& signtool 2>&1": with $ErrorActionPreference = 'Stop', Windows
+        # PowerShell 5.1 would turn signtool's standard error into a terminating error.
+        $s = Invoke-Program -Exe $SignTool -Arguments @('sign', '/sha1', $cert.Thumbprint, '/s', 'My', '/fd', 'SHA256', '/q', $f.FullName) `
+                            -WorkingDirectory $work -TimeoutSeconds $TimeoutSeconds
+        $signOut = ("{0}`n{1}" -f $s.Stdout, $s.Stderr)
+        $signExit = $s.ExitCode
         $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
         $thumb = ''
         if ($sig.SignerCertificate) { $thumb = $sig.SignerCertificate.Thumbprint }
@@ -286,7 +350,9 @@ try {
     $removeOut = ''
     $source = 'the file of the original package (it carries no signature)'
     if ($origStatus -ne 'NotSigned') {
-        $removeOut = ("$(& $SignTool remove /s /q $unsigned 2>&1)").Trim()
+        $rm = Invoke-Program -Exe $SignTool -Arguments @('remove', '/s', '/q', $unsigned) -WorkingDirectory $work `
+                             -TimeoutSeconds $TimeoutSeconds
+        $removeOut = ("exit code {0}; {1} {2}" -f $rm.ExitCode, $rm.Stdout, $rm.Stderr).Trim()
         $source = "the file of the original package (signature status $origStatus) with its signature removed by signtool remove /s"
     }
     Copy-Item -LiteralPath $unsigned -Destination $target -Force
@@ -363,14 +429,27 @@ try {
 } catch {
     Add-Step 'unexpected error' $false ("$($_.Exception.Message)")
 } finally {
-    # 7. Remove the certificate by thumbprint, then the temporary folder.
-    if ($cert) {
-        try { Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -DeleteKey } catch { }
+    # 7. Remove the certificate by thumbprint from every current-user store (My with its private
+    #    key, and the copy in CA), check all current-user stores, then delete the temporary folder.
+    $removedFrom = @()
+    try {
+        if ($cert) {
+            $copies = @(Get-TestCertificate -Thumbprint $cert.Thumbprint)
+            [void](Remove-TestCertificate $copies)
+            $removedFrom = @($copies | ForEach-Object { $_.Store } | Sort-Object -Unique)
+            # The copy with the private key, also if the search above missed it.
+            $mine = 'Cert:\CurrentUser\My\' + $cert.Thumbprint
+            if (Test-Path -LiteralPath $mine) { Remove-Item -LiteralPath $mine -DeleteKey -ErrorAction Stop; $removedFrom += 'My' }
+        }
+        $left = @(Get-TestCertificate -Subject $CertSubject -Thumbprint $(if ($cert) { $cert.Thumbprint } else { '' }))
+    } catch {
+        $left = @([pscustomobject]@{ Store = '?'; Thumbprint = "check failed: $($_.Exception.Message)"; HasPrivateKey = $false })
     }
-    $remaining = @(Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $CertSubject }).Count
-    $result.certificate.removed = ($remaining -eq 0)
-    Add-Step 'remove the certificate from Cert:\CurrentUser\My' ($remaining -eq 0) `
-        ("{0} certificate(s) with the test subject left in the store" -f $remaining)
+    $result.certificate.left_after = @($left | ForEach-Object { '{0} in {1}' -f $_.Thumbprint, $_.Store })
+    $result.certificate.removed = ($left.Count -eq 0)
+    Add-Step 'remove the certificate from every current-user store' ($left.Count -eq 0) `
+        ("removed from: {0}; certificates with the test subject left in any current-user store: {1}" -f `
+            $(if ($removedFrom.Count -gt 0) { $removedFrom -join ', ' } else { 'none' }), $left.Count)
     if (Test-Path -LiteralPath $work) {
         try { Remove-Item -LiteralPath $work -Recurse -Force } catch { }
     }
@@ -388,7 +467,7 @@ $md = New-Object System.Text.StringBuilder
 [void]$md.AppendLine("- Date (UTC): $($result.date)")
 [void]$md.AppendLine("- Commit: $($result.commit)")
 [void]$md.AppendLine("- Windows: $($result.windows); signtool from SDK $($result.signtool)")
-[void]$md.AppendLine("- Certificate: ``$CertSubject``, thumbprint $($result.certificate.thumbprint), valid until $($result.certificate.not_after), removed: $($result.certificate.removed)")
+[void]$md.AppendLine("- Certificate: ``$CertSubject``, thumbprint $($result.certificate.thumbprint), valid until $($result.certificate.not_after), current-user stores: $($result.certificate.stores -join ', '), removed from all of them: $($result.certificate.removed)")
 [void]$md.AppendLine("- Outcome: **$($result.outcome)**").AppendLine()
 [void]$md.AppendLine('| Step | Status | Detail |').AppendLine('|---|---|---|')
 foreach ($s in $result.steps) { [void]$md.AppendLine("| $($s.step) | $($s.status) | $(($s.detail -replace '\|', '/')) |") }

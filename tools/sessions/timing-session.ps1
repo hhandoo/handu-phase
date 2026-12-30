@@ -13,7 +13,9 @@
        --period 256 (-ExclusivePeriod) --events.
     4. When the session is elevated, each run is wrapped in "wpr -start CPU -start Audio
        -filemode" / "wpr -stop", if the output drive has 30 GB free (-NoTrace skips the traces).
-    5. The power plan is restored, and summary.txt gets one line per run.
+    5. The power plan is restored, and summary.txt gets one line per run, the power plan in
+       effect during the runs and whether the session counts as prepared: only when rig-check
+       found every check met and the High performance plan was active before and after the runs.
 
     The device receives digital silence only. Each run is a separate harness invocation
     (--runs 1), so every run has its own log, events file and trace. Nothing else is changed.
@@ -92,10 +94,13 @@ Write-HpNote 'The device receives digital silence only. Do not use the machine d
 
 $summary = New-Object System.Collections.Generic.List[string]
 $summary.Add("hp-timing-harness session, $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
-$summary.Add("harness: $exe")
+$summary.Add("harness: $(ConvertTo-HpDisplayPath $exe)")
 $summary.Add("commit: $(Get-HpCommit)")
 $results = New-Object System.Collections.Generic.List[object]
 $restorePlan = $null
+$rigPrepared = $false
+$planBefore = $null
+$highBefore = $false
 $wprRunning = $false
 
 function Invoke-WprCommand([string[]]$Arguments, [string]$Log) {
@@ -154,7 +159,8 @@ function Invoke-TimingRun([string]$Mode, [int]$Index, [int]$Period) {
 
     $device = ''
     if ($r.StdOut -match 'run 1: device "([^"]*)", (\d+) Hz, period (\d+) frames') {
-        $device = ('device "{0}", {1} Hz, period {2}' -f $Matches[1], $Matches[2], $Matches[3])
+        # The device's own name stays in the run's log; the summary has the format only.
+        $device = ('device opened, {0} Hz, period {1}' -f $Matches[2], $Matches[3])
     }
     $counters = ''
     $verdict = 'FAIL'
@@ -180,15 +186,21 @@ $exitCode = 0
 try {
     Write-HpStep 'step 1: rig check'
     $rigArgs = @{ Harness = $exe }
+    if ($Device) { $rigArgs['Device'] = $Device }
     if ($Simulate) { $rigArgs['Simulate'] = $true }
-    $prepared = Invoke-HpRigCheck -Out $Out -Arguments $rigArgs
-    $summary.Add("rig prepared: $(if ($prepared) { 'yes' } else { 'NO (not evidence)' }) (rig\rig.txt)")
+    $rigPrepared = Invoke-HpRigCheck -Out $Out -Arguments $rigArgs
 
     Write-HpStep 'step 2: power plan'
     if (Confirm-HpStep 'Switch to the High performance plan for the runs (restored at the end)?') {
         $restorePlan = Enter-HpHighPerformance
     } else {
         $summary.Add('power plan: not switched by the session')
+    }
+    $planBefore = Format-HpPowerPlan
+    $highBefore = Test-HpHighPerformance
+    if (-not $highBefore) {
+        Write-HpWarn "the power plan for the runs is $planBefore, not High performance; the runs are not evidence"
+        if (-not (Confirm-HpStep 'Run anyway?')) { throw 'stopped: the power plan is not High performance' }
     }
 
     for ($i = 1; $i -le $Runs; $i++) { Invoke-TimingRun 'shared' $i $SharedPeriod }
@@ -211,11 +223,24 @@ try {
     $summary.Add("stopped: $($_.Exception.Message)")
     $exitCode = 1
 } finally {
-    # Restore the power plan first, then anything else.
+    # Read the plan the runs ended with, restore it first, then anything else.
+    $planAfter = ''
+    $highAfter = $false
+    if ($null -ne $planBefore) {
+        $planAfter = Format-HpPowerPlan
+        $highAfter = Test-HpHighPerformance
+    }
     Exit-HpHighPerformance -Restore $restorePlan
     if ($wprRunning -and $wpr) {
         [void](Invoke-HpProcess -FilePath $wpr.Source -Arguments @('-cancel'))
     }
+    if ($null -ne $planBefore) {
+        $summary.Add("power plan during the runs: $planBefore at the start, $planAfter at the end")
+    }
+    $prepared = $rigPrepared -and $highBefore -and $highAfter -and -not $Simulate
+    $summary.Add(("session prepared: {0} (rig check {1}, rig\rig.txt; High performance during the runs: {2})" -f `
+            $(if ($prepared) { 'yes' } else { 'NO (not evidence)' }), $(if ($rigPrepared) { 'met' } else { 'not met' }),
+            $(if ($highBefore -and $highAfter) { 'yes' } else { 'no' })))
     foreach ($r in $results) { $summary.Add($r.Line) }
     $passed = @($results | Where-Object { $_.Result -eq 'PASS' }).Count
     $summary.Add(("result: {0} of {1} runs passed{2}" -f $passed, $results.Count, $(if ($Simulate) { ' (simulated: not evidence)' } else { '' })))

@@ -5,8 +5,8 @@
     Shared helpers for the guided measurement sessions in tools/sessions (Windows PowerShell 5.1).
 
 .DESCRIPTION
-    Prompts, the output folder, the power plan (the only system setting a session changes, and
-    always restored), running native programs without PowerShell turning their standard error
+    Prompts, the output folder, the power plan (the only system setting a session changes: it
+    switches to High performance and restores exactly the plan that was active), running native programs without PowerShell turning their standard error
     into errors, and small checks. Native programs are started through
     System.Diagnostics.Process, so that "$ErrorActionPreference = 'Stop'" never throws a
     NativeCommandError, and so that environment variables (QT_SCALE_FACTOR) can be set for the
@@ -17,9 +17,8 @@ Set-StrictMode -Version 3.0
 
 $script:AssumeYes = $false
 
-# Power plans that ship with Windows.
+# The High performance plan that ships with Windows.
 $script:HighPerformanceGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
-$script:BalancedGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'
 
 function Set-HpAssumeYes {
     <# Answer "yes" to every question (for dry runs of the scripts, not for real sessions). #>
@@ -201,7 +200,8 @@ function Invoke-HpProcess {
         $p.Dispose()
     }
     if ($LogFile) {
-        $text = "> $FilePath $($psi.Arguments)`r`n$($result.StdOut)"
+        # The program's file name only, not its folder (which may be under a home folder).
+        $text = "> $(Split-Path -Leaf $FilePath) $($psi.Arguments)`r`n$($result.StdOut)"
         if ($result.StdErr) { $text += "--- stderr ---`r`n$($result.StdErr)" }
         $text += "--- exit code $($result.ExitCode) ---`r`n"
         Add-Content -LiteralPath $LogFile -Value $text -Encoding UTF8
@@ -274,20 +274,51 @@ function Set-HpPowerPlan {
 
 function Enter-HpHighPerformance {
     <#
-    Switches to the High performance plan and returns the plan GUID to restore afterwards: the
-    plan that was active, or Balanced if High performance was already active. Pass the result
+    Switches to the High performance plan and returns the GUID of the plan to restore
+    afterwards, which is exactly the plan that was active. Returns $null, and changes nothing,
+    when High performance is already active or the active plan cannot be read. Pass the result
     to Exit-HpHighPerformance in a finally block, before anything else in it.
     #>
     $before = Get-HpPowerPlan
-    $restore = $before.Guid
-    if ($restore -eq '' -or $restore -eq $script:HighPerformanceGuid) {
-        $restore = $script:BalancedGuid
+    if ($before.Guid -eq $script:HighPerformanceGuid) {
+        Write-HpNote "power plan: High performance is already active; nothing to switch or restore"
+        return $null
+    }
+    if ($before.Guid -eq '') {
+        Write-HpWarn 'the active power plan cannot be read; the session does not switch it (it could not restore it)'
+        return $null
     }
     Write-HpNote "power plan now: $($before.Name) ($($before.Guid)); switching to High performance"
     if (-not (Set-HpPowerPlan -Guid $script:HighPerformanceGuid)) {
         Write-HpWarn 'could not switch to High performance (is the plan present? "powercfg /list")'
+        # Make sure the plan is the one that was active, whatever powercfg did.
+        if ((Get-HpPowerPlan).Guid -eq $before.Guid) { return $null }
     }
-    return $restore
+    return $before.Guid
+}
+
+function Test-HpHighPerformance {
+    <# True if the High performance plan is active now. #>
+    return ((Get-HpPowerPlan).Guid -eq $script:HighPerformanceGuid)
+}
+
+function Format-HpPowerPlan {
+    <# "Name (GUID)" of the active plan, for summaries. #>
+    $p = Get-HpPowerPlan
+    return ('{0} ({1})' -f $p.Name, $(if ($p.Guid) { $p.Guid } else { 'unknown' }))
+}
+
+function ConvertTo-HpDisplayPath {
+    <#
+    A path for summaries: relative to the repository when it is inside it, otherwise only the
+    file name, so that no home folder or account name is written.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $repo = (Get-HpRepoRoot).TrimEnd('\') + '\'
+    if ($Path.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $Path.Substring($repo.Length).Replace('\', '/')
+    }
+    return ('{0} (outside the repository)' -f (Split-Path -Leaf $Path))
 }
 
 function Exit-HpHighPerformance {
@@ -300,7 +331,7 @@ function Exit-HpHighPerformance {
     }
 }
 
-function Get-HpHighPerformanceGuid { return '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' }
+function Get-HpHighPerformanceGuid { return $script:HighPerformanceGuid }
 
 function Get-HpFreeBytes {
     param([Parameter(Mandatory)][string]$Path)
@@ -323,8 +354,11 @@ function Get-HpCommit {
 function Invoke-HpRigCheck {
     <#
     Runs rig-check.ps1 into <Out>\rig, in its own PowerShell process on this console, and
-    returns $true if the rig is prepared. If it is not, asks whether to go on (the results are
-    then not evidence). -Arguments: more rig-check parameters (a value of $true is a switch).
+    returns $true if the rig is prepared (every check met; a check that cannot be read makes it
+    not prepared). If it is not, asks whether to go on (the results are then not evidence).
+    The power plan is recorded but judged by the session itself, during its runs
+    (Test-HpHighPerformance). -Arguments: more rig-check parameters (a value of $true is a
+    switch).
     #>
     param([Parameter(Mandatory)][string]$Out, [hashtable]$Arguments = @{})
     $rigOut = Join-Path $Out 'rig'

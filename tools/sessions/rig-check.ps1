@@ -5,32 +5,40 @@
     Record the conditions of the reference machine and say whether it is prepared.
 
 .DESCRIPTION
-    Writes rig.txt to the output folder: OS build, processor, memory, commit and branch, power
-    plan, AC or battery, Wi-Fi and Bluetooth radio state, antivirus real-time state, heavy
-    processes, CPU load over 10 s, display scale, whether a WPR trace can be recorded, and the
-    default render device with the rate and period its shared-mode stream runs at.
+    Writes rig.txt to the output folder: OS build, processor model, cores and memory, commit and
+    branch, power plan, AC or battery, Wi-Fi and Bluetooth radio state, antivirus real-time
+    state, heavy processes, CPU load over 10 s, display scale, whether a WPR trace can be
+    recorded, and the rate and period of the output device's shared-mode stream.
 
     Everything is read only: the script changes no setting. The device probe (only with
-    -Harness) opens the default output device in shared mode for about 2 s and plays digital
-    silence. No admin rights are needed.
+    -Harness) opens the default output device (or -Device) in shared mode for about 2 s through
+    hp-timing-harness and plays digital silence; the rate and period are those the harness
+    reports for the stream it opened. No admin rights are needed.
 
-    Exit code 0: prepared. Exit code 1: not prepared; the reasons are listed on screen and in
-    rig.txt. Facts that cannot be read are "unknown": a warning normally, a reason for "not
-    prepared" with -Strict.
+    rig.txt names no device or product: the audio device is recorded by its rate and period
+    only, antivirus products and Bluetooth adapters by number. It does list process names as
+    Windows reports them (heavy processes, CPU and memory use).
+
+    Exit code 0: prepared, every check met. Exit code 1: not prepared; the reasons are listed on
+    screen and in rig.txt. A check that cannot be read is "unknown" and makes the rig not
+    prepared, unless the person running the check confirms its state by hand when asked (the
+    record then says so). With -Yes nothing is confirmed by hand.
 
 .PARAMETER Out
     Output folder; default .\rig-check-<timestamp>.
 .PARAMETER Harness
     Path of hp-timing-harness.exe for the device probe. Without it the device is not probed.
+.PARAMETER Device
+    Device id for the probe (as for hp-timing-harness --device); default: the default output
+    device.
 .PARAMETER NoDeviceProbe
-    Do not open the device even if -Harness is given.
+    The session does not use an audio device (UI sessions): the device is not probed and not
+    judged.
 .PARAMETER Simulate
     Probe with --simulate (tests this script only; the device facts are then not real).
 .PARAMETER PlanSetLater
-    The calling session switches to High performance itself, so the current plan is recorded
-    but not judged.
-.PARAMETER Strict
-    Unknown facts make the rig "not prepared".
+    The calling session switches to High performance itself and checks the plan during its
+    runs, so the current plan is recorded here but not judged.
 .PARAMETER MaxCpuPercent
     Highest average CPU load over the 10 s sample for a quiet machine (default 10).
 .PARAMETER HeavyProcess
@@ -42,10 +50,10 @@
 param(
     [string]$Out,
     [string]$Harness,
+    [string]$Device,
     [switch]$NoDeviceProbe,
     [switch]$Simulate,
     [switch]$PlanSetLater,
-    [switch]$Strict,
     [double]$MaxCpuPercent = 10,
     [string[]]$HeavyProcess = @(),
     [switch]$Yes
@@ -70,9 +78,23 @@ function Add-NotPrepared([string]$Reason) {
     $script:notPrepared.Add($Reason)
     Write-HpWarn "not prepared: $Reason"
 }
-function Add-Unknown([string]$Reason) {
-    $script:unknown.Add($Reason)
+function Add-Unknown([string]$Reason, [string]$Question, [string]$Key) {
+    <#
+    A check that cannot be read. With -Question (and not -Yes), the person running the check is
+    asked to confirm the required state by hand; "yes" records the fact as confirmed by hand
+    under -Key, "no" makes the rig not prepared. Otherwise the check stays unknown, which also
+    makes the rig not prepared.
+    #>
     Write-HpWarn "unknown: $Reason"
+    if ($Question -and -not $script:Yes) {
+        if (Read-HpYesNo $Question) {
+            Add-Fact $Key 'confirmed by hand by the person running the check'
+            return
+        }
+        Add-NotPrepared "$Reason; not confirmed by hand"
+        return
+    }
+    $script:unknown.Add($Reason)
 }
 
 Write-HpStep 'rig check: records the conditions of this machine (read only)'
@@ -105,7 +127,10 @@ try {
 }
 try {
     foreach ($cpu in @(Get-CimInstance Win32_Processor)) {
-        Add-Fact 'processor' ("{0}; {1} cores, {2} logical processors" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
+        # The model number only (for example i7-12700K), not the maker's name.
+        $model = 'not recognised'
+        if ($cpu.Name -match '\b([A-Za-z]{1,3}\d{0,2}-\d{3,5}[A-Za-z]{0,3})\b') { $model = $Matches[1] }
+        Add-Fact 'processor' ("model {0}; {1} cores, {2} logical processors, {3} MHz" -f $model, $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors, $cpu.MaxClockSpeed)
     }
 } catch {
     Add-Unknown "processor: $($_.Exception.Message)"
@@ -129,6 +154,7 @@ if ($commit -eq 'unknown') { Add-Unknown 'commit' }
 Write-HpNote 'Only trusted branches may run on the reference machine (your own, or reviewed and merged).'
 if ($Yes) {
     Add-Fact 'trusted branch' 'not asked (-Yes)'
+    Add-Unknown 'trusted branch (not asked with -Yes)'
 } elseif (Read-HpYesNo 'Is the branch above a trusted branch?') {
     Add-Fact 'trusted branch' 'yes, confirmed by the person running the check'
 } else {
@@ -156,10 +182,10 @@ try {
     if ($ps.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Offline) {
         Add-NotPrepared 'running on battery, not on AC'
     } elseif ($ps.PowerLineStatus -ne [System.Windows.Forms.PowerLineStatus]::Online) {
-        Add-Unknown 'power source'
+        Add-Unknown 'power source' 'Is the machine on AC power?' 'power source'
     }
 } catch {
-    Add-Unknown "power source: $($_.Exception.Message)"
+    Add-Unknown "power source: $($_.Exception.Message)" 'Is the machine on AC power?' 'power source'
 }
 
 # --- radios ---------------------------------------------------------------------------------------
@@ -176,7 +202,7 @@ try {
     $task = $asTask.MakeGenericMethod($listType).Invoke($null, @([Windows.Devices.Radios.Radio]::GetRadiosAsync()))
     if ($task.Wait(5000)) {
         foreach ($radio in $task.Result) {
-            Add-Fact ("radio {0}" -f $radio.Kind) ("{0} ({1})" -f $radio.State, $radio.Name)
+            Add-Fact ("radio {0}" -f $radio.Kind) ([string]$radio.State)
             $kind = [string]$radio.Kind
             $state = [string]$radio.State
             if (-not $radioState.ContainsKey($kind) -or $state -eq 'On') { $radioState[$kind] = $state }
@@ -202,8 +228,11 @@ try {
     # Get-PnpDevice reports "no matching objects" as an error when there is no Bluetooth device.
     $btDevices = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.Class -eq 'Bluetooth' })
     $btRadios = @($btDevices | Where-Object { $_.FriendlyName -match 'Adapter|Radio|Wireless|Bluetooth' -and $_.InstanceId -match '^USB\\|^PCI\\|^BTH\\MS_|^ACPI' })
+    $n = 0
     foreach ($d in $btRadios) {
-        Add-Fact 'bluetooth device' ("{0}: {1}" -f $d.FriendlyName, $d.Status)
+        # By number, not by its product name.
+        $n++
+        Add-Fact 'bluetooth device' ("adapter {0}: {1}" -f $n, $d.Status)
     }
     if ($btDevices.Count -eq 0) { Add-Fact 'bluetooth device' 'none' }
 } catch {
@@ -217,7 +246,9 @@ if ($radioState.ContainsKey('WiFi')) {
 } elseif (@($wifiAdapters | Where-Object { $_.Status -eq 'Up' }).Count -gt 0) {
     Add-NotPrepared 'Wi-Fi is on (an adapter is connected)'
 } elseif (@($wifiAdapters | Where-Object { $_.Status -eq 'Disconnected' }).Count -gt 0) {
-    Add-Unknown 'Wi-Fi adapter disconnected, but its radio may still be on'
+    Add-Unknown 'Wi-Fi adapter disconnected, but its radio may still be on' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio'
+} elseif (@($wifiAdapters | Where-Object { $_.Status -ne 'Disabled' -and $_.Status -ne 'Not Present' }).Count -gt 0) {
+    Add-Unknown 'Wi-Fi radio state' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio'
 }
 # Bluetooth
 if ($radioState.ContainsKey('Bluetooth')) {
@@ -225,7 +256,7 @@ if ($radioState.ContainsKey('Bluetooth')) {
 } elseif ($btDevices.Count -eq 0) {
     # no Bluetooth hardware
 } elseif (@($btDevices | Where-Object { $_.Status -eq 'OK' }).Count -gt 0) {
-    Add-Unknown 'Bluetooth devices are working; whether the radio is off cannot be read'
+    Add-Unknown 'Bluetooth devices are working; whether the radio is off cannot be read' 'Is Bluetooth switched off (Settings > Bluetooth, or the quick settings)?' 'bluetooth radio'
 }
 
 # --- antivirus ------------------------------------------------------------------------------------
@@ -240,17 +271,32 @@ try {
 }
 try {
     $products = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop)
+    $n = 0
     foreach ($p in $products) {
-        # productState: the second byte holds the scanner state (0x10 = real-time on).
+        # productState: the second byte holds the scanner state (0x10 = real-time on). Products
+        # are recorded by number, not by name.
+        $n++
         $scanner = ([int]$p.productState -shr 8) -band 0xFF
         $rt = if (($scanner -band 0x10) -ne 0) { 'on' } else { 'off' }
-        Add-Fact 'registered antivirus' ("{0}: real-time {1} (productState 0x{2:X6})" -f $p.displayName, $rt, [int]$p.productState)
+        Add-Fact 'registered antivirus' ("product {0} of {1}: real-time {2} (productState 0x{3:X6})" -f $n, $products.Count, $rt, [int]$p.productState)
         $avKnown = $true
     }
 } catch {
     Add-Fact 'registered antivirus' "not readable ($($_.Exception.Message))"
 }
-if (-not $avKnown) { Add-Unknown 'antivirus real-time state' }
+if (-not $avKnown) {
+    Write-HpWarn 'unknown: antivirus real-time state'
+    if ($Yes) {
+        $unknown.Add('antivirus real-time state')
+    } else {
+        $av = Read-HpText 'Antivirus real-time protection: on or off, as Windows Security shows it? (Enter if you cannot tell)'
+        if ([string]::IsNullOrWhiteSpace($av)) {
+            $unknown.Add('antivirus real-time state')
+        } else {
+            Add-Fact 'antivirus real-time protection' ("{0} (recorded by hand)" -f $av.Trim())
+        }
+    }
+}
 
 # --- heavy processes and CPU load --------------------------------------------------------------
 Write-HpStep 'heavy processes and CPU load over 10 s (do not use the machine meanwhile)'
@@ -336,28 +382,33 @@ Add-Fact 'wpr' $(if ($wpr) { $wpr.Source } else { 'not found' })
 Add-Fact 'trace available' $(if ($elevated -and $wpr) { 'yes' } else { 'no (needs an elevated session and wpr.exe)' })
 
 # --- audio device -------------------------------------------------------------------------------
-Write-HpStep 'default render device'
-if ($Harness -and -not $NoDeviceProbe) {
+Write-HpStep 'output device'
+$deviceText = $(if ($Device) { 'the device given with -Device' } else { 'the default output device' })
+if ($NoDeviceProbe) {
+    Add-Fact 'output device' 'not probed: this session uses no audio device'
+} elseif ($Harness) {
     $exe = Resolve-HpExecutable -Path $Harness -What 'hp-timing-harness'
-    Write-HpNote 'The probe opens the default output device in shared mode for about 2 s and plays digital silence.'
+    Write-HpNote "The probe opens $deviceText in shared mode for about 2 s and plays digital silence."
     if (Confirm-HpStep 'Probe the device now?') {
         $probeArgs = @('--runs', '1', '--seconds', '2', '--edits', '0')
+        if ($Device) { $probeArgs += @('--device', $Device) }
         if ($Simulate) { $probeArgs += '--simulate' }
         $r = Invoke-HpProcess -FilePath $exe -Arguments $probeArgs -LogFile (Join-Path $Out 'device-probe.log') -TimeoutSeconds 60
         if ($r.StdOut -match 'run 1: device "([^"]*)", (\d+) Hz, period (\d+) frames') {
             $rate = [int]$Matches[2]
-            Add-Fact 'default render device' $Matches[1]
+            # The device's own name is not recorded here (device-probe.log has the raw output).
+            Add-Fact 'output device' ("{0}, opened by hp-timing-harness" -f $deviceText)
             Add-Fact 'shared-mode stream' ("{0} Hz, period {1} frames{2}" -f $rate, $Matches[3], $(if ($Simulate) { ' (SIMULATED, not the device)' } else { '' }))
             if ($rate -ne 48000) { Add-NotPrepared "the device runs at $rate Hz, not 48000 Hz" }
         } else {
-            Add-Fact 'default render device' "probe failed (exit code $($r.ExitCode)); see device-probe.log"
-            Add-NotPrepared 'the default output device could not be opened'
+            Add-Fact 'output device' "probe failed (exit code $($r.ExitCode)); see device-probe.log"
+            Add-NotPrepared 'the output device could not be opened'
         }
     } else {
-        Add-Unknown 'default render device (probe skipped)'
+        Add-Unknown 'device rate (probe skipped)'
     }
 } else {
-    Add-Unknown 'default render device (not probed: give -Harness)'
+    Add-Unknown 'device rate (not probed: give -Harness)'
 }
 
 # --- note -------------------------------------------------------------------------------------
@@ -370,15 +421,17 @@ if ($Yes) {
 }
 
 # --- verdict ------------------------------------------------------------------------------------
+# Every check must be met: a check that could not be read (and was not confirmed by hand) makes
+# the rig not prepared.
 $reasons = New-Object System.Collections.Generic.List[string]
 foreach ($r in $notPrepared) { $reasons.Add($r) }
-if ($Strict) { foreach ($u in $unknown) { $reasons.Add("unknown: $u") } }
+foreach ($u in $unknown) { $reasons.Add("unknown: $u") }
 $lines.Add('')
-foreach ($u in $unknown) { $lines.Add("unknown: $u") }
+if ($PlanSetLater) { $lines.Add('power plan: judged by the session during its runs (see its summary)') }
 if ($reasons.Count -eq 0) {
-    $lines.Add('prepared: yes' + $(if ($Strict) { ' (strict)' } else { '' }))
+    $lines.Add('prepared: yes')
 } else {
-    $lines.Add('prepared: no' + $(if ($Strict) { ' (strict)' } else { '' }))
+    $lines.Add('prepared: no')
     foreach ($r in $reasons) { $lines.Add("not prepared: $r") }
 }
 Set-Content -LiteralPath $rigFile -Value $lines -Encoding UTF8
@@ -386,7 +439,6 @@ Set-Content -LiteralPath $rigFile -Value $lines -Encoding UTF8
 Write-HpStep 'result'
 if ($reasons.Count -eq 0) {
     Write-Host '   PREPARED' -ForegroundColor Green
-    if ($unknown.Count -gt 0) { Write-HpNote "$($unknown.Count) fact(s) unknown; -Strict would fail on them" }
     Write-HpNote "written: $rigFile"
     exit 0
 }

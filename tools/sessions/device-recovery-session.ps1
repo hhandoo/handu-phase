@@ -10,18 +10,28 @@
 
         hp-timing-harness --device-session --out <Out>\device-events.csv
 
-    which plays digital silence through the device manager and appends one CSV row per
-    device-manager event (utc, kind, detail and the stream state) until it reads "quit" on its
-    standard input. A line "mark <text>" makes it write a marker row. The script sends a marker
-    before and after every step ("mark unplug 3 start", "mark unplug 3 end") and tells you what
-    to do in between. At the end it sends "quit" and counts, per step, the losses and recoveries
-    between the markers.
+    which plays digital silence through the device manager and writes one CSV row per
+    device-manager event to a new file (columns utc_iso8601, qpc_ticks, kind, detail,
+    stream_state, rate, period and the running recoveries, losses and underruns; see
+    docs/building.md) until it reads "quit" on its standard input. A line "mark <text>" makes it
+    write a marker row. The script sends a marker before and after every step
+    ("mark unplug 3 start", "mark unplug 3 end") and tells you what to do in between. At the end
+    it sends "quit" and counts, per step, the losses and recoveries between the markers.
+
+    A step is flagged, and the session fails, when the stream was not running again at the end
+    of the step, when a takeover did not happen (the second, exclusive-mode harness could not
+    open the device: "takeover N failed" marker), or when a takeover or unplug step shows no
+    loss at all ("no disturbance seen": the change did not reach the device manager, so the step
+    shows nothing about recovery).
 
     Steps (counts are parameters):
       takeover  another application opens the device in exclusive mode, then closes it. With
                 HP_ALLOW_EXCLUSIVE_TEST=1 set by you, the script can start a second
                 hp-timing-harness in exclusive mode for 10 s (digital silence); otherwise use any
-                application that takes exclusive mode.
+                application that takes exclusive mode. Both "Allow applications to take
+                exclusive control of this device" and "Give exclusive mode applications
+                priority" must be on in the interface's Advanced properties, or the takeover
+                cannot happen while the session's shared-mode stream runs.
       unplug    unplug the USB audio interface, wait, plug it back in.
       default   change the default output device (needs a second output device), alternately
                 away from the interface and back to it.
@@ -91,8 +101,10 @@ function Get-RecoverySummary([string]$Path) {
     foreach ($e in $events) {
         if ($e.Kind -eq 'mark') {
             if ($e.Detail -match '^(\S+)\s+(\d+)\s+start\b') {
-                $current = [pscustomobject]@{ Step = $Matches[1]; Index = [int]$Matches[2]; Lost = 0; Recovered = 0; Other = @{}; EndState = ''; Ended = $false }
+                $current = [pscustomobject]@{ Step = $Matches[1]; Index = [int]$Matches[2]; Lost = 0; Recovered = 0; Other = @{}; EndState = ''; Ended = $false; Failed = '' }
                 $instances.Add($current)
+            } elseif ($null -ne $current -and $e.Detail -match ('^{0}\s+{1}\s+failed\b:?\s*(.*)$' -f [regex]::Escape($current.Step), $current.Index)) {
+                $current.Failed = $(if ($Matches[1]) { $Matches[1] } else { 'failed' })
             } elseif ($null -ne $current -and $e.Detail -match ('^{0}\s+{1}\s+end\b' -f [regex]::Escape($current.Step), $current.Index)) {
                 $current.EndState = $e.State
                 $current.Ended = $true
@@ -111,15 +123,18 @@ function Get-RecoverySummary([string]$Path) {
         }
         if ($e.State) { $current.EndState = $e.State }
     }
+    $isUnrecovered = { param($i) -not $i.Ended -or $i.Recovered -lt $i.Lost -or ($i.EndState -and $i.EndState -notmatch '^(running|Running)$') }
+    # Takeover and unplug always take the stream away; a step with no loss saw no disturbance.
+    $isUndisturbed = { param($i) ($i.Step -eq 'takeover' -or $i.Step -eq 'unplug') -and $i.Lost -eq 0 -and -not $i.Failed }
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("device-recovery summary of $Path")
+    $lines.Add("device-recovery summary of $(Split-Path -Leaf $Path)")
     foreach ($g in ($instances | Group-Object Step)) {
         $withLoss = @($g.Group | Where-Object { $_.Lost -gt 0 }).Count
         $losses = ($g.Group | Measure-Object Lost -Sum).Sum
         $recoveries = ($g.Group | Measure-Object Recovered -Sum).Sum
-        $notRecovered = @($g.Group | Where-Object {
-                -not $_.Ended -or $_.Recovered -lt $_.Lost -or ($_.EndState -and $_.EndState -notmatch '^(running|Running)$')
-            })
+        $notRecovered = @($g.Group | Where-Object { & $isUnrecovered $_ })
+        $failed = @($g.Group | Where-Object { $_.Failed })
+        $undisturbed = @($g.Group | Where-Object { & $isUndisturbed $_ })
         $other = @{}
         foreach ($i in $g.Group) { foreach ($k in $i.Other.Keys) { if (-not $other.ContainsKey($k)) { $other[$k] = 0 }; $other[$k] += $i.Other[$k] } }
         $otherText = (($other.Keys | Sort-Object | ForEach-Object { '{0} {1}' -f $_, $other[$_] }) -join ', ')
@@ -127,18 +142,23 @@ function Get-RecoverySummary([string]$Path) {
                 $g.Name, $g.Count, $withLoss, $losses, $recoveries, $notRecovered.Count,
                 $(if ($otherText) { "; other events: $otherText" } else { '' }),
                 $(if ($notRecovered.Count -gt 0) { '; see ' + (($notRecovered | ForEach-Object { '{0} {1}' -f $_.Step, $_.Index }) -join ', ') } else { '' })))
+        foreach ($f in $failed) {
+            $lines.Add(('  FLAGGED {0} {1}: the change did not happen ({2})' -f $f.Step, $f.Index, $f.Failed))
+        }
+        foreach ($u in $undisturbed) {
+            $lines.Add(('  FLAGGED {0} {1}: no disturbance seen (no loss between its markers)' -f $u.Step, $u.Index))
+        }
     }
     if ($instances.Count -eq 0) { $lines.Add('no marked steps found') }
-    $unrecoveredTotal = @($instances | Where-Object {
-            -not $_.Ended -or $_.Recovered -lt $_.Lost -or ($_.EndState -and $_.EndState -notmatch '^(running|Running)$')
-        }).Count
-    return [pscustomobject]@{ Lines = $lines; Unrecovered = $unrecoveredTotal; Steps = $instances.Count }
+    $unrecoveredTotal = @($instances | Where-Object { & $isUnrecovered $_ }).Count
+    $flaggedTotal = @($instances | Where-Object { $_.Failed -or (& $isUndisturbed $_) }).Count
+    return [pscustomobject]@{ Lines = $lines; Unrecovered = $unrecoveredTotal; Flagged = $flaggedTotal; Steps = $instances.Count }
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Summarize') {
     $s = Get-RecoverySummary (Resolve-Path -LiteralPath $Summarize).Path
     $s.Lines | ForEach-Object { Write-Host $_ }
-    if ($s.Unrecovered -gt 0 -or $s.Steps -eq 0) { exit 1 }
+    if ($s.Unrecovered -gt 0 -or $s.Flagged -gt 0 -or $s.Steps -eq 0) { exit 1 }
     exit 0
 }
 
@@ -195,11 +215,13 @@ try {
     # --- takeover ---
     if ($Takeovers -gt 0) {
         Write-HpStep "takeover by an exclusive-mode stream ($Takeovers times)"
+        Write-HpNote 'In the Sound control panel (Playback, the interface, Properties, Advanced), both "Allow applications'
+        Write-HpNote 'to take exclusive control of this device" and "Give exclusive mode applications priority" must be on;'
+        Write-HpNote 'without the second, the exclusive stream cannot take the device from this session.'
         if ($exclusiveAllowed) {
-            Write-HpNote 'HP_ALLOW_EXCLUSIVE_TEST=1 is set: a second hp-timing-harness can take the device in exclusive mode for 10 s.'
+            Write-HpNote 'HP_ALLOW_EXCLUSIVE_TEST=1 is set: a second hp-timing-harness takes the device in exclusive mode for 10 s.'
         } else {
-            Write-HpNote 'Use any application that takes exclusive mode on the interface (with "Allow applications to take'
-            Write-HpNote 'exclusive control" on in the device''s Advanced properties), start its playback, then stop it.'
+            Write-HpNote 'Use any application that takes exclusive mode on the interface, start its playback, then stop it.'
         }
         if (Confirm-HpStep 'Do the takeover steps?') {
             for ($i = 1; $i -le $Takeovers; $i++) {
@@ -207,7 +229,14 @@ try {
                 if ($exclusiveAllowed) {
                     $r = Invoke-HpProcess -FilePath $exe -Arguments @('--mode', 'exclusive', '--runs', '1', '--seconds', '10', '--edits', '0') `
                         -LogFile (Join-Path $Out "takeover-$i.log") -TimeoutSeconds 60
-                    Write-HpNote "exclusive stream ended (exit code $($r.ExitCode))"
+                    if ($r.ExitCode -ne 0 -or $r.StdOut -match 'could not open the device') {
+                        # The takeover did not happen (for example AUDCLNT_E_DEVICE_IN_USE when
+                        # "Give exclusive mode applications priority" is off).
+                        Write-HpWarn "the exclusive stream did not run (exit code $($r.ExitCode)); see takeover-$i.log. This step is flagged."
+                        Send-Mark "takeover $i failed: exclusive harness exit code $($r.ExitCode)"
+                    } else {
+                        Write-HpNote "exclusive stream ended (exit code $($r.ExitCode))"
+                    }
                 } else {
                     Wait-HpEnter "Takeover $i of ${Takeovers}: start exclusive-mode playback, let it play about 10 s, then stop it."
                 }
@@ -292,7 +321,7 @@ foreach ($s in $skipped) { $lines.Add("skipped: $s") }
 if (Test-Path -LiteralPath $eventsFile) {
     $s = Get-RecoverySummary $eventsFile
     foreach ($l in $s.Lines) { $lines.Add($l) }
-    if ($s.Unrecovered -gt 0) { $exitCode = 1 }
+    if ($s.Unrecovered -gt 0 -or $s.Flagged -gt 0 -or $s.Steps -eq 0) { $exitCode = 1 }
 } else {
     $lines.Add('no events file was written')
     $exitCode = 1

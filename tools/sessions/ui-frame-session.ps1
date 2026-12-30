@@ -10,7 +10,9 @@
 
         handuphase --measure 20 --out FILE.json --tracks 64 (--window 1920x1080 | --fullscreen)
 
-    rig-check first, then the High performance plan for the runs (restored at the end).
+    rig-check first, then the High performance plan for the runs (restored at the end). The
+    summary records the plan in effect during the runs; the session counts as prepared only when
+    rig-check found every check met and High performance was active before and after the runs.
     QT_SCALE_FACTOR is set in the environment of the application's process only; no display
     setting is changed. The measure mode makes no sound (no audio device), reads and writes no
     settings and never runs the update check. Do not touch the mouse or keyboard during a run.
@@ -69,7 +71,9 @@ Write-HpNote 'Do not touch the mouse or keyboard during a run.'
 
 $rows = New-Object System.Collections.Generic.List[object]
 $restorePlan = $null
-$prepared = $false
+$rigPrepared = $false
+$planBefore = $null
+$highBefore = $false
 $exitCode = 0
 
 function New-FailedRow([string]$Scale, [string]$Window, [string]$Note) {
@@ -86,11 +90,17 @@ function Format-Stats($s) {
 
 try {
     Write-HpStep 'step 1: rig check'
-    $prepared = Invoke-HpRigCheck -Out $Out -Arguments @{ NoDeviceProbe = $true }
+    $rigPrepared = Invoke-HpRigCheck -Out $Out -Arguments @{ NoDeviceProbe = $true }
 
     Write-HpStep 'step 2: power plan'
     if (Confirm-HpStep 'Switch to the High performance plan for the runs (restored at the end)?') {
         $restorePlan = Enter-HpHighPerformance
+    }
+    $planBefore = Format-HpPowerPlan
+    $highBefore = Test-HpHighPerformance
+    if (-not $highBefore) {
+        Write-HpWarn "the power plan for the runs is $planBefore, not High performance; the runs are not evidence"
+        if (-not (Confirm-HpStep 'Run anyway?')) { throw 'stopped: the power plan is not High performance' }
     }
 
     foreach ($scale in $Scales) {
@@ -142,11 +152,20 @@ try {
     Write-Host "ui-frame-session: $($_.Exception.Message)" -ForegroundColor Red
     $exitCode = 1
 } finally {
+    # Read the plan the runs ended with, then restore it before anything else.
+    $planAfter = ''
+    $highAfter = $false
+    if ($null -ne $planBefore) {
+        $planAfter = Format-HpPowerPlan
+        $highAfter = Test-HpHighPerformance
+    }
     Exit-HpHighPerformance -Restore $restorePlan
+    $prepared = $rigPrepared -and $highBefore -and $highAfter
     $md = New-Object System.Collections.Generic.List[string]
     $md.Add("# UI frame-time session, $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
     $md.Add('')
-    $md.Add("Application: ``$exe``; commit $(Get-HpCommit); rig prepared: $(if ($prepared) { 'yes' } else { 'NO (not evidence)' }).")
+    $md.Add("Application: ``$(ConvertTo-HpDisplayPath $exe)``; commit $(Get-HpCommit).")
+    $md.Add("Session prepared: $(if ($prepared) { 'yes' } else { 'NO (not evidence)' }) (rig check $(if ($rigPrepared) { 'met' } else { 'not met' }), rig/rig.txt; power plan during the runs: $(if ($null -ne $planBefore) { "$planBefore at the start, $planAfter at the end" } else { 'not read' })).")
     $md.Add("Command: ``handuphase --measure $Seconds --out FILE.json --tracks $Tracks`` with ``--window 1920x1080`` or ``--fullscreen``; QT_SCALE_FACTOR for the run only.")
     $md.Add('')
     $md.Add('| Scale | Window | Device pixel ratio | Dense view (device px) | Frames | Interval p50 / p95 / p99 / max (ms) | Work p50 / p95 / p99 / max (ms) | Work > 16.7 ms | Intervals over the stall threshold | Cold start (ms) | Samples over capacity |')
