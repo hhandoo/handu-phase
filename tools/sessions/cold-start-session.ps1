@@ -25,8 +25,12 @@
     Just before the application is started, the script writes boot<N>.started with this boot's
     time. A boot that has such a marker never gets another run, even when the first attempt
     failed or wrote no result: a second start in the same boot would read the files from the
-    cache and would not be a cold start. A run counts as prepared only when rig-check found
-    every check met and the High performance plan was active during the run.
+    cache and would not be a cold start. Every session script that starts handuphase (this
+    one, also with -Simulate or -Yes, the UI frame-time and the screen-reader sessions) also
+    records the boot in one record per user, whatever its output folder:
+    %LOCALAPPDATA%\handuPHASE-sessions\app-started-boots.txt. A boot found there gets no run
+    either. A run counts as prepared only when rig-check found every check met and the High
+    performance plan was active during the run.
 
 .PARAMETER App
     Path of handuphase.exe.
@@ -39,8 +43,9 @@
 .PARAMETER Simulate
     A test of this script: the one-run-per-boot check is bypassed, the run is written to
     cold-start-simulated.csv (not to cold-start-results.csv) and is marked SIMULATED, never
-    evidence. Its files are named simulated-boot<N>.*, so no boot<N>.started marker is written
-    (the boot is not marked as used; the application was still started in it, though).
+    evidence. Its files are named simulated-boot<N>.*. The application is still started, so the
+    boot is recorded as used in the shared record of application starts (see below), and a real
+    cold start in the same boot is refused.
 .PARAMETER Yes
     Assume "yes" for every question (dry runs of this script only).
 #>
@@ -104,6 +109,11 @@ if ($Simulate) {
     Write-HpWarn 'this boot already has a run or an attempt; a second start would read the files from the cache'
     Write-HpNote ("{0} of {1} runs done. Reboot by hand, sign in, then run this script again with the same -Out." -f $previous.Count, $Runs)
     exit 0
+} elseif ($null -ne ($appStarted = Get-HpAppStartedBoot)) {
+    # Recorded by any session script, also a simulated or dry run with another -Out.
+    Write-HpWarn "handuphase was already started in this boot ($appStarted); a start now would not be a cold start"
+    Write-HpNote ("{0} of {1} runs done. Reboot by hand, sign in, then run this script again with the same -Out." -f $previous.Count, $Runs)
+    exit 0
 }
 if ($previous.Count -ge $Runs) {
     Write-HpNote "all $Runs runs are done"
@@ -149,6 +159,7 @@ try {
     }
     # From here on this boot is used up, whatever the outcome.
     Set-Content -LiteralPath (Join-Path $Out "$markerPrefix$attempt.started") -Value $bootKey -Encoding ASCII
+    Add-HpAppStartedBoot $(if ($Simulate) { 'cold-start-session -Simulate' } elseif ($Yes) { 'cold-start-session -Yes' } else { 'cold-start-session' })
     $r = Invoke-HpProcess -FilePath $exe -Arguments $runArgs -LogFile (Join-Path $Out "$markerPrefix$attempt.log") -TimeoutSeconds 120
     $highDuringRun = $highDuringRun -and (Test-HpHighPerformance)
     Exit-HpHighPerformance -Restore $restorePlan

@@ -55,9 +55,11 @@ only), the scripts take their answers from it: routine "go ahead with this step?
 answered yes, and a question with a key in the file (the trusted branch, rig-check's by-hand
 confirmations, the note, whether to go on when the rig is not prepared, the second output
 device, whether the application ran in this boot) takes that answer. Hands-on questions
-(unplug now, what did the screen reader say, was it correct) are still asked. The answers never
+(do the takeover, unplug or rate steps, unplug now, what did the screen reader say, was it
+correct) are still asked, so that a hands-on step can still be skipped at the machine. The answers never
 make a result count as prepared: rig-check still judges every check it can read, and a check it
-cannot read that was not answered stays unknown. `-AutoAnswer` (device recovery and screen
+cannot read that was not answered stays unknown. An answer from a file written in advance
+(`run-all.ps1 -Answers`) is recorded in `rig.txt` as such, not as confirmed by hand. `-AutoAnswer` (device recovery and screen
 readers) is a test hook that also answers the hands-on questions with their defaults, so that
 `run-all.ps1 -Simulate` needs no one; such results say SCRIPTED and are never evidence.
 
@@ -99,28 +101,45 @@ prints the build command that makes it ([building.md](../../docs/building.md#use
    then run the same command again (2 cold-start runs left)".
 
 `-Out` defaults to a **fixed** folder, `hp-sessions` next to the repository folder
-(`<repository>\..\hp-sessions`), so that running the same command again resumes: the stages that
+(`<repository>\..\hp-sessions`; when run from a linked worktree, next to the main working
+tree, so never inside the repository), so that running the same command again resumes: the stages that
 are done are skipped and only what is left runs, for example the second and third cold-start
 runs after each reboot. The rig check runs at the start of every sitting. `-Redo STAGE,...`
 runs those stages again together with what is left; `-Only STAGE,...` runs just those (after
 the rig check). Stage names: `rig`, `cold-start`, `recovery`, `screen-readers`, `ui`,
 `timing-shared`, `timing-exclusive`, and the groups `timing` and `hands-on`. `-Redo cold-start`
-moves the earlier cold-start runs aside and starts the three boots again.
+moves the earlier cold-start runs aside and starts the three boots again; `-Only cold-start`
+does not, once all three runs are done. If run-all is stopped during a rerun of a stage that was
+done, the earlier result is kept and the next run says so.
 
 The sessions restore the power plan themselves. `run-all.ps1` also reads the plan before the
 first stage and puts it back after every stage and at the end (also on Ctrl+C or an error) if
 a stage left it changed, for example when a session was killed. If run-all itself was killed
 during a stage, the next run says so, marks that stage as interrupted and restores the plan that
-was active before it.
+was active before it. A session that does not end within 30 s of being stopped is ended with
+every process it started (and, for a timing stage in an elevated prompt, `wpr -cancel` stops a
+trace it may have left recording).
+
+**The boot of a cold start.** Every session that starts handuphase (cold start, UI frame times,
+screen readers), in every mode and whatever its output folder, records the boot just before the
+start in one record per user, `%LOCALAPPDATA%\handuPHASE-sessions\app-started-boots.txt`. A
+real cold start is refused in a boot found there, and in a boot with an attempt in its own
+folder, so a stage that stops before it starts the application leaves the boot usable.
 
 `-Simulate` is an end-to-end test of all the scripts with no one at the machine, never
 evidence: rig-check `-Simulate`; timing on the simulated device (one run of 6 s); UI runs of
-2 s at one scale; one cold start with the boot check bypassed; device recovery on the simulated
+2 s at each of the three scales; one cold start with the boot check bypassed; device recovery on the simulated
 device (`--device-session --simulate`; its takeover and unplug steps are flagged because nothing
 disturbs a simulated device) and the screen-reader walk-through, both with `-AutoAnswer`. No
 exclusive mode. Everything is marked SIMULATED, and the default folder is `hp-sessions-simulate`.
+It takes about 3 minutes, but it really starts handuphase, so **the next real cold start needs a
+reboot first**.
 `-Yes` is a dry run without any question (default folder `hp-sessions-dry-run`): nothing is
-confirmed by hand, so nothing is prepared or evidence, and there is no exclusive mode.
+confirmed by hand, so nothing is prepared or evidence, and there is no exclusive mode. It is
+**not short**: it uses the real device and the real lengths (3 runs of 10 minutes of shared
+timing, the six UI runs, a scripted device-recovery session of a few minutes) and it starts
+handuphase, so it also uses up the boot for a real cold start. Use `-Simulate` to test the
+scripts.
 `-Answers FILE` gives the questions' answers from a JSON file for unattended checks of the
 script (it cannot allow exclusive mode).
 
@@ -188,7 +207,9 @@ Rig check, High performance, then the six runs of
 `summary.md` (the table of m2.5-ui.md, with the power plan during the runs and whether the
 session counts as prepared) and `summary.csv`. Hands off the mouse and keyboard during a run.
 `-Simulate` marks the session as a test of the script (SIMULATED, never prepared); run-all
-`-Simulate` uses it with `-Seconds 2 -Scales 1.0`.
+`-Simulate` uses it with `-Seconds 2`. Under `powershell -File`, give several scales as one
+comma-separated argument, `-Scales 1.0,1.5,2.0` (separate arguments would bind to other
+parameters); each must be from 0.5 to 4.
 
 ## cold-start-session.ps1
 
@@ -204,9 +225,11 @@ performance plan and appends `cold_start.process_to_first_frame_ms` to
 (`-GoalMs`). Just before it starts the application it writes `bootN.started` with the boot
 time, so a boot whose attempt failed cannot be used again for a warm second start. It says how
 many runs remain; reboot by hand and run it again with the same `-Out` (the default is the
-fixed folder `.\cold-start-session`, so that the runs accumulate). `-Simulate` bypasses the
-one-run-per-boot check and writes `cold-start-simulated.csv` and `simulated-bootN.*` instead, so
-a test never uses up a boot's marker.
+fixed folder `.\cold-start-session`, so that the runs accumulate). It also refuses a boot in
+which any session started handuphase (the per-user record above). `-Simulate` bypasses the
+one-run-per-boot check and writes `cold-start-simulated.csv` and `simulated-bootN.*` instead;
+it still starts the application, so it records the boot as used and a real cold start in the
+same boot is refused.
 
 ## screen-reader-session.ps1
 

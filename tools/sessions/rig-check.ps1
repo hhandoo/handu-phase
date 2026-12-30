@@ -115,6 +115,13 @@ function Add-Unknown([string]$Reason, [string]$Question, [string]$Key, [string]$
         $a = Get-HpAnswer $AnswerKey
         if ($null -eq $a) {
             $script:unknown.Add("$Reason (not answered at the start of run-all)")
+        } elseif (Test-HpAnswerFromFile $AnswerKey) {
+            # Written in advance (run-all -Answers), not typed at the machine.
+            if ($a -eq $true) {
+                Add-Fact $Key 'recorded from an answers file written in advance (run-all -Answers), not confirmed at the machine'
+            } else {
+                Add-NotPrepared "$Reason; not confirmed (answers file written in advance)"
+            }
         } elseif ($a -eq $true) {
             Add-Fact $Key 'confirmed by hand by the person running the check (answered at the start of run-all)'
         } else {

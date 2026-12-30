@@ -95,9 +95,10 @@ function Confirm-HpStep {
     Asks "Proceed? [y]es / [s]kip / [q]uit". Returns $true for yes, $false for skip; throws
     "aborted by the person running the session" for quit. With Set-HpAssumeYes it returns $true.
     With up-front answers (run-all): a question with -Key takes that answer; one without -Key is
-    a routine step and is answered yes. In scripted mode it returns $true.
+    a routine step and is answered yes, except a -HandsOn question (the person may have to skip
+    a hands-on step at the machine), which is still asked. In scripted mode it returns $true.
     #>
-    param([Parameter(Mandatory)][string]$Question, [string]$Key)
+    param([Parameter(Mandatory)][string]$Question, [string]$Key, [switch]$HandsOn)
     if ($script:AssumeYes) {
         Write-Host "   $Question [y/s/q] y (assumed)"
         return $true
@@ -108,7 +109,7 @@ function Confirm-HpStep {
             Write-Host "   $Question [y/s/q] $(if ($v) { 'y' } else { 's' }) (answered at the start of run-all)"
             return $v
         }
-        if (-not $Key) {
+        if (-not $Key -and -not $HandsOn) {
             Write-Host "   $Question [y/s/q] y (routine step, answered by run-all)"
             return $true
         }
@@ -197,6 +198,58 @@ function Wait-HpEnter {
         return
     }
     if ($null -eq (Read-Host "   $Text Press Enter when done")) { throw 'no answer (end of input)' }
+}
+
+function Test-HpAnswerFromFile {
+    <#
+    True when the up-front answer of -Key came from an answers file written in advance
+    (run-all -Answers), not typed at the machine at the start of run-all.
+    #>
+    param([Parameter(Mandatory)][string]$Key)
+    $f = Get-HpAnswer 'answersFromFile'
+    return ($null -ne $f -and @($f) -contains $Key)
+}
+
+# --- boots in which the application was started -------------------------------------------------
+# One record per user, shared by every output folder and every mode (real, simulated, dry run),
+# so that a test run cannot leave a warm boot that a real cold start would take for a cold one.
+
+function Get-HpBootKey {
+    <# The time of the last boot, UTC, as yyyy-MM-ddTHH:mm:ssZ. #>
+    $os = Get-CimInstance Win32_OperatingSystem
+    return $os.LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Get-HpAppBootsFile {
+    return (Join-Path $env:LOCALAPPDATA 'handuPHASE-sessions\app-started-boots.txt')
+}
+
+function Add-HpAppStartedBoot {
+    <#
+    Records that handuphase is about to be started (or was started) in this boot, with -What
+    saying by whom. Call it just before the application starts.
+    #>
+    param([Parameter(Mandatory)][string]$What)
+    $file = Get-HpAppBootsFile
+    $dir = Split-Path -Parent $file
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    $line = "{0}`t{1}`t{2}" -f (Get-HpBootKey), (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), ($What -replace '\s+', ' ')
+    Add-Content -LiteralPath $file -Value $line -Encoding ASCII
+}
+
+function Get-HpAppStartedBoot {
+    <#
+    The first record of an application start in this boot ("<time> by <what>"), or $null when
+    none is recorded.
+    #>
+    $file = Get-HpAppBootsFile
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    $key = Get-HpBootKey
+    foreach ($l in @(Get-Content -LiteralPath $file)) {
+        $f = $l -split "`t"
+        if ($f.Count -ge 3 -and $f[0] -eq $key) { return ('{0} by {1}' -f $f[1], $f[2]) }
+    }
+    return $null
 }
 
 function New-HpOutDir {

@@ -105,6 +105,7 @@ try {
     $appArgs = @('--tracks', '3', '--settings-dir', $settingsDir)
     Write-HpNote ("command: handuphase {0}" -f ($appArgs -join ' '))
     if (-not (Confirm-HpStep 'Start the application now?')) { throw 'the application was not started' }
+    Add-HpAppStartedBoot 'screen-reader-session'
     $proc = Start-HpProcess -FilePath $exe -Arguments $appArgs
     Start-Sleep -Seconds 3
     if ($proc.HasExited) { throw "the application exited at once (exit code $($proc.ExitCode))" }

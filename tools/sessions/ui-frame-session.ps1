@@ -30,7 +30,9 @@
 .PARAMETER Tracks
     Tracks of the demonstration session (default 64).
 .PARAMETER Scales
-    QT_SCALE_FACTOR values (default 1.0, 1.5, 2.0).
+    QT_SCALE_FACTOR values (default 1.0, 1.5, 2.0), each from 0.5 to 4. Under
+    "powershell -File" give them as one comma-separated argument: -Scales 1.0,1.5,2.0 (separate
+    arguments would bind to other parameters).
 .PARAMETER Simulate
     A short test of this script (run-all -Simulate uses 2 s runs at one scale): the runs are
     real, but the session never counts as prepared and its summary says SIMULATED.
@@ -52,6 +54,22 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
 if (-not (Get-Module HpSession)) { Import-Module (Join-Path $PSScriptRoot 'HpSession.psm1') -DisableNameChecking }
 Set-HpAssumeYes $Yes.IsPresent
+
+# "powershell -File" passes -Scales 1.0,1.5,2.0 as one string: split it.
+$Scales = @($Scales | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$culture = [System.Globalization.CultureInfo]::InvariantCulture
+foreach ($sc in $Scales) {
+    $v = 0.0
+    if (-not [double]::TryParse($sc, [System.Globalization.NumberStyles]::Float, $culture, [ref]$v) -or $v -lt 0.5 -or $v -gt 4) {
+        Write-Host "ui-frame-session: not a scale factor from 0.5 to 4: '$sc'" -ForegroundColor Red
+        exit 2
+    }
+}
+if ($Scales.Count -eq 0) {
+    Write-Host 'ui-frame-session: no scale factor given (-Scales)' -ForegroundColor Red
+    exit 2
+}
+Write-HpNote ("scales:      {0}" -f ($Scales -join ', '))
 
 try {
     $exe = Resolve-HpExecutable -Path $App -What 'handuphase'
@@ -79,6 +97,7 @@ $rigPrepared = $false
 $planBefore = $null
 $highBefore = $false
 $exitCode = 0
+$bootRecorded = $false
 
 function New-FailedRow([string]$Scale, [string]$Window, [string]$Note) {
     # Same columns as a measured row, so that summary.csv keeps one header.
@@ -118,6 +137,7 @@ try {
                 $rows.Add((New-FailedRow $scale $w.Label 'skipped'))
                 continue
             }
+            if (-not $bootRecorded) { Add-HpAppStartedBoot 'ui-frame-session'; $bootRecorded = $true }
             $r = Invoke-HpProcess -FilePath $exe -Arguments $runArgs -Environment @{ QT_SCALE_FACTOR = $scale } `
                 -LogFile (Join-Path $Out "$name.log") -TimeoutSeconds ($Seconds + 120)
             if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $json)) {

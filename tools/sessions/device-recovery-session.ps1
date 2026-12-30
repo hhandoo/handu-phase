@@ -247,7 +247,7 @@ try {
         } else {
             Write-HpNote 'Use any application that takes exclusive mode on the interface, start its playback, then stop it.'
         }
-        if (Confirm-HpStep 'Do the takeover steps?') {
+        if (Confirm-HpStep 'Do the takeover steps?' -HandsOn:(-not $exclusiveAllowed)) {
             for ($i = 1; $i -le $Takeovers; $i++) {
                 Send-Mark "takeover $i start"
                 if ($exclusiveAllowed) {
@@ -273,7 +273,7 @@ try {
     # --- unplug ---
     if ($Unplugs -gt 0) {
         Write-HpStep "unplug and replug the USB audio interface ($Unplugs times)"
-        if (Confirm-HpStep 'Do the unplug steps?') {
+        if (Confirm-HpStep 'Do the unplug steps?' -HandsOn) {
             for ($i = 1; $i -le $Unplugs; $i++) {
                 Send-Mark "unplug $i start"
                 Wait-HpEnter "Unplug $i of ${Unplugs}: unplug the USB audio interface now and wait about 5 s."
@@ -306,7 +306,7 @@ try {
     if ($RateChanges -gt 0) {
         Write-HpStep "device rate changes ($RateChanges)"
         Write-HpNote 'In the Sound control panel: Playback, the interface, Properties, Advanced, Default Format.'
-        if (Confirm-HpStep 'Do the rate steps?') {
+        if (Confirm-HpStep 'Do the rate steps?' -HandsOn) {
             if (-not $scripted -and (Read-HpYesNo 'Open the Sound control panel now?' -Routine)) {
                 $cp = Start-HpProcess -FilePath (Join-Path $env:SystemRoot 'System32\control.exe') -Arguments @('mmsys.cpl')
                 $cp.Dispose()
