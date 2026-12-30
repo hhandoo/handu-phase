@@ -84,7 +84,9 @@ hp_add_core_library(engine
         engine/include/hp/engine/delay_line.hpp
         engine/include/hp/engine/engine.hpp
         engine/include/hp/engine/graph.hpp
+        engine/include/hp/engine/graph_controller.hpp
         engine/include/hp/engine/latency.hpp
+        engine/include/hp/engine/meter.hpp
         engine/include/hp/engine/node.hpp
         engine/include/hp/engine/render_plan.hpp
         engine/include/hp/engine/worker_pool.hpp
@@ -92,7 +94,9 @@ hp_add_core_library(engine
         engine/src/delay_line.cpp
         engine/src/engine.cpp
         engine/src/graph.cpp
+        engine/src/graph_controller.cpp
         engine/src/latency.cpp
+        engine/src/meter.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
         engine/src/xrun.cpp
@@ -100,15 +104,23 @@ hp_add_core_library(engine
         hp::rt
         hp::rtcheck)
 
+# Multi-resolution waveform peak cache for the timeline view.
+hp_add_core_library(peaks
+    SOURCES
+        peaks/include/hp/peaks/peak_cache.hpp
+        peaks/src/peak_cache.cpp)
+
 # Format-neutral plugin interface, placeholder and the graph node that runs a plugin.
 hp_add_core_library(plugin_api
     SOURCES
         plugin_api/include/hp/plugin_api/events.hpp
         plugin_api/include/hp/plugin_api/instance.hpp
         plugin_api/include/hp/plugin_api/placeholder.hpp
+        plugin_api/include/hp/plugin_api/plugin_host.hpp
         plugin_api/include/hp/plugin_api/plugin_node.hpp
         plugin_api/include/hp/plugin_api/types.hpp
         plugin_api/src/placeholder.cpp
+        plugin_api/src/plugin_host.cpp
         plugin_api/src/plugin_node.cpp
         plugin_api/src/types.cpp
     DEPENDS
@@ -200,9 +212,31 @@ hp_add_core_library(project
 target_compile_definitions(hp_project PUBLIC JSON_USE_IMPLICIT_CONVERSIONS=0)
 target_compile_definitions(hp_project PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
 
+# Update check (ADR 0012): release-tag parsing, the strict latest-release decoder, the
+# once-per-start and once-a-day policy, the two-value local state and the check itself. The
+# network request goes through an IUpdateProbe that only the platform layer implements.
+hp_add_core_library(update
+    SOURCES
+        update/include/hp/update/checker.hpp
+        update/include/hp/update/endpoint.hpp
+        update/include/hp/update/policy.hpp
+        update/include/hp/update/response.hpp
+        update/include/hp/update/state.hpp
+        update/include/hp/update/version.hpp
+        update/src/checker.cpp
+        update/src/endpoint.cpp
+        update/src/policy.cpp
+        update/src/response.cpp
+        update/src/state.cpp
+        update/src/version.cpp
+    DEPENDS
+        hp::project
+        Threads::Threads)
+target_compile_definitions(hp_update PRIVATE HP_VERSION_STRING="${PROJECT_VERSION}")
+
 # Convenience target that pulls in every core library.
 add_library(hp_core INTERFACE)
 add_library(hp::core ALIAS hp_core)
 target_link_libraries(hp_core INTERFACE
-    hp::rt hp::rtcheck hp::timing hp::engine hp::plugin_api hp::scan hp::audio hp::render
-    hp::project)
+    hp::rt hp::rtcheck hp::timing hp::engine hp::peaks hp::plugin_api hp::scan hp::audio hp::render
+    hp::project hp::update)

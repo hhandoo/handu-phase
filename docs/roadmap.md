@@ -28,6 +28,64 @@ for it but **has not yet been run there**, and results from any other machine (i
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
 still open.
 
+### M2.5 status
+
+**DONE:** the shell (`handuphase`, built with `HP_BUILD_UI=ON`) with docks for the transport,
+track list and mixer around the timeline, which fills the rest of the window; it opens a project
+folder read-only and runs the engine without an audio device. The dense view (timeline peaks from
+the peak cache, and level meters fed through lock-free rings) is drawn on the Qt Quick scene
+graph. Accessibility names, roles and values, layout persistence and the measure mode are in
+place and tested on the offscreen platform. Frame-time runs at three display scales and three
+cold starts are recorded in [measurements/m2.5-ui.md](measurements/m2.5-ui.md) as a RIG-A
+substitute for RIG-B (one 3840x2160 monitor at 175 %, discrete GPU); they meet the goal there.
+
+**BLOCKED:**
+
+- The frame-time gate itself, until the same runs are made on RIG-B (the reference machine is
+  not available).
+- Screen-reader sessions with Narrator and NVDA, for the project owner; the accessibility tree is
+  checked by the UI tests only.
+
+**Open:** the CI job `windows-ui` has not yet passed on GitHub. It installs Qt with
+`tools/ci/fetch_qt.py`, which downloads only the archives pinned by SHA-256 in
+`tools/ci/qt-6.12.1-msvc2022_64.json` and checks every digest before extracting anything; no
+package index is involved.
+
+### M2.6 status
+
+**DONE (as a dry run, nothing published):**
+
+- The update check (ADR 0012): version and response handling, policy and stored state
+  (`src/core/update`); the Windows request through WinHTTP (`src/platform/win`), which only the
+  application links; and in the UI the first-start question with two equal choices and nothing
+  pre-selected, the settings switch (File > Settings) with "Check now" and "Open releases page",
+  and a notice-only result whose "View release" button opens an address assembled from the fixed
+  repository address and the validated tag. The check runs on a background thread after
+  start-up. A loopback test records the exact request; UI tests cover the question, the switch and
+  the notice with a fake probe.
+- The curated deployment with its allow-list, now including `handuphase.exe` and its Qt
+  libraries; the SBOM and notices; the About box and the licence page, which show the package's
+  generated `NOTICES.txt` (checked byte for byte by the dry run); the socket check of every
+  shipped program, including the real application on the offscreen platform with the update
+  check off (first start unanswered, and "Leave off" stored); the reproducible source bundle
+  (`tools/release`, [release.md](release.md)). The application loads Qt plug-ins only from its
+  own folder; the plug-in path variables and `-platformpluginpath` are ignored, which the dry run
+  checks.
+- The result "no connections with the update check off" comes from sampling the socket tables
+  while the application runs on the offscreen platform with the software Qt Quick back end. That
+  sampling cannot see sockets that open and close between two samples, or name lookups that the
+  system resolver makes on the application's behalf, so the gate "with the update check off, no
+  connections are made" stays open until the packet capture (BLOCKED, below) is done.
+- CI: the job `release-dry-run` runs the dry run without the UI on every push, and `windows-ui`
+  runs it with the UI; neither has run on GitHub yet.
+
+**BLOCKED:**
+
+- Packet capture of a clean installation, and the capture of the real request to
+  `api.github.com`: they need administrator rights and a network-connected test machine.
+- The signed-swap test: it needs a test signing certificate, and who signs releases is not
+  decided (D-65).
+
 ## Not in M2
 
 - Plugin formats other than CLAP.

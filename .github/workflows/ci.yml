@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 #
 # Continuous integration: repository checks, a configure that fetches every dependency and
-# verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl) and Linux
+# verifies its pin, Windows builds (MSVC debug, release and AddressSanitizer, clang-cl), a Windows
+# build of the Qt UI with its tests on the offscreen platform, and Linux
 # builds (GCC release, Clang with AddressSanitizer + UndefinedBehaviorSanitizer, Clang with
 # ThreadSanitizer), the project-saving kill test, time-boxed libFuzzer runs of the project-format
-# targets (longer on the weekly schedule) and of the scanner decoders (clang-cl). Rules for this
+# targets (longer on the weekly schedule) and of the scanner decoders (clang-cl), and the release
+# mechanics dry run (nothing published). Rules for this
 # file are in .github/workflows/README.md and are enforced by tools/ci/check_action_pins.py.
 
 name: CI
@@ -219,9 +221,120 @@ jobs:
             "out/build/$env:PRESET/src/tools/hp-timing-harness.exe",
             "out/build/$env:PRESET/src/scanner/hp-scanner.exe",
             "out/build/$env:PRESET/tests/hp_plugin_clap_tests.exe",
-            "out/build/$env:PRESET/tests/hp_scanner_win_tests.exe")
+            "out/build/$env:PRESET/tests/hp_scanner_win_tests.exe",
+            "out/build/$env:PRESET/tests/hp_update_probe_tests.exe")
           ./tools/ci/check_hardening.ps1 -Path $bins @extra
           $rc = $LASTEXITCODE; "check_hardening (platform) exit code: $rc"; exit $rc
+
+  # Release mechanics dry run (roadmap M2.6): curated deployment of a release build against the
+  # allow-list, SBOM and notices, hardening of the shipped programs, the update probe's loopback
+  # request test, socket sampling of the shipped programs with the update check off, and the
+  # reproducible source bundle (tools/release/dry_run.py, docs/release.md). Nothing is uploaded,
+  # signed or published; the job keeps no artifacts beyond its log. This job builds without the UI
+  # (no Qt on the runner); the windows-ui job runs the same dry run with the UI in the package.
+  release-dry-run:
+    name: Release dry run (Windows, nothing published)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          ./tools/ci/export_msvc_env.ps1
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      - name: Configure
+        run: |
+          cmake --preset win-msvc-release
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build --preset win-msvc-release
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Dry run
+        run: |
+          python -I tools/release/dry_run.py --build-dir out/build/win-msvc-release --out out/release-dry-run
+          $rc = $LASTEXITCODE; "dry run exit code: $rc"; exit $rc
+
+  # The Qt user interface (HP_BUILD_UI=ON): Qt 6.12.1 for MSVC with the LGPL modules it needs
+  # only (the qtbase and qtdeclarative archives), an MSVC release build of everything including
+  # handuphase.exe, the UI tests on the offscreen platform, the import and hardening checks of both
+  # UI executables, and the release dry run with the real UI in the package (deployment with
+  # windeployqt, Qt licence policy, the packaged notices shown by the application, and the socket
+  # check of handuphase.exe with the update check off). Nothing is uploaded or published.
+  windows-ui:
+    name: Windows UI and release dry run with the UI (Qt 6.12.1, win-msvc-release)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PRESET: win-msvc-release
+      BUILD_DIR: out/build/ui
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the MSVC developer environment
+        run: |
+          ./tools/ci/export_msvc_env.ps1
+          $rc = $LASTEXITCODE; "export_msvc_env exit code: $rc"; exit $rc
+
+      # Installs only the qtbase and qtdeclarative archives (Core, Gui, Widgets, Test, Qml, Quick
+      # and their plug-ins) and the licence texts of their source tarballs (plus the qtsvg source tarball, whose LICENSES folder holds texts that the qtbase licence data cites), from the files pinned
+      # by SHA-256 in tools/ci/qt-6.12.1-msvc2022_64.json. Every file is checked before anything
+      # is extracted; the runner's 7z unpacks the binary archives. No add-on module is requested
+      # and no package index is used. Sets QT_ROOT_DIR.
+      - name: Install Qt
+        run: |
+          python -I tools/ci/fetch_qt.py --manifest tools/ci/qt-6.12.1-msvc2022_64.json --out "$env:RUNNER_TEMP/Qt" --downloads "$env:RUNNER_TEMP/qt-downloads"
+          $rc = $LASTEXITCODE; "fetch_qt exit code: $rc"; exit $rc
+
+      - name: Configure
+        run: |
+          cmake --preset $env:PRESET -B $env:BUILD_DIR -DHP_BUILD_UI=ON "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          $rc = $LASTEXITCODE; "configure exit code: $rc"; exit $rc
+
+      - name: Build
+        run: |
+          cmake --build $env:BUILD_DIR
+          $rc = $LASTEXITCODE; "build exit code: $rc"; exit $rc
+
+      - name: Test
+        run: |
+          ctest --test-dir $env:BUILD_DIR -L ui --output-on-failure --no-tests=error
+          $rc = $LASTEXITCODE; "test exit code: $rc"; exit $rc
+
+      # handuphase.exe and the UI tests may import the run-time and platform libraries and the
+      # allowed Qt modules only.
+      - name: Check binary imports
+        run: |
+          python -I tools/ci/check_osfree.py --no-sources --ui-binary "$env:BUILD_DIR/ui/handuphase.exe" --ui-binary "$env:BUILD_DIR/ui/hp_ui_tests.exe"
+          $rc = $LASTEXITCODE; "check_osfree exit code: $rc"; exit $rc
+
+      - name: Check UI binary hardening
+        run: |
+          $bins = @("$env:BUILD_DIR/ui/handuphase.exe", "$env:BUILD_DIR/ui/hp_ui_tests.exe")
+          ./tools/ci/check_hardening.ps1 -Path $bins
+          $rc = $LASTEXITCODE; "check_hardening (ui) exit code: $rc"; exit $rc
+
+      - name: Release dry run with the UI
+        run: |
+          python -I tools/release/dry_run.py --build-dir $env:BUILD_DIR --out out/release-dry-run-ui --qt-dir $env:QT_ROOT_DIR
+          $rc = $LASTEXITCODE; "dry run exit code: $rc"; exit $rc
 
   # Coverage-guided fuzzing of the scanner-protocol and scan-cache decoders (ADR 0013 rule 2),
   # with libFuzzer from the clang-cl toolchain. Every build also replays a fixed mutation run
@@ -333,7 +446,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [document, json, bundle_path]
+        target: [document, json, bundle_path, update_response]
     defaults:
       run:
         shell: bash
@@ -369,6 +482,7 @@ jobs:
           set +e
           case "$TARGET" in
             bundle_path) seeds=tests/fuzz/corpus/bundle_path ;;
+            update_response) seeds=tests/fuzz/corpus/update_response ;;
             *) seeds=tests/fuzz/corpus/document ;;
           esac
           mkdir -p out/fuzz/corpus out/fuzz/crashes

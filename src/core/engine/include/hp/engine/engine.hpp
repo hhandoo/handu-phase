@@ -6,6 +6,7 @@
 //
 //   node.hpp         processing-node interface
 //   graph.hpp        graph description and the plan compiler (cycle rejection, latency compensation)
+//   graph_controller.hpp  main-thread graph owner: prepare, publish, restart a node out of the plan
 //   render_plan.hpp  immutable compiled plan and the dependency-counter scheduler
 //   worker_pool.hpp  abstract worker pool, inline and portable implementations
 //   delay_line.hpp   latency-compensation delay line

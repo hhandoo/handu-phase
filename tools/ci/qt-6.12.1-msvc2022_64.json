@@ -1,0 +1,38 @@
+{
+  "qt_version": "6.12.1",
+  "arch_dir": "msvc2022_64",
+  "binaries": [
+    {
+      "module": "qtbase",
+      "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+      "sha256": "7e96dac9569f350c4e328be9f4a53ed18175ebfeec3e997cdd16832582ceb71e",
+      "marker": "bin/Qt6Core.dll"
+    },
+    {
+      "module": "qtdeclarative",
+      "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtdeclarative-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+      "sha256": "00e0c3b59893fdb19379a50d695a795ba0264c5038c99b6f291f5b42752ebbe1",
+      "marker": "bin/Qt6Qml.dll"
+    }
+  ],
+  "sources": [
+    {
+      "module": "qtbase",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz",
+      "sha256": "cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53",
+      "top": "qtbase-everywhere-src-6.12.1"
+    },
+    {
+      "module": "qtdeclarative",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtdeclarative-everywhere-src-6.12.1.tar.xz",
+      "sha256": "91853e52d7ba958bfd85ea46b5efcf4a3b28b02e7bcd0e7c97a7b797ed6d1ecc",
+      "top": "qtdeclarative-everywhere-src-6.12.1"
+    },
+    {
+      "module": "qtsvg",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtsvg-everywhere-src-6.12.1.tar.xz",
+      "sha256": "6a7157a9a0556a129ae6582c7fbe57a0d6c0b83083cfcbd38d5d4a93b30c46e1",
+      "top": "qtsvg-everywhere-src-6.12.1"
+    }
+  ]
+}

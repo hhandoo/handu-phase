@@ -41,3 +41,28 @@ target_compile_definitions(hp_platform_win PRIVATE
     _WIN32_WINNT=0x0A00)
 hp_target_defaults(hp_platform_win)
 set_target_properties(hp_platform_win PROPERTIES FOLDER "platform")
+
+# The update check's network probe (ADR 0012) is a library of its own so that only the program
+# that offers the check links WinHTTP: the scanner, the plugin host, the renderer and the
+# command-line tools never do. Tests compile src/update_probe.cpp again with
+# HP_UPDATE_PROBE_TESTING to reach a loopback server (tests/CMakeLists.txt).
+add_library(hp_update_probe_win STATIC
+    include/hp/platform/win/update_probe.hpp
+    src/update_probe.cpp
+    src/update_probe_internal.hpp)
+add_library(hp::update_probe_win ALIAS hp_update_probe_win)
+target_include_directories(hp_update_probe_win PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_link_libraries(hp_update_probe_win
+    PUBLIC
+        hp::update
+    PRIVATE
+        winhttp)
+target_compile_definitions(hp_update_probe_win PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _WIN32_WINNT=0x0A00)
+hp_target_defaults(hp_update_probe_win)
+set_target_properties(hp_update_probe_win PROPERTIES FOLDER "platform")

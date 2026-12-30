@@ -14,6 +14,10 @@
      --platform-binary PATH  a platform-layer test binary (hp_platform_win_tests): the run-time
                              allow-list plus the operating-system libraries that the platform
                              layer is allowed to use (PE_PLATFORM_ALLOWED, ELF_PLATFORM_ALLOWED).
+     --ui-binary PATH        a UI binary (handuphase.exe, hp_ui_tests.exe): the platform
+                             allow-list plus the Qt modules on the allow-list of
+                             docs/third-party.md#qt-module-policy (PE_UI_ALLOWED), so that a
+                             Qt module outside the LGPL allow-list cannot be linked unnoticed.
    Imports are read with:
      PE (Windows):  dumpbin /dependents if it is on PATH, otherwise llvm-readobj
                     --coff-imports (or the tool given with --readobj).
@@ -118,11 +122,25 @@ PE_PLATFORM_ALLOWED = PE_ALLOWED + [
 ]
 ELF_PLATFORM_ALLOWED = list(ELF_ALLOWED)  # the POSIX layer needs only the C and C++ run-time
 
+# Qt modules the UI may link directly (debug builds add 'd' before '.dll'). This mirrors
+# HP_QT_ALLOWED_MODULES in cmake/HpQt.cmake and the module policy in docs/third-party.md; OpenGL
+# and Network are allowed there only as load-time dependencies of Qml and Quick, so handuPHASE
+# binaries must not import them directly.
+QT_UI_MODULES = ("Core", "Gui", "Widgets", "Svg", "Qml", "QmlMeta", "QmlModels", "QmlWorkerScript",
+                 "Quick", "QuickWidgets", "QuickControls2", "QuickTemplates2", "Test")
+PE_UI_ALLOWED = PE_PLATFORM_ALLOWED + [
+    re.compile(rf"Qt6{module}d?\.dll", re.IGNORECASE) for module in QT_UI_MODULES
+] + [
+    re.compile(r"winhttp\.dll", re.IGNORECASE),  # the update check of handuphase.exe (ADR 0012)
+]
+
 ALLOW_LISTS = {
     ("core", "pe"): (PE_ALLOWED, "PE run-time"),
     ("core", "elf"): (ELF_ALLOWED, "ELF run-time"),
     ("platform", "pe"): (PE_PLATFORM_ALLOWED, "PE platform"),
     ("platform", "elf"): (ELF_PLATFORM_ALLOWED, "ELF platform"),
+    ("ui", "pe"): (PE_UI_ALLOWED, "PE UI"),
+    ("ui", "elf"): (ELF_PLATFORM_ALLOWED, "ELF platform"),
 }
 
 
@@ -268,9 +286,13 @@ def main() -> int:
     parser.add_argument("--platform-binary", action="append", type=Path, default=[],
                         help="built platform-layer test binary whose imports to check against "
                              "the platform allow-list (repeatable)")
+    parser.add_argument("--ui-binary", action="append", type=Path, default=[],
+                        help="built UI binary whose imports to check against the UI allow-list "
+                             "(platform allow-list plus the allowed Qt modules; repeatable)")
     parser.add_argument("--readobj", help="path to llvm-readobj to use for PE files")
     parser.add_argument("--no-sources", action="store_true",
-                        help="check only the binaries given with --binary and --platform-binary")
+                        help="check only the binaries given with --binary, --platform-binary "
+                             "and --ui-binary")
     args = parser.parse_args()
 
     status = 0
@@ -295,7 +317,8 @@ def main() -> int:
         print(f"{NAME}: {checked} core source file(s) among {describe_selection(args)} checked "
               "for includes")
 
-    binaries = [(b, "core") for b in args.binary] + [(b, "platform") for b in args.platform_binary]
+    binaries = ([(b, "core") for b in args.binary] + [(b, "platform") for b in args.platform_binary]
+                + [(b, "ui") for b in args.ui_binary])
     for binary, kind in binaries:
         binary_findings, binary_status = check_binary(binary, args.readobj, kind)
         findings.extend(binary_findings)

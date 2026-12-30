@@ -23,6 +23,7 @@ option(HP_HARDENING "Enable compiler and linker hardening flags" ON)
 set(HP_SANITIZERS "" CACHE STRING
     "Semicolon-separated sanitizers to enable: address, undefined, thread (empty for none)")
 option(HP_FUZZ "Build the fuzz targets as libFuzzer binaries (clang only); otherwise they are built as corpus-replay tests" OFF)
+option(HP_BUILD_UI "Build the Qt user interface (Windows; needs Qt 6 through CMAKE_PREFIX_PATH)" OFF)
 set(HP_KILL_TEST_ITERATIONS "100" CACHE STRING
     "Number of kills in the project-saving kill test run by ctest")
 
@@ -57,6 +58,9 @@ if(HP_FUZZ)
 endif()
 
 include(Dependencies)
+if(HP_BUILD_UI)
+    include(HpQt)
+endif()
 
 if(HP_BUILD_TESTS)
     enable_testing()
@@ -83,6 +87,10 @@ if(WIN32)
 endif()
 
 add_subdirectory(src/tools)
+
+if(HP_BUILD_UI)
+    add_subdirectory(src/ui)
+endif()
 
 if(HP_BUILD_TESTS)
     add_subdirectory(tests)
