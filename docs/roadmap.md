@@ -41,9 +41,18 @@ arrived after the block was done, because the test graph's blocks cost well unde
 their 10 ms). Parallel rendering is therefore now gated on measured block cost: a block below
 the larger of 25 % of its budget and 0.5 ms renders on the audio thread without waking any
 helper, and an expensive block asks for helpers in proportion to its cost (ADR 0007).
-`hp-timing-harness` prints the gate counters, and `--node-cost-us N` makes the test graph
-heavier so that the parallel path is exercised on the device. A 10-minute run with the gate is
-still to do.
+A block whose own cost reaches its budget makes the next block a one-off parallel probe, so a
+step above the budget costs one late block instead of two. `hp-timing-harness` prints the gate
+counters; `--node-cost-us N` makes the test graph heavier so that the parallel path is
+exercised on the device, and `--insert-cost-us N` makes only the edited insert node heavier, so
+that the cost changes with every edit. Short device runs (60 s each, on a development machine,
+not the reference machine, so not evidence) with the gate: the plain graph ran every block on
+the audio thread with no xruns; a 32 x 400 us graph (about 12.8 ms of node work per 10 ms
+block, which one thread cannot finish in time) rendered every block in parallel with no
+deadline misses in two runs, one of which had 4 late starts while the helpers kept the machine
+busy; and a 3 ms insert node switched the gate 20 times over 20 edits with no xruns. These
+runs say little about a failure rate as low as the earlier run's: the 10-minute run with the
+gate, the acceptance criterion, is still to do.
 
 ### M2.5 status
 

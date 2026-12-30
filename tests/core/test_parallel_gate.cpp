@@ -109,7 +109,7 @@ TEST_CASE("ParallelGate keeps cheap blocks serial and never shares a chain", "[e
     CHECK(gate.decide(kFrames, kRate, 16, 7) == 7);
 }
 
-TEST_CASE("ParallelGate follows a sustained rise within two blocks and ignores a single outlier",
+TEST_CASE("ParallelGate goes parallel on the third block of a sustained rise and ignores a single outlier",
           "[engine][gate]") {
     ParallelGate gate(ParallelGateOptions{}, kTicksPerSecond);
     settle(gate, 300);
@@ -140,6 +140,93 @@ TEST_CASE("ParallelGate follows a sustained rise within two blocks and ignores a
     CHECK(fast.decide(kFrames, kRate, 16, 7) == 0);
     fast.observe(4'000);
     CHECK(fast.decide(kFrames, kRate, 16, 7) == 7);
+}
+
+TEST_CASE("ParallelGate probes in parallel once after an over-budget block", "[engine][gate]") {
+    ParallelGate gate(ParallelGateOptions{}, kTicksPerSecond);
+    REQUIRE(gate.budget_ticks(kFrames, kRate) == 10'000);
+    CHECK(gate.budget_ticks(kFrames, 0.0) == 0);
+    settle(gate, 300);
+    REQUIRE(gate.decide(kFrames, kRate, 16, 7) == 0);
+
+    // A single over-budget block (here an outlier): the next block alone is a parallel probe, the
+    // mode and the estimate do not change, and the gate is serial again after it.
+    gate.observe(30'000, kFrames, kRate);
+    CHECK(gate.estimate() < 30'000);
+    CHECK(gate.decide(kFrames, kRate, 16, 7) == 7); // helpers for 30 ms, capped
+    CHECK_FALSE(gate.parallel_mode());
+    CHECK(gate.probes() == 1);
+    gate.observe(300, kFrames, kRate);
+    CHECK(gate.decide(kFrames, kRate, 16, 7) == 0);
+    CHECK(gate.switches() == 0);
+    CHECK(gate.estimate() <= 300);
+
+    // A probe is used once, even if no block is observed in between.
+    gate.observe(12'000, kFrames, kRate);
+    CHECK(gate.decide(kFrames, kRate, 16, 3) == 3);
+    CHECK(gate.decide(kFrames, kRate, 16, 3) == 0);
+    CHECK(gate.probes() == 2);
+
+    // A real step above the budget (12 ms of a 10 ms block): the probe block measures it again,
+    // which confirms the rise, so only the first block was late.
+    ParallelGate step(ParallelGateOptions{}, kTicksPerSecond);
+    settle(step, 300);
+    step.observe(12'000, kFrames, kRate); // late, rendered serially
+    CHECK(step.decide(kFrames, kRate, 16, 7) == 7); // probe
+    step.observe(12'000, kFrames, kRate);
+    CHECK(step.estimate() == 12'000);
+    CHECK(step.decide(kFrames, kRate, 16, 7) == 7); // parallel mode now
+    CHECK(step.parallel_mode());
+    CHECK(step.switches() == 1);
+    CHECK(step.probes() == 1);
+
+    // Below the budget no probe is armed: confirmation applies (4 ms of 10 ms).
+    ParallelGate below(ParallelGateOptions{}, kTicksPerSecond);
+    settle(below, 300);
+    below.observe(4'000, kFrames, kRate);
+    CHECK(below.decide(kFrames, kRate, 16, 7) == 0);
+    CHECK(below.probes() == 0);
+
+    // In parallel mode a probe raises the helper count for one block.
+    ParallelGate busy(ParallelGateOptions{}, kTicksPerSecond);
+    settle(busy, 3'000);
+    REQUIRE(busy.decide(kFrames, kRate, 16, 15) == 5); // ceil(3000 / 500) - 1
+    busy.observe(11'000, kFrames, kRate);
+    CHECK(busy.decide(kFrames, kRate, 16, 15) == 15); // ceil(11000 / 500) - 1, capped
+    busy.observe(3'000, kFrames, kRate);
+    CHECK(busy.decide(kFrames, kRate, 16, 15) == 5);
+    CHECK(busy.probes() == 0); // counted only when a probe makes a serial-mode block parallel
+
+    // No probe without a budget, without confirmation (the estimate follows at once) or when
+    // forced (always parallel anyway).
+    ParallelGate unknown(ParallelGateOptions{}, kTicksPerSecond);
+    unknown.observe(30'000, kFrames, 0.0);
+    CHECK(unknown.decide(kFrames, 0.0, 16, 7) == 0);
+    ParallelGateOptions eager;
+    eager.confirm_rise = false;
+    ParallelGate fast(eager, kTicksPerSecond);
+    fast.observe(12'000, kFrames, kRate);
+    CHECK(fast.decide(kFrames, kRate, 16, 7) == 7);
+    CHECK(fast.probes() == 0);
+    ParallelGate forced(ParallelGateOptions::always_parallel(), kTicksPerSecond);
+    forced.observe(30'000, kFrames, kRate);
+    CHECK(forced.decide(kFrames, kRate, 16, 7) == 7);
+    CHECK(forced.probes() == 0);
+}
+
+TEST_CASE("ParallelGate without a known budget uses the floor, or never goes parallel", "[engine][gate]") {
+    ParallelGateOptions no_floor;
+    no_floor.min_parallel_us = 0.0; // budget_fraction stays 0.25: not forced
+    ParallelGate gate(no_floor, kTicksPerSecond);
+    CHECK_FALSE(gate.forced());
+    CHECK(gate.enter_threshold(kFrames, kRate) == 2'500);
+    CHECK(gate.enter_threshold(kFrames, 0.0) == std::numeric_limits<std::uint64_t>::max());
+    CHECK(gate.enter_threshold(kFrames, std::numeric_limits<double>::quiet_NaN()) ==
+          std::numeric_limits<std::uint64_t>::max());
+    settle(gate, 50'000);
+    CHECK(gate.decide(kFrames, 0.0, 16, 7) == 0);
+    CHECK(gate.decide(kFrames, std::numeric_limits<double>::quiet_NaN(), 16, 7) == 0);
+    CHECK(gate.decide(kFrames, kRate, 16, 7) == 7); // a known budget again
 }
 
 TEST_CASE("ParallelGate falls slowly and does not flap around the threshold", "[engine][gate]") {
@@ -299,7 +386,7 @@ TEST_CASE("RenderPlan sums node times across helpers in a parallel block", "[eng
 
 // ---- the Engine ---------------------------------------------------------------------------------
 
-TEST_CASE("Engine renders cheap blocks serially and goes parallel two blocks after a rise",
+TEST_CASE("Engine renders cheap blocks serially and goes parallel on the third block of a rise",
           "[engine][gate][front]") {
     FakeClock clock;
     clock.node_cost = 20; // 16 nodes: 320 us per block
@@ -361,6 +448,140 @@ TEST_CASE("Engine renders cheap blocks serially and goes parallel two blocks aft
     CHECK(after_drop <= 80);
     CHECK(engine.gate_switches() == 2);
     CHECK(engine.serial_by_cost_blocks() + engine.parallel_blocks() == 702);
+}
+
+TEST_CASE("Engine carries the cost estimate across plan switches", "[engine][gate][front]") {
+    FakeClock clock;
+    RecordingPool recording(15);
+    recording.requests.reserve(4096);
+    EngineConfig config;
+    config.pool = &recording;
+    config.cost_clock = clock.cost_clock();
+    Engine engine(config);
+    std::vector<float> out(kFrames);
+    float* rows[1] = {out.data()};
+    std::int64_t t = 0;
+    const auto block = [&] {
+        engine.process(BlockContext{kFrames, t, kRate}, rows, 1);
+        t += kFrames;
+    };
+    const auto publish = [&](NodeId width) {
+        CompileResult r = compile_plan(cost_graph(clock, width));
+        REQUIRE(r);
+        engine.publish(std::move(r.plan));
+    };
+    clock.node_cost = 100;
+
+    // A light plan (4 x 100 us), then a heavy one (16 x 100 us = 1.6 ms, below the 2.5 ms
+    // threshold) and a heavier one (16 x 200 us = 3.2 ms, above it but within the budget): the
+    // estimate follows each new plan like any sustained rise.
+    publish(4);
+    for (int i = 0; i < 100; ++i) {
+        block();
+    }
+    CHECK(engine.cost_estimate_ticks() == 400);
+    publish(16);
+    block();
+    block();
+    CHECK(engine.cost_estimate_ticks() == 1'600);
+    CHECK(recording.requests.empty());
+    clock.node_cost = 200;
+    block(); // first block of the costlier work: serial, not yet trusted
+    block(); // confirms
+    CHECK(recording.requests.empty());
+    block();
+    REQUIRE(recording.requests.size() == 1);
+    CHECK(recording.requests[0] == 6); // ceil(3200 / 500) - 1
+
+    // Heavy to light: the estimate carries over and decays, so the light plan is rendered in
+    // parallel for a while (its parallelism caps the request), then serially.
+    publish(4);
+    block();
+    REQUIRE(recording.requests.size() == 2);
+    CHECK(recording.requests[1] == 3); // parallelism 4 - 1
+    const std::size_t before = recording.requests.size();
+    for (int i = 0; i < 300; ++i) {
+        block();
+    }
+    const std::size_t parallel_after_swap = recording.requests.size() - before;
+    CHECK(parallel_after_swap >= 30); // 3200 -> 1500 at 1/64 per block: about 48 blocks
+    CHECK(parallel_after_swap <= 60);
+    CHECK_FALSE(engine.gate_forced());
+    CHECK(engine.gate_switches() == 2);
+    CHECK(engine.cost_estimate_ticks() < 1'000);
+
+    // Light to a plan whose first block is over budget (16 x 700 us = 11.2 ms of 10 ms): the
+    // late block makes the next one a probe, which confirms the rise.
+    clock.node_cost = 700;
+    publish(16);
+    const std::size_t base = recording.requests.size();
+    block(); // late, serial: nothing was known about the new cost
+    CHECK(recording.requests.size() == base);
+    block(); // probe
+    REQUIRE(recording.requests.size() == base + 1);
+    CHECK(recording.requests[base] == 15);
+    CHECK(engine.gate_probes() == 1);
+    block(); // parallel mode
+    REQUIRE(recording.requests.size() == base + 2);
+    CHECK(engine.gate_switches() == 3);
+    CHECK(engine.gate_probes() == 1);
+}
+
+TEST_CASE("Engine gates each chunk of a long callback on the chunk's own budget", "[engine][gate][front]") {
+    FakeClock clock;
+    clock.node_cost = 50; // 16 nodes: 800 us per chunk, whatever its length
+    RecordingPool recording(15);
+    recording.requests.reserve(256);
+    EngineConfig config;
+    config.pool = &recording;
+    config.cost_clock = clock.cost_clock();
+    Engine engine(config);
+    CompileResult r = compile_plan(cost_graph(clock, 16, 128)); // a 480-frame callback: 128, 128, 128, 96
+    REQUIRE(r);
+    engine.publish(std::move(r.plan));
+    std::vector<float> out(kFrames);
+    float* rows[1] = {out.data()};
+    // A 128-frame chunk has a 2.67 ms budget, so its threshold is 667 us (a 96-frame chunk: the
+    // 500 us floor), and 800 us is above both. Against the whole callback's 10 ms budget the
+    // threshold would be 2.5 ms and the blocks would stay serial.
+    engine.process(BlockContext{kFrames, 0, kRate}, rows, 1);
+    CHECK(recording.requests.size() == 2); // chunks 1 and 2 serial (rise confirmed by chunk 2)
+    CHECK(engine.serial_by_cost_blocks() == 2);
+    CHECK(engine.parallel_blocks() == 2);
+    for (int i = 1; i < 10; ++i) {
+        engine.process(BlockContext{kFrames, std::int64_t{i} * kFrames, kRate}, rows, 1);
+    }
+    CHECK(engine.parallel_blocks() == 38);
+    CHECK(std::all_of(recording.requests.begin(), recording.requests.end(), [](unsigned h) { return h == 1; }));
+}
+
+TEST_CASE("Engine ignores a zero-frame callback in the cost gate", "[engine][gate][front]") {
+    FakeClock clock;
+    clock.node_cost = 20;
+    RecordingPool recording(15);
+    recording.requests.reserve(16);
+    EngineConfig config;
+    config.pool = &recording;
+    config.cost_clock = clock.cost_clock();
+    Engine engine(config);
+    CompileResult r = compile_plan(cost_graph(clock, 16));
+    REQUIRE(r);
+    engine.publish(std::move(r.plan));
+    std::vector<float> out(kFrames);
+    float* rows[1] = {out.data()};
+    engine.process(BlockContext{kFrames, 0, kRate}, rows, 1);
+    engine.process(BlockContext{kFrames, kFrames, kRate}, rows, 1);
+    REQUIRE(engine.cost_estimate_ticks() == 320);
+    clock.node_cost = 250; // 4 ms
+    engine.process(BlockContext{kFrames, 2 * kFrames, kRate}, rows, 1);
+    // A zero-frame callback renders nothing, is not observed and so does not reset the pending
+    // confirmation of the rise.
+    engine.process(BlockContext{0, 3 * kFrames, kRate}, rows, 1);
+    CHECK(engine.serial_by_cost_blocks() == 3);
+    engine.process(BlockContext{kFrames, 3 * kFrames, kRate}, rows, 1);
+    CHECK(engine.cost_estimate_ticks() == 4'000);
+    engine.process(BlockContext{kFrames, 4 * kFrames, kRate}, rows, 1);
+    CHECK(recording.requests.size() == 1);
 }
 
 TEST_CASE("Engine never asks the pool for a chain, however expensive", "[engine][gate][front]") {

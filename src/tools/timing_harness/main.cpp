@@ -21,6 +21,9 @@
 //   * --node-cost-us N makes each of the 32 track nodes (16 sources, 16 filters) also do about
 //     N microseconds of deterministic arithmetic per block (calibrated once at start-up), so that
 //     a heavier graph exercises the parallel path on the device; the audio is unchanged;
+//   * --insert-cost-us N does the same for the edited insert node only, so that the block cost
+//     changes with every edit and the gate's switching between serial and parallel is exercised
+//     on the device (the insert sits in a chain, so its own cost is never shared);
 //   * while it plays, a non-real-time thread alternately inserts and removes a processing node
 //     (--edits times, evenly spread), compiling and publishing a new render plan each time;
 //   * counts late starts, deadline misses and discontinuities (engine xrun counter), device
@@ -35,8 +38,10 @@
 // preempted audio thread would), to check that such a run fails.
 //
 // Besides the xrun counters it prints the worker-pool counters and the cost-gate counters (blocks
-// rendered serially because they were cheap, parallel blocks, helpers requested, the cost
-// estimate and the largest block cost).
+// rendered serially because they were cheap, blocks handed to the pool with helpers requested,
+// of which the pool may still have run some on the audio thread alone (its "serial runs"), probe
+// blocks after an over-budget block, helpers requested, mode switches, the cost estimate and the
+// largest block cost).
 //
 // Exit status: 0 all runs passed, 1 a run failed, 2 usage or set-up error.
 
@@ -84,6 +89,7 @@ struct Options {
     bool simulate = false;
     unsigned simulate_stall_ms = 0; // 0: none
     unsigned node_cost_us = 0;      // 0: the plain test graph
+    unsigned insert_cost_us = 0;    // 0: a plain insert node
 };
 
 template <class T>
@@ -105,7 +111,7 @@ bool exclusive_allowed() {
 void usage() {
     std::cerr << "usage: hp-timing-harness [--runs N] [--minutes M | --seconds S] [--edits N] [--period FRAMES]\n"
                  "                         [--rate HZ] [--mode shared|exclusive] [--device ID] [--workers N]\n"
-                 "                         [--node-cost-us N] [--simulate [--simulate-stall MS]]\n";
+                 "                         [--node-cost-us N] [--insert-cost-us N] [--simulate [--simulate-stall MS]]\n";
 }
 
 std::optional<Options> parse(int argc, char** argv) {
@@ -121,12 +127,12 @@ std::optional<Options> parse(int argc, char** argv) {
                 return std::nullopt;
             }
             o.simulate_stall_ms = *v;
-        } else if (a == "--node-cost-us") {
+        } else if (a == "--node-cost-us" || a == "--insert-cost-us") {
             const auto v = number<unsigned>(next());
-            if (!v || *v > 5000) {
+            if (!v || *v > (a == "--node-cost-us" ? 5000u : 50000u)) {
                 return std::nullopt;
             }
-            o.node_cost_us = *v;
+            (a == "--node-cost-us" ? o.node_cost_us : o.insert_cost_us) = *v;
         } else if (a == "--runs") {
             const auto v = number<unsigned>(next());
             if (!v || *v == 0) {
@@ -239,16 +245,18 @@ struct GraphNodes {
     std::vector<std::shared_ptr<engine::Node>> filters;
     std::vector<std::shared_ptr<engine::Node>> groups;
     std::shared_ptr<engine::Node> master = std::make_shared<render::Mixer>();
-    std::shared_ptr<engine::Node> insert = std::make_shared<render::OnePole>(8, 0.6f); // the "plugin"
+    std::shared_ptr<engine::Node> insert; // the "plugin"
 
-    explicit GraphNodes(unsigned node_cost_us) {
-        const std::uint64_t iterations = std::uint64_t{node_cost_us} * burn_iterations_per_us;
-        const auto costly = [&](std::shared_ptr<engine::Node> node) -> std::shared_ptr<engine::Node> {
+    GraphNodes(unsigned node_cost_us, unsigned insert_cost_us) {
+        const auto costly_by = [](unsigned cost_us, std::shared_ptr<engine::Node> node) -> std::shared_ptr<engine::Node> {
+            const std::uint64_t iterations = std::uint64_t{cost_us} * burn_iterations_per_us;
             if (iterations == 0) {
                 return node;
             }
             return std::make_shared<CostlyNode>(std::move(node), iterations);
         };
+        const auto costly = [&](std::shared_ptr<engine::Node> node) { return costly_by(node_cost_us, std::move(node)); };
+        insert = costly_by(insert_cost_us, std::make_shared<render::OnePole>(8, 0.6f));
         for (std::uint32_t t = 0; t < 16; ++t) {
             sources.push_back(costly(std::make_shared<render::NoiseSource>(1234u + t * 77u)));
             filters.push_back(costly(std::make_shared<render::OnePole>(4, 0.3f + 0.01f * static_cast<float>(t))));
@@ -298,6 +306,7 @@ struct RunResult {
     std::uint64_t parallel_blocks = 0;
     std::uint64_t helpers_requested = 0;
     std::uint64_t gate_switches = 0;
+    std::uint64_t gate_probes = 0;
     double cost_estimate_us = 0.0;
     double max_cost_us = 0.0;
     audio::StreamCounters stream;
@@ -409,7 +418,7 @@ RunResult run_once(const Options& o, unsigned index) {
     config.clock_now = [](void*) noexcept { return win::qpc_now(); };
     config.cost_clock = engine::CostClock{[](void*) noexcept { return win::qpc_now(); }, nullptr, win::qpc_frequency()};
     engine::Engine eng(config);
-    GraphNodes nodes(o.node_cost_us);
+    GraphNodes nodes(o.node_cost_us, o.insert_cost_us);
     std::uint64_t version = 1;
     const std::uint32_t max_block = o.period * 4;
     {
@@ -471,6 +480,9 @@ RunResult run_once(const Options& o, unsigned index) {
     if (o.node_cost_us != 0) {
         std::cout << ", node cost " << o.node_cost_us << " us x 32 nodes";
     }
+    if (o.insert_cost_us != 0) {
+        std::cout << ", insert cost " << o.insert_cost_us << " us";
+    }
     std::cout << "\n";
     // Let the stream settle before the first edit, and forget anything counted during start-up.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -488,6 +500,7 @@ RunResult run_once(const Options& o, unsigned index) {
     const std::uint64_t parallel_blocks_baseline = eng.parallel_blocks();
     const std::uint64_t requested_baseline = eng.helpers_requested();
     const std::uint64_t switches_baseline = eng.gate_switches();
+    const std::uint64_t probes_baseline = eng.gate_probes();
     audio::StreamCounters stream_baseline;
     std::uint32_t losses_baseline = 0;
     if (!o.simulate) {
@@ -524,6 +537,7 @@ RunResult run_once(const Options& o, unsigned index) {
     r.parallel_blocks = eng.parallel_blocks() - parallel_blocks_baseline;
     r.helpers_requested = eng.helpers_requested() - requested_baseline;
     r.gate_switches = eng.gate_switches() - switches_baseline;
+    r.gate_probes = eng.gate_probes() - probes_baseline;
     const double us_per_tick = 1e6 / static_cast<double>(eng.cost_ticks_per_second());
     r.cost_estimate_us = static_cast<double>(eng.cost_estimate_ticks()) * us_per_tick;
     r.max_cost_us = static_cast<double>(eng.max_block_cost_ticks()) * us_per_tick;
@@ -572,7 +586,7 @@ int main(int argc, char** argv) {
               << topology.classes << " efficiency class(es); highest class " << topology.performance_logical
               << " logical on " << topology.performance_cores << " cores; default helpers "
               << win::default_worker_count() << "\n";
-    if (o.node_cost_us != 0) {
+    if (o.node_cost_us != 0 || o.insert_cost_us != 0) {
         calibrate_burn();
         std::cout << "node cost calibration: " << burn_iterations_per_us << " iterations per microsecond\n";
     }
@@ -592,8 +606,9 @@ int main(int argc, char** argv) {
                   << "  pool: runs " << r.pool_runs << ", helpers offered " << r.helpers_offered << ", helper joins "
                   << r.helper_joins << ", wake-up calls " << r.wakeup_calls << ", late wake-ups " << r.late_wakeups
                   << ", serial runs (a helper still inside the previous run) " << r.serial_runs << "\n"
-                  << "  gate: serial by cost " << r.serial_by_cost << ", parallel blocks " << r.parallel_blocks
-                  << ", helpers requested " << r.helpers_requested << ", mode switches " << r.gate_switches
+                  << "  gate: serial by cost " << r.serial_by_cost << ", handed to the pool " << r.parallel_blocks
+                  << " (of which probes " << r.gate_probes << "; see the pool's serial runs), helpers requested "
+                  << r.helpers_requested << ", mode switches " << r.gate_switches
                   << ", cost estimate " << r.cost_estimate_us << " us, largest block cost " << r.max_cost_us
                   << " us (since start-up)\n";
         if (r.passed) {

@@ -144,9 +144,10 @@ void Engine::render(const BlockContext& ctx, float* const* out, std::uint32_t ou
         }
         plan->execute(block, pool_, helpers, cost_clock_);
         const std::uint64_t cost = plan->last_block_cost();
-        gate_.observe(cost);
+        gate_.observe(cost, chunk, ctx.sample_rate);
         cost_estimate_.store(gate_.estimate(), std::memory_order_relaxed);
         gate_switches_.store(gate_.switches(), std::memory_order_relaxed);
+        gate_probes_.store(gate_.probes(), std::memory_order_relaxed);
         if (cost > max_cost_.load(std::memory_order_relaxed)) {
             max_cost_.store(cost, std::memory_order_relaxed);
         }

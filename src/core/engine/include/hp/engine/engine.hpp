@@ -28,7 +28,9 @@
 // gate: before every block it asks the gate how many helpers to request (none on a cheap block,
 // which then renders on the audio thread without calling the pool) and after the block it feeds
 // the gate the plan's measured serial-equivalent cost. The gate's estimate carries across plan
-// switches and follows a more expensive plan within two blocks.
+// switches. A more expensive plan sets it after its second block, so its third block is the first
+// parallel one; a block whose cost reached its real-time budget makes the next block a parallel
+// probe at once (parallel_gate.hpp).
 //
 // Switching plans does not carry per-plan state across: latency-compensation delay lines start
 // silent in the new plan. Node state lives in the nodes, which the plans share.
@@ -148,7 +150,8 @@ public:
     [[nodiscard]] std::uint64_t serial_by_cost_blocks() const noexcept {
         return serial_by_cost_.load(std::memory_order_relaxed);
     }
-    /// Blocks handed to the pool with at least one helper requested.
+    /// Blocks handed to the pool with at least one helper requested. The pool may still run such
+    /// a block on the audio thread alone (its serial-run counter counts those).
     [[nodiscard]] std::uint64_t parallel_blocks() const noexcept {
         return parallel_blocks_.load(std::memory_order_relaxed);
     }
@@ -159,6 +162,11 @@ public:
     /// Times the gate changed between serial and parallel mode.
     [[nodiscard]] std::uint64_t gate_switches() const noexcept {
         return gate_switches_.load(std::memory_order_relaxed);
+    }
+    /// Blocks the gate handed to the pool while in serial mode, as a probe after an over-budget
+    /// block (counted in parallel_blocks() too).
+    [[nodiscard]] std::uint64_t gate_probes() const noexcept {
+        return gate_probes_.load(std::memory_order_relaxed);
     }
     /// Current cost estimate, and the largest single block cost measured so far, in cost-clock
     /// ticks (cost_ticks_per_second() per second).
@@ -196,6 +204,7 @@ private:
     std::atomic<std::uint64_t> parallel_blocks_{0};
     std::atomic<std::uint64_t> helpers_requested_{0};
     std::atomic<std::uint64_t> gate_switches_{0};
+    std::atomic<std::uint64_t> gate_probes_{0};
     std::atomic<std::uint64_t> cost_estimate_{0};
     std::atomic<std::uint64_t> max_cost_{0};
 

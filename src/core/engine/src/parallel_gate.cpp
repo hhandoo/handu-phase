@@ -46,6 +46,27 @@ ParallelGate::ParallelGate(const ParallelGateOptions& options, std::uint64_t tic
     }
 }
 
+namespace {
+
+constexpr std::uint64_t kNever = std::numeric_limits<std::uint64_t>::max();
+
+/// Ticks as an integer, rounded up; kNever for a value beyond the tick range.
+std::uint64_t to_ticks(double ticks) noexcept {
+    if (!(ticks < 1.8e19)) {
+        return kNever;
+    }
+    return static_cast<std::uint64_t>(std::ceil(ticks));
+}
+
+} // namespace
+
+std::uint64_t ParallelGate::budget_ticks(std::uint32_t frames, double sample_rate) const noexcept {
+    if (!(std::isfinite(sample_rate) && sample_rate > 0.0)) {
+        return 0;
+    }
+    return to_ticks(static_cast<double>(frames) * ticks_per_second_ / sample_rate);
+}
+
 std::uint64_t ParallelGate::enter_threshold(std::uint32_t frames, double sample_rate) const noexcept {
     if (forced_) {
         return 0;
@@ -53,13 +74,13 @@ std::uint64_t ParallelGate::enter_threshold(std::uint32_t frames, double sample_
     double budget = 0.0;
     if (std::isfinite(sample_rate) && sample_rate > 0.0) {
         budget = static_cast<double>(frames) * ticks_per_second_ / sample_rate;
+    } else if (min_ticks_ <= 0.0) {
+        // No budget and no floor: a zero threshold would make every block parallel.
+        return kNever;
     }
     const double threshold = std::max(min_ticks_, budget_fraction_ * budget);
     // A threshold beyond the tick range can never be reached.
-    if (!(threshold < 1.8e19)) {
-        return std::numeric_limits<std::uint64_t>::max();
-    }
-    return static_cast<std::uint64_t>(std::ceil(threshold));
+    return to_ticks(threshold);
 }
 
 unsigned ParallelGate::decide(std::uint32_t frames, double sample_rate, std::uint32_t parallelism,
@@ -84,13 +105,25 @@ unsigned ParallelGate::decide(std::uint32_t frames, double sample_rate, std::uin
             ++switches_;
         }
     }
+    // A pending probe (the last block reached its budget) applies to this block only.
+    const std::uint64_t probe = probe_;
+    probe_ = 0;
+    std::uint64_t basis = estimate_;
     if (!parallel_) {
-        return 0;
+        if (probe == 0 || probe < enter) {
+            return 0;
+        }
+        basis = probe;
+    } else {
+        basis = std::max(basis, probe); // more helpers for one block; not counted as a probe
     }
-    // ceil(estimate / per_helper) threads share the block; the caller is one of them.
-    const double threads = std::ceil(static_cast<double>(estimate_) / per_helper_ticks_);
+    // ceil(cost / per_helper) threads share the block; the caller is one of them.
+    const double threads = std::ceil(static_cast<double>(basis) / per_helper_ticks_);
     if (!(threads > 1.0)) {
         return 0;
+    }
+    if (!parallel_) {
+        ++probes_;
     }
     if (threads - 1.0 >= static_cast<double>(cap)) {
         return cap;
@@ -98,7 +131,19 @@ unsigned ParallelGate::decide(std::uint32_t frames, double sample_rate, std::uin
     return static_cast<unsigned>(threads - 1.0);
 }
 
+void ParallelGate::observe(std::uint64_t cost_ticks, std::uint32_t frames, double sample_rate) noexcept {
+    observe(cost_ticks);
+    if (forced_ || !confirm_rise_) {
+        return; // forced: always parallel anyway; no confirmation: the estimate already follows
+    }
+    const std::uint64_t budget = budget_ticks(frames, sample_rate);
+    if (budget != 0 && cost_ticks >= budget && cost_ticks > estimate_) {
+        probe_ = cost_ticks;
+    }
+}
+
 void ParallelGate::observe(std::uint64_t cost_ticks) noexcept {
+    probe_ = 0;
     std::uint64_t rise = cost_ticks;
     if (confirm_rise_) {
         rise = have_last_ ? std::min(cost_ticks, last_cost_) : 0;
