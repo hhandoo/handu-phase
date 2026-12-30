@@ -30,10 +30,11 @@ The machine's accepted limits (no loopback cable, no MIDI test devices, no integ
 mixed-DPI monitors, no onboard audio device, Windows build 26300 outside the planned 24H2/25H2
 window) leave the criteria that need that hardware BLOCKED.
 
-The sessions are run by the owner with the guided scripts in
-[tools/sessions](../tools/sessions/README.md). No script sets `HP_ALLOW_EXCLUSIVE_TEST` or
-elevates a prompt; the owner does both for the sessions that need them. The device receives
-digital silence only.
+The owner runs every session below with one command, `tools\sessions\run-all.ps1`
+([tools/sessions](../tools/sessions/README.md#run-allps1)): it asks every question at the start,
+runs the sessions in order, writes `RESULTS.md` with the next action, and resumes on the next
+run (the cold start needs three boots). Exclusive mode runs only after the owner types `YES`;
+traces need an elevated prompt, which no tool opens. The device receives digital silence only.
 
 ### M2.1 status
 
@@ -44,19 +45,18 @@ digital silence only.
   only) and reports a check it cannot read as not met unless the owner confirms it by hand.
 - The tools: `hp-timing-harness` with live-edit timing runs, `--events FILE` (every late start
   and deadline miss with its time, for matching with a trace) and the `--device-session` mode for
-  the recovery session; the guided session scripts for every session below.
+  the recovery session; the guided session scripts for every session below, and `run-all.ps1`,
+  which runs them all with one command (tested end to end with `-Simulate`).
 - Substitute runs on the same machine before it was prepared, at 480 frames in shared mode,
   recorded in [measurements/m2.1-timing.md](measurements/m2.1-timing.md). They led to the engine
   changes described under M2.2 and are **not** evidence.
 
-**WAITS FOR THE OWNER'S SESSION:**
+**WAITS FOR THE OWNER'S SESSION** (all of it: `run-all.ps1`):
 
-- Live-edit timing in shared mode at the device's 480-frame period: `timing-session.ps1`.
-- Live-edit timing in exclusive mode at 256 frames: `timing-session.ps1`, with
-  `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner before starting it.
-- The same runs with a WPR trace per run: `timing-session.ps1` started from an elevated prompt.
+- Live-edit timing in shared mode at the device's 480-frame period, and in exclusive mode at
+  256 frames (after the owner's `YES`), with a WPR trace per run when run elevated.
 - Device recovery (takeover by an exclusive-mode stream, unplug and replug, default-device
-  change, rate change): `device-recovery-session.ps1`.
+  change, rate change).
 - Cold start, UI frame times and screen readers: see M2.5.
 - Updating the decision records where these results require it.
 
@@ -104,15 +104,14 @@ graph and with a heavier graph rendered in parallel, where the same run had 19 t
 misses before the fixes. These runs were not made on the prepared machine and are **not**
 evidence.
 
-**WAITS FOR THE OWNER'S SESSION:**
+**WAITS FOR THE OWNER'S SESSION** (`run-all.ps1`):
 
 - The gate "live graph edits run without dropouts on the reference machine": the shared-mode
-  480-frame and exclusive-mode 256-frame runs of `timing-session.ps1` on the prepared machine
-  (exclusive mode with `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner), and the elevated run with
-  WPR traces to attribute any remaining event.
-- The gate "recovery from device changes works in a guided session":
-  `device-recovery-session.ps1` with the USB audio interface (takeover, unplug and replug,
-  default-device change, rate change). The default-device step needs a second output device.
+  480-frame and exclusive-mode 256-frame timing runs on the prepared machine, run elevated so
+  that WPR traces attribute any remaining event.
+- The gate "recovery from device changes works in a guided session": the device-recovery stage
+  with the USB audio interface (takeover, unplug and replug, default-device change, rate
+  change). The default-device step needs a second output device.
 
 **BLOCKED:**
 
@@ -136,15 +135,14 @@ The CI job `windows-ui` passes on GitHub. It installs Qt with
 `tools/ci/qt-6.12.1-msvc2022_64.json` and checks every digest before extracting anything; no
 package index is involved.
 
-**WAITS FOR THE OWNER'S SESSION:**
+**WAITS FOR THE OWNER'S SESSION** (`run-all.ps1`):
 
 - The frame-time gate: the six runs of m2.5-ui.md (`QT_SCALE_FACTOR` 1.0, 1.5 and 2.0, window
-  and full screen) on the prepared machine: `ui-frame-session.ps1`.
+  and full screen) on the prepared machine.
 - Cold start: the first frame under 1.5 s after process creation, after a reboot, with the High
-  performance plan, in each of three runs: `cold-start-session.ps1`, once after each reboot.
+  performance plan, in each of three runs: the same command after each of three reboots.
 - Narrator and NVDA announce the track names, the arm, mute and solo states and the fader
-  values: `screen-reader-session.ps1`. Until then the accessibility tree is checked by the UI
-  tests only.
+  values. Until then the accessibility tree is checked by the UI tests only.
 
 **BLOCKED:**
 

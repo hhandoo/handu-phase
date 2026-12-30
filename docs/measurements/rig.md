@@ -50,24 +50,41 @@ kept with the results but are not published.
 
 ## Sessions
 
-The project owner runs these sessions on the prepared machine. Tools never set
-`HP_ALLOW_EXCLUSIVE_TEST` or elevate a prompt themselves; the owner does both before starting
-the session that needs them. The device receives digital silence only.
+The project owner runs all of these sessions with one command, from the repository folder:
 
-Each session has a guided script in [tools/sessions](../../tools/sessions/README.md):
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\sessions\run-all.ps1
+```
+
+It asks every question at the start (the trusted branch, the checks rig-check cannot read,
+whether to go on if the rig is not prepared, whether exclusive-mode tests are allowed, which
+hands-on parts to do now), then runs the rig check, cold start, device recovery and the screen
+readers, says when the owner can walk away, and runs the UI frame-time and timing sessions.
+It writes `RESULTS.md` with every stage's result and the next action, and the same command
+resumes what is left, for example the cold-start runs after each reboot. Each session still
+writes its own `rig.txt` at its start, so every result keeps the record of its own session;
+the up-front answers never make a rig prepared that fails a check rig-check can read. No tool
+elevates a prompt: for traces, the owner starts run-all from an elevated prompt.
+`HP_ALLOW_EXCLUSIVE_TEST=1` is set only by run-all, only after the owner types `YES`, and only
+for the exclusive-mode child processes; the single scripts never set it. The device receives
+digital silence only. See [tools/sessions](../../tools/sessions/README.md#run-allps1).
+
+The sessions, each a guided script in [tools/sessions](../../tools/sessions/README.md) that
+run-all runs and that can also be run alone:
 
 - **Live-edit timing, shared mode** (`timing-session.ps1`): the runs of
   [m2.1-timing.md](m2.1-timing.md) at the device's 480-frame shared-mode period.
-- **Live-edit timing, exclusive mode, 256 frames** (`timing-session.ps1`, with
-  `HP_ALLOW_EXCLUSIVE_TEST=1` set by the owner before starting it): after the shared-mode runs,
+- **Live-edit timing, exclusive mode, 256 frames** (`timing-session.ps1` with
+  `HP_ALLOW_EXCLUSIVE_TEST=1`, which run-all sets after the owner's `YES`): after the shared-mode runs,
   `hp-timing-harness --mode exclusive --period 256`. Exclusive mode stops all other audio on the
   device while it runs.
-- **Elevated trace session** (`timing-session.ps1` started from an elevated prompt): the same
+- **Elevated trace session** (run-all or `timing-session.ps1` started from an elevated prompt): the same
   runs with a WPR trace recorded per run and `--events FILE`, so that every late start or
   deadline miss can be matched with the trace.
 - **UI frame times** (`ui-frame-session.ps1`): the runs of [m2.5-ui.md](m2.5-ui.md), repeated on
   the prepared machine. Scales other than 175 % come from `QT_SCALE_FACTOR` for that run only.
-- **Cold start** (`cold-start-session.ps1`, once after each of three reboots): with the High
+- **Cold start** (`cold-start-session.ps1`, once after each of three reboots; run-all runs it
+  first in a boot in which the application has not started): with the High
   performance plan, the application's first frame must come less than 1.5 s after process
   creation in every run.
 - **Device recovery, guided** (`device-recovery-session.ps1`): recovery of the device manager

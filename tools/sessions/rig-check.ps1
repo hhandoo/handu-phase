@@ -24,6 +24,12 @@
     prepared, unless the person running the check confirms its state by hand when asked (the
     record then says so). With -Yes nothing is confirmed by hand.
 
+    Run by run-all.ps1, the questions come from the answers given at the start of run-all
+    (HP_SESSION_ANSWERS, see HpSession.psm1): the trusted branch, the by-hand confirmations
+    (AC power, Wi-Fi, Bluetooth, antivirus) and the note. A question that was not answered there
+    is not asked: its check stays unknown, so the rig is not prepared. The answers never replace
+    a check that can be read: a rig that fails a readable check is not prepared.
+
 .PARAMETER Out
     Output folder; default .\rig-check-<timestamp>.
 .PARAMETER Harness
@@ -35,7 +41,13 @@
     The session does not use an audio device (UI sessions): the device is not probed and not
     judged.
 .PARAMETER Simulate
-    Probe with --simulate (tests this script only; the device facts are then not real).
+    Probe with --simulate (tests this script only; the device facts are then not real, so the
+    device rate stays unknown and the rig is not prepared).
+.PARAMETER QuestionsOnly
+    Reads only the checks that may need a by-hand confirmation (power source, Wi-Fi, Bluetooth,
+    antivirus) and writes the questions that a full check would ask to this JSON file, then
+    exits 0. Writes no rig.txt and asks nothing. run-all.ps1 uses it to ask those questions up
+    front.
 .PARAMETER PlanSetLater
     The calling session switches to High performance itself and checks the plan during its
     runs, so the current plan is recorded here but not judged.
@@ -56,6 +68,7 @@ param(
     [switch]$PlanSetLater,
     [double]$MaxCpuPercent = 10,
     [string[]]$HeavyProcess = @(),
+    [string]$QuestionsOnly,
     [switch]$Yes
 )
 
@@ -64,11 +77,16 @@ Set-StrictMode -Version 3.0
 if (-not (Get-Module HpSession)) { Import-Module (Join-Path $PSScriptRoot 'HpSession.psm1') -DisableNameChecking }
 Set-HpAssumeYes $Yes.IsPresent
 
-$Out = New-HpOutDir -Out $Out -Prefix 'rig-check'
-$rigFile = Join-Path $Out 'rig.txt'
+$collect = -not [string]::IsNullOrWhiteSpace($QuestionsOnly)
+if (-not $collect) {
+    $Out = New-HpOutDir -Out $Out -Prefix 'rig-check'
+    $rigFile = Join-Path $Out 'rig.txt'
+}
 $lines = New-Object System.Collections.Generic.List[string]
 $notPrepared = New-Object System.Collections.Generic.List[string]
 $unknown = New-Object System.Collections.Generic.List[string]
+$questions = New-Object System.Collections.Generic.List[object]
+$answered = Test-HpAnswers
 
 function Add-Fact([string]$Key, [string]$Value) {
     $script:lines.Add(('{0}: {1}' -f $Key, $Value))
@@ -78,14 +96,32 @@ function Add-NotPrepared([string]$Reason) {
     $script:notPrepared.Add($Reason)
     Write-HpWarn "not prepared: $Reason"
 }
-function Add-Unknown([string]$Reason, [string]$Question, [string]$Key) {
+function Add-Unknown([string]$Reason, [string]$Question, [string]$Key, [string]$AnswerKey) {
     <#
     A check that cannot be read. With -Question (and not -Yes), the person running the check is
     asked to confirm the required state by hand; "yes" records the fact as confirmed by hand
     under -Key, "no" makes the rig not prepared. Otherwise the check stays unknown, which also
-    makes the rig not prepared.
+    makes the rig not prepared. With up-front answers (run-all) the answer of -AnswerKey is used
+    instead of asking; without one the check stays unknown. With -QuestionsOnly the question is
+    only collected.
     #>
     Write-HpWarn "unknown: $Reason"
+    if ($Question -and $script:collect) {
+        $script:questions.Add([pscustomobject]@{ key = $AnswerKey; question = $Question; kind = 'yesno'; reason = $Reason })
+        $script:unknown.Add($Reason)
+        return
+    }
+    if ($Question -and -not $script:Yes -and $script:answered) {
+        $a = Get-HpAnswer $AnswerKey
+        if ($null -eq $a) {
+            $script:unknown.Add("$Reason (not answered at the start of run-all)")
+        } elseif ($a -eq $true) {
+            Add-Fact $Key 'confirmed by hand by the person running the check (answered at the start of run-all)'
+        } else {
+            Add-NotPrepared "$Reason; not confirmed by hand"
+        }
+        return
+    }
     if ($Question -and -not $script:Yes) {
         if (Read-HpYesNo $Question) {
             Add-Fact $Key 'confirmed by hand by the person running the check'
@@ -97,12 +133,16 @@ function Add-Unknown([string]$Reason, [string]$Question, [string]$Key) {
     $script:unknown.Add($Reason)
 }
 
-Write-HpStep 'rig check: records the conditions of this machine (read only)'
-Write-HpNote "output: $rigFile"
-Write-HpNote 'Nothing is changed. Wi-Fi and Bluetooth are switched off by you, by hand, if needed.'
-if (-not (Confirm-HpStep 'Read the machine conditions now?')) {
-    Write-HpNote 'rig check skipped'
-    exit 1
+if ($collect) {
+    Write-HpStep 'rig check: which checks need a by-hand confirmation (read only, nothing is written)'
+} else {
+    Write-HpStep 'rig check: records the conditions of this machine (read only)'
+    Write-HpNote "output: $rigFile"
+    Write-HpNote 'Nothing is changed. Wi-Fi and Bluetooth are switched off by you, by hand, if needed.'
+    if (-not (Confirm-HpStep 'Read the machine conditions now?')) {
+        Write-HpNote 'rig check skipped'
+        exit 1
+    }
 }
 
 Add-Fact 'checked (UTC)' ((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
@@ -137,29 +177,35 @@ try {
 }
 
 # --- commit -------------------------------------------------------------------------------------
-Write-HpStep 'source tree'
-$repo = Get-HpRepoRoot
-$commit = Get-HpCommit -Repo $repo
-Add-Fact 'commit' $commit
-$branch = Invoke-HpProcess -FilePath 'git.exe' -Arguments @('-C', $repo, 'rev-parse', '--abbrev-ref', 'HEAD')
-Add-Fact 'branch' $(if ($branch.ExitCode -eq 0) { $branch.StdOut.Trim() } else { 'unknown' })
-$status = Invoke-HpProcess -FilePath 'git.exe' -Arguments @('-C', $repo, 'status', '--porcelain', '--untracked-files=no')
-if ($status.ExitCode -eq 0) {
-    $changed = @($status.StdOut -split "`n" | Where-Object { $_.Trim() -ne '' }).Count
-    Add-Fact 'working tree' $(if ($changed -eq 0) { 'clean (tracked files)' } else { "$changed tracked file(s) changed" })
-} else {
-    Add-Unknown 'git status'
-}
-if ($commit -eq 'unknown') { Add-Unknown 'commit' }
-Write-HpNote 'Only trusted branches may run on the reference machine (your own, or reviewed and merged).'
-if ($Yes) {
-    Add-Fact 'trusted branch' 'not asked (-Yes)'
-    Add-Unknown 'trusted branch (not asked with -Yes)'
-} elseif (Read-HpYesNo 'Is the branch above a trusted branch?') {
-    Add-Fact 'trusted branch' 'yes, confirmed by the person running the check'
-} else {
-    Add-Fact 'trusted branch' 'no'
-    Add-NotPrepared 'the branch is not a trusted branch'
+if (-not $collect) {
+    Write-HpStep 'source tree'
+    $repo = Get-HpRepoRoot
+    $commit = Get-HpCommit -Repo $repo
+    Add-Fact 'commit' $commit
+    $branch = Invoke-HpProcess -FilePath 'git.exe' -Arguments @('-C', $repo, 'rev-parse', '--abbrev-ref', 'HEAD')
+    Add-Fact 'branch' $(if ($branch.ExitCode -eq 0) { $branch.StdOut.Trim() } else { 'unknown' })
+    $status = Invoke-HpProcess -FilePath 'git.exe' -Arguments @('-C', $repo, 'status', '--porcelain', '--untracked-files=no')
+    if ($status.ExitCode -eq 0) {
+        $changed = @($status.StdOut -split "`n" | Where-Object { $_.Trim() -ne '' }).Count
+        Add-Fact 'working tree' $(if ($changed -eq 0) { 'clean (tracked files)' } else { "$changed tracked file(s) changed" })
+    } else {
+        Add-Unknown 'git status'
+    }
+    if ($commit -eq 'unknown') { Add-Unknown 'commit' }
+    Write-HpNote 'Only trusted branches may run on the reference machine (your own, or reviewed and merged).'
+    $trustedAnswer = Get-HpAnswer 'trustedBranch'
+    if ($Yes) {
+        Add-Fact 'trusted branch' 'not asked (-Yes)'
+        Add-Unknown 'trusted branch (not asked with -Yes)'
+    } elseif ($answered -and $null -eq $trustedAnswer) {
+        Add-Fact 'trusted branch' 'not answered at the start of run-all'
+        Add-Unknown 'trusted branch (not answered)'
+    } elseif ($(if ($answered) { $trustedAnswer -eq $true } else { Read-HpYesNo 'Is the branch above a trusted branch?' })) {
+        Add-Fact 'trusted branch' $(if ($answered) { 'yes, confirmed by the person running the check (at the start of run-all)' } else { 'yes, confirmed by the person running the check' })
+    } else {
+        Add-Fact 'trusted branch' 'no'
+        Add-NotPrepared 'the branch is not a trusted branch'
+    }
 }
 
 # --- power ----------------------------------------------------------------------------------------
@@ -182,10 +228,10 @@ try {
     if ($ps.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Offline) {
         Add-NotPrepared 'running on battery, not on AC'
     } elseif ($ps.PowerLineStatus -ne [System.Windows.Forms.PowerLineStatus]::Online) {
-        Add-Unknown 'power source' 'Is the machine on AC power?' 'power source'
+        Add-Unknown 'power source' 'Is the machine on AC power?' 'power source' 'onAC'
     }
 } catch {
-    Add-Unknown "power source: $($_.Exception.Message)" 'Is the machine on AC power?' 'power source'
+    Add-Unknown "power source: $($_.Exception.Message)" 'Is the machine on AC power?' 'power source' 'onAC'
 }
 
 # --- radios ---------------------------------------------------------------------------------------
@@ -246,9 +292,9 @@ if ($radioState.ContainsKey('WiFi')) {
 } elseif (@($wifiAdapters | Where-Object { $_.Status -eq 'Up' }).Count -gt 0) {
     Add-NotPrepared 'Wi-Fi is on (an adapter is connected)'
 } elseif (@($wifiAdapters | Where-Object { $_.Status -eq 'Disconnected' }).Count -gt 0) {
-    Add-Unknown 'Wi-Fi adapter disconnected, but its radio may still be on' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio'
+    Add-Unknown 'Wi-Fi adapter disconnected, but its radio may still be on' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio' 'wifiOff'
 } elseif (@($wifiAdapters | Where-Object { $_.Status -ne 'Disabled' -and $_.Status -ne 'Not Present' }).Count -gt 0) {
-    Add-Unknown 'Wi-Fi radio state' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio'
+    Add-Unknown 'Wi-Fi radio state' 'Is Wi-Fi switched off (Settings > Network, or the quick settings)?' 'wi-fi radio' 'wifiOff'
 }
 # Bluetooth
 if ($radioState.ContainsKey('Bluetooth')) {
@@ -256,7 +302,7 @@ if ($radioState.ContainsKey('Bluetooth')) {
 } elseif ($btDevices.Count -eq 0) {
     # no Bluetooth hardware
 } elseif (@($btDevices | Where-Object { $_.Status -eq 'OK' }).Count -gt 0) {
-    Add-Unknown 'Bluetooth devices are working; whether the radio is off cannot be read' 'Is Bluetooth switched off (Settings > Bluetooth, or the quick settings)?' 'bluetooth radio'
+    Add-Unknown 'Bluetooth devices are working; whether the radio is off cannot be read' 'Is Bluetooth switched off (Settings > Bluetooth, or the quick settings)?' 'bluetooth radio' 'bluetoothOff'
 }
 
 # --- antivirus ------------------------------------------------------------------------------------
@@ -284,18 +330,39 @@ try {
 } catch {
     Add-Fact 'registered antivirus' "not readable ($($_.Exception.Message))"
 }
+$avQuestion = 'Antivirus real-time protection: on or off, as Windows Security shows it? (Enter if you cannot tell)'
 if (-not $avKnown) {
     Write-HpWarn 'unknown: antivirus real-time state'
-    if ($Yes) {
+    if ($collect) {
+        $questions.Add([pscustomobject]@{ key = 'antivirus'; question = $avQuestion; kind = 'text'; reason = 'antivirus real-time state' })
         $unknown.Add('antivirus real-time state')
+    } elseif ($Yes) {
+        $unknown.Add('antivirus real-time state')
+    } elseif ($answered) {
+        $av = [string](Get-HpAnswer 'antivirus')
+        if ([string]::IsNullOrWhiteSpace($av)) {
+            $unknown.Add('antivirus real-time state')
+        } else {
+            Add-Fact 'antivirus real-time protection' ("{0} (recorded by hand at the start of run-all)" -f $av.Trim())
+        }
     } else {
-        $av = Read-HpText 'Antivirus real-time protection: on or off, as Windows Security shows it? (Enter if you cannot tell)'
+        $av = Read-HpText $avQuestion
         if ([string]::IsNullOrWhiteSpace($av)) {
             $unknown.Add('antivirus real-time state')
         } else {
             Add-Fact 'antivirus real-time protection' ("{0} (recorded by hand)" -f $av.Trim())
         }
     }
+}
+
+if ($collect) {
+    # Only the questions: written for run-all, which asks them up front.
+    # (ConvertTo-Json in PowerShell 5.1 cannot write an empty list, and writes a single item as
+    # an object; the list is written as an array either way.)
+    $json = '[' + (($questions.ToArray() | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ',') + ']'
+    Set-Content -LiteralPath $QuestionsOnly -Value $json -Encoding UTF8
+    Write-HpNote ("{0} question(s) for a by-hand confirmation written to {1}" -f $questions.Count, (Split-Path -Leaf $QuestionsOnly))
+    exit 0
 }
 
 # --- heavy processes and CPU load --------------------------------------------------------------
@@ -399,7 +466,9 @@ if ($NoDeviceProbe) {
             # The device's own name is not recorded here (device-probe.log has the raw output).
             Add-Fact 'output device' ("{0}, opened by hp-timing-harness" -f $deviceText)
             Add-Fact 'shared-mode stream' ("{0} Hz, period {1} frames{2}" -f $rate, $Matches[3], $(if ($Simulate) { ' (SIMULATED, not the device)' } else { '' }))
-            if ($rate -ne 48000) { Add-NotPrepared "the device runs at $rate Hz, not 48000 Hz" }
+            if ($Simulate) {
+                $unknown.Add('device rate (simulated probe, not the device)')
+            } elseif ($rate -ne 48000) { Add-NotPrepared "the device runs at $rate Hz, not 48000 Hz" }
         } else {
             Add-Fact 'output device' "probe failed (exit code $($r.ExitCode)); see device-probe.log"
             Add-NotPrepared 'the output device could not be opened'
@@ -415,6 +484,9 @@ if ($NoDeviceProbe) {
 Write-HpStep 'note'
 if ($Yes) {
     Add-Fact 'note from the person running the check' 'not asked (-Yes)'
+} elseif ($answered) {
+    $note = [string](Get-HpAnswer 'rigNote')
+    Add-Fact 'note from the person running the check' $(if ([string]::IsNullOrWhiteSpace($note)) { 'none (asked at the start of run-all)' } else { "$($note.Trim()) (given at the start of run-all)" })
 } else {
     $note = Read-HpText 'Anything else running or unusual (antivirus state if unknown, other apps)? Enter for none'
     Add-Fact 'note from the person running the check' $(if ([string]::IsNullOrWhiteSpace($note)) { 'none' } else { $note.Trim() })

@@ -28,12 +28,18 @@
     Output folder; default .\screen-reader-session-<timestamp>.
 .PARAMETER Readers
     Screen readers to go through (default Narrator, NVDA). NVDA is skipped if it is not found.
+.PARAMETER AutoAnswer
+    Test hook: every question takes its default answer without waiting, so that the whole
+    script runs with no one listening (run-all.ps1 -Simulate). The application is started and
+    closed as in a real session, but nothing is heard: each row's "heard" says SCRIPTED and its
+    "mode" column is "scripted", never evidence.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$App,
     [string]$Out,
-    [ValidateSet('Narrator', 'NVDA')][string[]]$Readers = @('Narrator', 'NVDA')
+    [ValidateSet('Narrator', 'NVDA')][string[]]$Readers = @('Narrator', 'NVDA'),
+    [switch]$AutoAnswer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +53,8 @@ try {
     exit 2
 }
 $Out = New-HpOutDir -Out $Out -Prefix 'screen-reader-session'
+if ($AutoAnswer) { Set-HpScripted $true }
+$mode = $(if (Test-HpScripted) { 'scripted' } else { 'by hand' })
 $csvFile = Join-Path $Out 'screen-reader-results.csv'
 
 # Each check: what to do in the application, and what a correct announcement contains.
@@ -78,6 +86,7 @@ Write-HpStep 'screen-reader session'
 Write-HpNote "application: $exe"
 Write-HpNote "results:     $csvFile"
 Write-HpNote ('{0} checks per screen reader; readers: {1}' -f $checks.Count, ($Readers -join ', '))
+if ($mode -eq 'scripted') { Write-HpNote 'SCRIPTED (-AutoAnswer): nothing is listened to; the answers are not evidence' }
 
 $nvda = $null
 foreach ($candidate in @((Join-Path ${env:ProgramFiles(x86)} 'NVDA\nvda.exe'), (Join-Path $env:ProgramFiles 'NVDA\nvda.exe'))) {
@@ -105,15 +114,15 @@ try {
         if ($reader -eq 'NVDA') {
             if (-not $nvda -and -not (Get-Process -Name 'nvda' -ErrorAction SilentlyContinue)) {
                 Write-HpWarn 'NVDA is not installed here; its session stays open'
-                $results.Add([pscustomobject]@{ reader = 'NVDA'; check = 'installed'; area = ''; action = ''; expected = 'NVDA installed'; heard = ''; correct = 'not run'; utc = (Get-Date).ToUniversalTime().ToString('o') })
+                $results.Add([pscustomobject]@{ reader = 'NVDA'; check = 'installed'; area = ''; action = ''; expected = 'NVDA installed'; heard = ''; correct = 'not run'; mode = $mode; utc = (Get-Date).ToUniversalTime().ToString('o') })
                 continue
             }
             Write-HpNote 'Start NVDA (Ctrl+Alt+N, or from the Start menu), then switch to the application.'
         } else {
             Write-HpNote 'Start Narrator with Win+Ctrl+Enter, then switch to the application (Alt+Tab).'
         }
-        if (-not (Confirm-HpStep "Go through the checks with $reader?")) {
-            $results.Add([pscustomobject]@{ reader = $reader; check = 'session'; area = ''; action = ''; expected = ''; heard = ''; correct = 'skipped'; utc = (Get-Date).ToUniversalTime().ToString('o') })
+        if (-not (Confirm-HpStep "Go through the checks with ${reader}?")) {
+            $results.Add([pscustomobject]@{ reader = $reader; check = 'session'; area = ''; action = ''; expected = ''; heard = ''; correct = 'skipped'; mode = $mode; utc = (Get-Date).ToUniversalTime().ToString('o') })
             continue
         }
         $n = 0
@@ -122,7 +131,7 @@ try {
             Write-Host ''
             Write-Host ("   [{0} {1}/{2}] {3}" -f $reader, $n, $checks.Count, $c.Do) -ForegroundColor Cyan
             Write-Host ("   expected: {0}" -f $c.Expect)
-            $heard = Read-HpText 'What did the screen reader say? (Enter "-" if nothing, "skip" to skip)'
+            $heard = Read-HpText 'What did the screen reader say? (Enter "-" if nothing, "skip" to skip)' -Default 'SCRIPTED: nothing was heard'
             if ($heard -eq 'skip') {
                 $correct = 'skipped'
             } else {
@@ -130,7 +139,7 @@ try {
             }
             $results.Add([pscustomobject]@{
                     reader = $reader; check = $c.Id; area = $c.Area; action = $c.Do; expected = $c.Expect
-                    heard = $heard; correct = $correct; utc = (Get-Date).ToUniversalTime().ToString('o')
+                    heard = $heard; correct = $correct; mode = $mode; utc = (Get-Date).ToUniversalTime().ToString('o')
                 })
             # Written after every answer, so an interrupted session keeps what was recorded.
             $results | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8
@@ -155,7 +164,7 @@ foreach ($g in ($results | Group-Object reader)) {
     $yes = @($g.Group | Where-Object { $_.correct -eq 'y' }).Count
     $no = @($g.Group | Where-Object { $_.correct -eq 'n' }).Count
     $other = $g.Count - $yes - $no
-    Write-HpNote ('{0}: {1} correct, {2} not correct, {3} skipped or not run' -f $g.Name, $yes, $no, $other)
+    Write-HpNote ('{0}: {1} correct, {2} not correct, {3} skipped or not run{4}' -f $g.Name, $yes, $no, $other, $(if ($mode -eq 'scripted') { ' (SCRIPTED: not evidence)' } else { '' }))
     foreach ($r in ($g.Group | Where-Object { $_.correct -eq 'n' })) {
         Write-HpNote ('  not correct: {0}: heard "{1}", expected "{2}"' -f $r.check, $r.heard, $r.expected)
     }

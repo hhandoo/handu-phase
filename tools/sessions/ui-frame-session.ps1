@@ -31,6 +31,9 @@
     Tracks of the demonstration session (default 64).
 .PARAMETER Scales
     QT_SCALE_FACTOR values (default 1.0, 1.5, 2.0).
+.PARAMETER Simulate
+    A short test of this script (run-all -Simulate uses 2 s runs at one scale): the runs are
+    real, but the session never counts as prepared and its summary says SIMULATED.
 .PARAMETER Yes
     Assume "yes" for every question (dry runs of this script only).
 #>
@@ -41,6 +44,7 @@ param(
     [ValidateRange(1, 600)][int]$Seconds = 20,
     [ValidateRange(1, 64)][int]$Tracks = 64,
     [string[]]$Scales = @('1.0', '1.5', '2.0'),
+    [switch]$Simulate,
     [switch]$Yes
 )
 
@@ -100,7 +104,7 @@ try {
     $highBefore = Test-HpHighPerformance
     if (-not $highBefore) {
         Write-HpWarn "the power plan for the runs is $planBefore, not High performance; the runs are not evidence"
-        if (-not (Confirm-HpStep 'Run anyway?')) { throw 'stopped: the power plan is not High performance' }
+        if (-not (Confirm-HpStep 'Run anyway?' -Key 'continueIfNotPrepared')) { throw 'stopped: the power plan is not High performance' }
     }
 
     foreach ($scale in $Scales) {
@@ -160,11 +164,12 @@ try {
         $highAfter = Test-HpHighPerformance
     }
     Exit-HpHighPerformance -Restore $restorePlan
-    $prepared = $rigPrepared -and $highBefore -and $highAfter
+    $prepared = $rigPrepared -and $highBefore -and $highAfter -and -not $Simulate
     $md = New-Object System.Collections.Generic.List[string]
     $md.Add("# UI frame-time session, $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
     $md.Add('')
     $md.Add("Application: ``$(ConvertTo-HpDisplayPath $exe)``; commit $(Get-HpCommit).")
+    if ($Simulate) { $md.Add('SIMULATED: a short test of the script (-Simulate), not evidence.'); $md.Add('') }
     $md.Add("Session prepared: $(if ($prepared) { 'yes' } else { 'NO (not evidence)' }) (rig check $(if ($rigPrepared) { 'met' } else { 'not met' }), rig/rig.txt; power plan during the runs: $(if ($null -ne $planBefore) { "$planBefore at the start, $planAfter at the end" } else { 'not read' })).")
     $md.Add("Command: ``handuphase --measure $Seconds --out FILE.json --tracks $Tracks`` with ``--window 1920x1080`` or ``--fullscreen``; QT_SCALE_FACTOR for the run only.")
     $md.Add('')

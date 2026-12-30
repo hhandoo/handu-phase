@@ -35,6 +35,9 @@
     Graph edits per run (default 100).
 .PARAMETER Device
     Device id for --device; default: the default output device.
+.PARAMETER Modes
+    Which steps to run: shared, exclusive or both (default). run-all.ps1 runs them as two
+    stages. The exclusive step still needs HP_ALLOW_EXCLUSIVE_TEST=1.
 .PARAMETER NoTrace
     Do not record WPR traces even when elevated.
 .PARAMETER Simulate
@@ -52,6 +55,7 @@ param(
     [int]$SharedPeriod = 480,
     [int]$ExclusivePeriod = 256,
     [string]$Device,
+    [ValidateSet('shared', 'exclusive')][string[]]$Modes = @('shared', 'exclusive'),
     [switch]$NoTrace,
     [switch]$Simulate,
     [switch]$Yes
@@ -81,8 +85,14 @@ $exclusiveAllowed = ($env:HP_ALLOW_EXCLUSIVE_TEST -eq '1')
 Write-HpStep 'live-edit timing session'
 Write-HpNote "harness: $exe"
 Write-HpNote "output:  $Out"
-Write-HpNote ("plan:    shared mode {0} x {1} s at period {2}, {3} edits, --events" -f $Runs, $seconds, $SharedPeriod, $Edits)
-if ($Simulate) {
+if ($Modes -contains 'shared') {
+    Write-HpNote ("plan:    shared mode {0} x {1} s at period {2}, {3} edits, --events" -f $Runs, $seconds, $SharedPeriod, $Edits)
+} else {
+    Write-HpNote 'plan:    no shared-mode step (-Modes)'
+}
+if ($Modes -notcontains 'exclusive') {
+    Write-HpNote '         no exclusive step (-Modes)'
+} elseif ($Simulate) {
     Write-HpNote '         SIMULATED device (--simulate): a test of this script, never evidence; no exclusive step'
 } elseif ($exclusiveAllowed) {
     Write-HpNote ("         then exclusive mode {0} x {1} s at period {2} (HP_ALLOW_EXCLUSIVE_TEST=1 is set)" -f $Runs, $seconds, $ExclusivePeriod)
@@ -200,12 +210,18 @@ try {
     $highBefore = Test-HpHighPerformance
     if (-not $highBefore) {
         Write-HpWarn "the power plan for the runs is $planBefore, not High performance; the runs are not evidence"
-        if (-not (Confirm-HpStep 'Run anyway?')) { throw 'stopped: the power plan is not High performance' }
+        if (-not (Confirm-HpStep 'Run anyway?' -Key 'continueIfNotPrepared')) { throw 'stopped: the power plan is not High performance' }
     }
 
-    for ($i = 1; $i -le $Runs; $i++) { Invoke-TimingRun 'shared' $i $SharedPeriod }
+    if ($Modes -contains 'shared') {
+        for ($i = 1; $i -le $Runs; $i++) { Invoke-TimingRun 'shared' $i $SharedPeriod }
+    } else {
+        $summary.Add('shared mode: not run (-Modes)')
+    }
 
-    if ($Simulate) {
+    if ($Modes -notcontains 'exclusive') {
+        $summary.Add('exclusive mode: not run (-Modes)')
+    } elseif ($Simulate) {
         $summary.Add('exclusive mode: not run (simulated session)')
     } elseif ($exclusiveAllowed) {
         Write-HpStep 'exclusive mode'
