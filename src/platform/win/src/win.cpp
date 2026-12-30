@@ -9,6 +9,10 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstddef>
+#include <thread>
+#include <vector>
 
 namespace hp::platform::win {
 
@@ -65,6 +69,90 @@ MmcssScope::~MmcssScope() {
 
 void set_thread_name(const wchar_t* name) noexcept {
     (void)SetThreadDescription(GetCurrentThread(), name);
+}
+
+// ---- processor topology -------------------------------------------------------------------------
+
+ProcessorTopology processor_topology() {
+    ProcessorTopology topology;
+    DWORD length = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || length == 0) {
+        return topology;
+    }
+    std::vector<std::byte> buffer(length);
+    auto* first = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, first, &length)) {
+        return topology;
+    }
+    struct Core {
+        BYTE efficiency_class;
+        unsigned logical;
+    };
+    std::vector<Core> cores;
+    for (DWORD offset = 0; offset + sizeof(DWORD) * 2 <= length;) {
+        const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+        if (info->Size == 0 || offset + info->Size > length) {
+            break;
+        }
+        if (info->Relationship == RelationProcessorCore) {
+            const PROCESSOR_RELATIONSHIP& core = info->Processor;
+            unsigned logical = 0;
+            for (WORD g = 0; g < core.GroupCount; ++g) {
+                logical += static_cast<unsigned>(std::popcount(static_cast<std::uint64_t>(core.GroupMask[g].Mask)));
+            }
+            cores.push_back(Core{core.EfficiencyClass, logical});
+        }
+        offset += info->Size;
+    }
+    if (cores.empty()) {
+        return topology;
+    }
+    BYTE highest = 0;
+    std::array<bool, 256> seen{};
+    for (const Core& core : cores) {
+        highest = core.efficiency_class > highest ? core.efficiency_class : highest;
+        if (!seen[core.efficiency_class]) {
+            seen[core.efficiency_class] = true;
+            ++topology.classes;
+        }
+    }
+    for (const Core& core : cores) {
+        ++topology.cores;
+        topology.logical += core.logical;
+        if (core.efficiency_class == highest) {
+            ++topology.performance_cores;
+            topology.performance_logical += core.logical;
+        }
+    }
+    return topology;
+}
+
+unsigned performance_logical_processors() {
+    const ProcessorTopology topology = processor_topology();
+    if (topology.performance_logical != 0) {
+        return topology.performance_logical;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw != 0 ? hw : 1;
+}
+
+unsigned default_worker_count(const ProcessorTopology& topology, unsigned hardware_threads) noexcept {
+    unsigned logical = topology.performance_logical;
+    unsigned cores = topology.performance_cores;
+    if (logical == 0) {
+        // Unknown topology: assume simultaneous multithreading rather than one helper per
+        // hardware thread, which is what caused the misses of M2.1.
+        logical = hardware_threads;
+        cores = hardware_threads / 2;
+    }
+    const unsigned threads = logical < cores ? logical : cores;
+    const unsigned helpers = threads > 1 ? threads - 1 : 0;
+    return helpers < kMaxDefaultWorkers ? helpers : kMaxDefaultWorkers;
+}
+
+unsigned default_worker_count() {
+    return default_worker_count(processor_topology(), std::thread::hardware_concurrency());
 }
 
 // ---- worker pool --------------------------------------------------------------------------------
@@ -153,8 +241,12 @@ unsigned WinWorkerPool::worker_count() const noexcept {
     return impl_->pool->worker_count();
 }
 
-void WinWorkerPool::run(engine::IWorkerJob& job) noexcept {
-    impl_->pool->run(job);
+void WinWorkerPool::run(engine::IWorkerJob& job, unsigned max_helpers) noexcept {
+    impl_->pool->run(job, max_helpers);
+}
+
+const engine::PortableWorkerPool& WinWorkerPool::portable() const noexcept {
+    return *impl_->pool;
 }
 
 bool WinWorkerPool::helpers_idle() const noexcept {

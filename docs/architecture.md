@@ -73,13 +73,22 @@ includes in these targets and checks their binary imports.
   thread and publishes it with a single atomic pointer swap. Retired plans are freed later by a
   non-real-time thread. Nodes are scheduled with dependency counters across worker threads;
   every mix point sums its inputs in a fixed order so that results do not depend on thread
-  timing. Block size is a per-call parameter, and event lookup uses absolute sample time.
-  The engine also accounts for over- and underruns (late callback starts, missed deadlines,
-  timeline and device discontinuities), reports latency (device hints, plan latency, user
-  offset), and provides a loopback calibrator that measures the real round trip with short
-  quiet pulses (never above -40 dBFS). Level meters (`MeterTap`, `MeterChannel`) measure the peak
-  and mean square of each block on the audio thread and pass them to the UI through a bounded
-  single-producer, single-consumer ring; a full ring drops and counts the block.
+  timing. The compiler also records the plan's parallelism (the most nodes that can be ready at
+  once); a block asks the worker pool for at most that many helpers minus the audio thread, the
+  pool wakes only the helpers it chooses (each has its own wake-up word), and a chain renders on
+  the audio thread without calling the pool. A cost gate (`ParallelGate`, owned by the `Engine`)
+  decides per block whether helpers are worth waking: the plan measures each block's
+  serial-equivalent cost, and a block that is cheap compared with its real-time budget (by
+  default below the larger of 25 % of the budget and 0.5 ms, with hysteresis) renders on the
+  audio thread alone; an expensive one asks for helpers in proportion to its cost. A zero
+  threshold forces parallel rendering (tests, offline render). Block size is a per-call
+  parameter, and event lookup uses absolute sample time. The engine also accounts for over- and
+  underruns (late callback starts, missed deadlines, timeline and device discontinuities),
+  reports latency (device hints, plan latency, user offset), and provides a loopback calibrator
+  that measures the real round trip with short quiet pulses (never above -40 dBFS). Level
+  meters (`MeterTap`, `MeterChannel`) measure the peak and mean square of each block on the
+  audio thread and pass them to the UI through a bounded single-producer, single-consumer ring;
+  a full ring drops and counts the block.
 - **Audio** (`hp_audio`): the device interfaces that every audio back end implements, sample
   formats and conversion, WAV encoding, and the device manager. The device manager runs on a
   non-real-time thread: it opens the device, reacts to device events (removal, return, a new

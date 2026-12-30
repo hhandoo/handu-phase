@@ -7,6 +7,16 @@
 // thread with an atomic pointer swap (Engine) and never changed afterwards, apart from per-block
 // scratch state: dependency counters, sample buffers and latency-compensation delay lines.
 //
+// Parallelism. The compiler records how many nodes can usefully run at once (parallelism()). A
+// plan whose parallelism is 1 (a chain, or a single node) always renders serially on the calling
+// thread and never calls the worker pool; a wider plan asks the pool for at most
+// parallelism() - 1 helpers, so a block wakes only helpers that can find work. The caller may
+// lower that per block (execute() with max_helpers; the Engine's cost gate, parallel_gate.hpp,
+// asks for none on a cheap block).
+//
+// Cost. Given a clock, execute() measures the block's serial-equivalent cost (last_block_cost()):
+// the whole block when it runs serially, the sum of the per-node times when it runs in parallel.
+//
 // Scheduling. Every node has a counter of unfinished inputs. At the start of a block the counters
 // are reset and the nodes without inputs are queued. Any participating thread pops a ready node,
 // sums its inputs, runs it, then decrements the counters of the nodes it feeds and queues those
@@ -32,6 +42,7 @@
 
 #include "hp/engine/delay_line.hpp"
 #include "hp/engine/node.hpp"
+#include "hp/engine/parallel_gate.hpp"
 #include "hp/engine/worker_pool.hpp"
 #include "hp/rt/fpenv.hpp"
 #include "hp/rt/mpsc_queue.hpp"
@@ -71,12 +82,34 @@ public:
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
     [[nodiscard]] NodeId output_node() const noexcept { return slots_[output_slot_].id; }
 
+    /// Most nodes that can be ready or running at the same time: the size of the largest set of
+    /// nodes no two of which are connected by a path (a maximum antichain). The threads that can
+    /// usefully work on a block, the caller included, number at most this. Exact for plans of up
+    /// to kExactParallelismNodes nodes (graph.hpp); for larger plans it is the widest level of the
+    /// plan's as-soon-as-possible or as-late-as-possible levelling, a lower bound that is exact
+    /// for chains, fan-outs, fan-ins and layered graphs and is 1 only for a chain.
+    [[nodiscard]] std::uint32_t parallelism() const noexcept { return parallelism_; }
+
     /// Real-time. Renders one block of min(ctx.frames, max_block()) frames. A null pool, a pool
-    /// without helpers, or a run that the pool executes on the caller alone runs the nodes
-    /// serially in topological order. Never allocates or locks, and never waits for helpers to
+    /// without helpers, a plan whose parallelism() is 1, or a run that the pool executes on the
+    /// caller alone runs the nodes serially in topological order; only the first three skip the
+    /// pool entirely. Otherwise the pool is asked for min(parallelism() - 1, worker_count())
+    /// helpers. Never allocates or locks, and never waits for helpers to
     /// leave the block. With helpers, the plan must stay alive until pool->helpers_idle() is true
     /// or the pool is destroyed (Engine guarantees this).
     void execute(const BlockContext& ctx, IWorkerPool* pool) noexcept;
+
+    /// Real-time. As execute(ctx, pool), but asks the pool for at most `max_helpers` helpers
+    /// (max_helpers == 0 renders serially on the caller without calling the pool) and, if `clock`
+    /// is valid, measures the block's serial-equivalent cost into last_block_cost(): the whole
+    /// block (two clock reads) when it runs on the caller alone, otherwise the sum of each node's
+    /// time on whichever thread ran it (two clock reads per node). The clock is read only by
+    /// threads that have claimed a node, like the block context.
+    void execute(const BlockContext& ctx, IWorkerPool* pool, unsigned max_helpers, const CostClock& clock) noexcept;
+
+    /// After execute() with a clock: the serial-equivalent cost of the last block, in clock ticks
+    /// (0 if it was not measured). Caller thread only.
+    [[nodiscard]] std::uint64_t last_block_cost() const noexcept { return last_cost_; }
 
     /// After execute(): the output node's channel `channel` (frames of the last block), or null if
     /// `channel` is out of range.
@@ -159,6 +192,7 @@ private:
     std::uint32_t channels_ = 0;
     std::uint32_t max_block_ = 0;
     std::uint32_t output_slot_ = 0;
+    std::uint32_t parallelism_ = 1;
     std::uint64_t version_ = 0;
     PlanOptions options_{};
 
@@ -174,6 +208,11 @@ private:
     BlockContext ctx_{};
     rt::FpState job_fp_{};
     bool parallel_ = false; // caller thread only: begin_parallel() ran for the current block
+    // Cost measurement of the current block. clock_ is written by the caller before the block and
+    // read by helpers only after they have claimed a node (as ctx_ is).
+    CostClock clock_{};
+    std::atomic<std::uint64_t> cost_{0}; // sum of node times of a parallel block
+    std::uint64_t last_cost_ = 0;        // caller thread only
     std::atomic<std::uint64_t> fp_restores_{0};
     std::atomic<std::uint64_t> queue_fallbacks_{0};
 };

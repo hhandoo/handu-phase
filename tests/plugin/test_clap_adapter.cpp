@@ -325,7 +325,7 @@ std::atomic<bool> stalled{false};
 std::atomic<bool> release{false};
 // on_join hook: the first helper to join while armed stays inside the run until released, as a
 // pre-empted helper would.
-void on_join(unsigned, std::uint32_t, void*) noexcept {
+void on_join(unsigned, std::uint64_t, void*) noexcept {
     if (armed.exchange(false)) {
         stalled.store(true);
         while (!release.load()) {

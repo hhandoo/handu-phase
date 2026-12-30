@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 
-// Tests for hp_platform_win: performance-counter clock, MMCSS scope and the Windows worker pool.
+// Tests for hp_platform_win: performance-counter clock, MMCSS scope, processor topology and the
+// Windows worker pool.
 
 #include "hp/engine/engine.hpp"
 #include "hp/engine/graph.hpp"
@@ -10,6 +11,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -83,6 +85,59 @@ private:
 
 } // namespace
 
+TEST_CASE("processor_topology finds the highest efficiency class and derives the helper count",
+          "[platform][win]") {
+    const win::ProcessorTopology t = win::processor_topology();
+    REQUIRE(t.logical > 0);
+    CHECK(t.cores > 0);
+    CHECK(t.cores <= t.logical);
+    CHECK(t.classes >= 1);
+    CHECK(t.performance_cores >= 1);
+    CHECK(t.performance_cores <= t.cores);
+    CHECK(t.performance_logical >= t.performance_cores);
+    CHECK(t.performance_logical <= t.logical);
+    if (t.classes == 1) {
+        CHECK(t.performance_logical == t.logical);
+        CHECK(t.performance_cores == t.cores);
+    } else {
+        CHECK(t.performance_cores < t.cores);
+    }
+    CHECK(win::performance_logical_processors() == t.performance_logical);
+    CHECK(win::default_worker_count() == win::default_worker_count(t, 0));
+}
+
+TEST_CASE("default_worker_count follows the performance cores", "[platform][win]") {
+    const auto topo = [](unsigned logical, unsigned cores, unsigned p_logical, unsigned p_cores, unsigned classes) {
+        win::ProcessorTopology t;
+        t.logical = logical;
+        t.cores = cores;
+        t.performance_logical = p_logical;
+        t.performance_cores = p_cores;
+        t.classes = classes;
+        return t;
+    };
+    // 8 performance cores with two threads each plus 4 efficiency cores: one helper per
+    // performance core besides the audio thread's.
+    CHECK(win::default_worker_count(topo(20, 12, 16, 8, 2), 20) == 7);
+    // Not hybrid, with simultaneous multithreading: every core is in the one class.
+    CHECK(win::default_worker_count(topo(16, 8, 16, 8, 1), 16) == 7);
+    // Not hybrid, one thread per core.
+    CHECK(win::default_worker_count(topo(6, 6, 6, 6, 1), 6) == 5);
+    // One core: no helpers.
+    CHECK(win::default_worker_count(topo(2, 1, 2, 1, 1), 2) == 0);
+    CHECK(win::default_worker_count(topo(1, 1, 1, 1, 1), 1) == 0);
+    // Many cores: capped.
+    CHECK(win::default_worker_count(topo(128, 64, 128, 64, 1), 128) == win::kMaxDefaultWorkers);
+    // Topology unavailable: assume two threads per core.
+    const win::ProcessorTopology unknown;
+    CHECK(win::default_worker_count(unknown, 20) == 9);
+    CHECK(win::default_worker_count(unknown, 4) == 1);
+    CHECK(win::default_worker_count(unknown, 2) == 0);
+    CHECK(win::default_worker_count(unknown, 1) == 0);
+    CHECK(win::default_worker_count(unknown, 0) == 0);
+    CHECK(win::default_worker_count(unknown, 200) == win::kMaxDefaultWorkers);
+}
+
 TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of them", "[platform][win][threads]") {
     constexpr unsigned kHelpers = 3;
     // The job outlives the pool: run() returns without waiting for helpers to leave work().
@@ -108,6 +163,18 @@ TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of 
         REQUIRE(job.arrived() == kHelpers + 1);
     }
 
+    // A bounded run lets only the chosen helper in.
+    CountingJob pair(2);
+    const std::uint64_t joins_before = pool.portable().helper_joins();
+    for (int i = 0; i < 20; ++i) {
+        REQUIRE(wait_idle());
+        pair.reset();
+        pool.run(pair, 1);
+        REQUIRE(pair.arrived() == 2);
+    }
+    REQUIRE(wait_idle());
+    CHECK(pool.portable().helper_joins() - joins_before == 20);
+
     win::WorkerPoolOptions options;
     options.mmcss = false;
     win::WinWorkerPool plain(2, options);
@@ -119,6 +186,7 @@ TEST_CASE("rendering with WinWorkerPool matches serial rendering bit for bit", "
     auto render = [](IWorkerPool* pool) {
         EngineConfig config;
         config.pool = pool;
+        config.parallel_gate = ParallelGateOptions::always_parallel(); // hash the parallel path
         Engine engine(config);
         CompileResult r = compile_plan(hp::test::make_mix_graph(256));
         REQUIRE(r);

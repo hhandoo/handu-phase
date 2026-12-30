@@ -165,6 +165,9 @@ OfflineResult render_offline(const GraphDesc& graph, const OfflineOptions& optio
     }
     engine::EngineConfig config;
     config.pool = pool.get();
+    // An offline render has no deadline, and the render hashes must cover the parallel path:
+    // every block with helpers is rendered in parallel, whatever it costs.
+    config.parallel_gate = engine::ParallelGateOptions::always_parallel();
     engine::Engine eng(config);
     OfflineResult result;
     result.plan_latency = compiled.plan->output_latency();

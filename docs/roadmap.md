@@ -26,7 +26,33 @@ the device manager's recovery paths are tested against a scripted back end. Not 
 timing goal for live graph edits needs the reference machine. `hp-timing-harness` is written
 for it but **has not yet been run there**, and results from any other machine (including its
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
-still open.
+still open. The helper wake-up fix (a block wakes only the helpers its plan can use, chains
+render without the pool, and the default helper count is sized to the performance cores,
+leaving out efficiency cores and second hardware threads; helpers are not pinned to cores)
+came from the M2.1 timing run, which traced missed deadlines to pre-empted helpers when every
+helper was woken for every block. Short runs are not enough to show that the misses are gone:
+a 10-minute comparison run with the new default helper count is still to do. The fix lowers the
+chance of a stall but does not remove it: a pre-empted helper holding a node still holds up the
+block, and a plan as wide as the helper count still wakes every helper. Each chosen helper that
+has parked costs the audio thread one wake-up call, so when the helpers' spin window is shorter
+than the callback period a block makes up to one call per chosen helper. A 10-minute device run
+with that fix still failed (2 late starts, 5 deadline misses; about nine in ten woken helpers
+arrived after the block was done, because the test graph's blocks cost well under 0.5 ms of
+their 10 ms). Parallel rendering is therefore now gated on measured block cost: a block below
+the larger of 25 % of its budget and 0.5 ms renders on the audio thread without waking any
+helper, and an expensive block asks for helpers in proportion to its cost (ADR 0007).
+A block whose own cost reaches its budget makes the next block a one-off parallel probe, so a
+step above the budget costs one late block instead of two. `hp-timing-harness` prints the gate
+counters; `--node-cost-us N` makes the test graph heavier so that the parallel path is
+exercised on the device, and `--insert-cost-us N` makes only the edited insert node heavier, so
+that the cost changes with every edit. Short device runs (60 s each, on a development machine,
+not the reference machine, so not evidence) with the gate: the plain graph ran every block on
+the audio thread with no xruns; a 32 x 400 us graph (about 12.8 ms of node work per 10 ms
+block, which one thread cannot finish in time) rendered every block in parallel with no
+deadline misses in two runs, one of which had 4 late starts while the helpers kept the machine
+busy; and a 3 ms insert node switched the gate 20 times over 20 edits with no xruns. These
+runs say little about a failure rate as low as the earlier run's: the 10-minute run with the
+gate, the acceptance criterion, is still to do.
 
 ### M2.5 status
 

@@ -13,9 +13,12 @@ graph ahead of time, without a redesign.
 ## Decision
 
 1. **Threads:** a UI thread; a non-real-time graph-compiler thread; a non-real-time reclaimer; the
-   audio callback thread, which also works on the graph; N-1 real-time worker threads that join
-   the operating system's pro-audio scheduling class; disk-prefetch and record-writer threads; a
-   waveform-peak builder; and job threads for long, cancellable operations with progress.
+   audio callback thread, which also works on the graph; up to N-1 real-time worker threads that
+   join the operating system's pro-audio scheduling class, where N counts the physical cores of
+   the fastest class (on a hybrid processor the count leaves out efficiency cores and second
+   hardware threads; the workers are sized to those cores, not pinned to them);
+   disk-prefetch and record-writer threads; a waveform-peak builder; and job threads for long,
+   cancellable operations with progress.
 2. **Graph updates:** an immutable render plan is built off the audio thread from an immutable
    model snapshot and published with an atomic pointer (release on store, acquire on load). The
    audio thread loads it once per callback. An epoch counter tells the reclaimer when a retired
@@ -26,7 +29,26 @@ graph ahead of time, without a redesign.
    sequence-locked snapshots. A full queue is counted and never blocks.
 4. **Scheduling:** dependency counters with a ready queue. At every point where signals are mixed,
    inputs are summed in an order fixed by the compiler, which makes results independent of thread
-   timing. Work stealing is considered only if the ready queue proves to be a bottleneck.
+   timing. The compiler records how many nodes of a plan can run at once; a block wakes at most
+   that many workers minus the audio thread, and a chain renders on the audio thread without
+   waking any (M2.1 timing runs showed that waking every worker for every block causes missed
+   deadlines when a woken worker holding a node is pre-empted). Parallel rendering is also gated
+   on measured cost: the engine measures each block's serial-equivalent cost (the sum of its node
+   times on whichever thread ran them; a serial block is timed as a whole, a parallel block per
+   node; the per-node sum reads somewhat high, because running in parallel slows each node) and
+   keeps a decaying-peak estimate that falls by 1/64 per block. The estimate rises only to the
+   cheaper of the last two blocks, so a single outlier (an audio thread pre-empted in a serial
+   block) is ignored and a sustained rise makes the third block the first parallel one; a block
+   whose own cost reached its real-time budget makes the next block a one-off parallel probe,
+   so a step above the budget costs one late block. The estimate carries across plan switches.
+   A block whose estimate is below the larger of 25 % of its real-time budget and 0.5 ms
+   renders on the audio thread without calling the pool; above it, the block asks for
+   ceil(cost / 0.5 ms) - 1 helpers, capped by the plan and the pool, and it returns to serial
+   only below 60 % of the threshold (hysteresis). A 10-minute device run showed why: on a
+   block costing well under 0.5 ms of 10 ms about nine in ten woken workers arrived after the
+   block was done, and the run still missed deadlines. The thresholds are engine options; a zero
+   threshold forces every block parallel, which tests and render-hash tests use. Work stealing
+   is considered only if the ready queue proves to be a bottleneck.
 5. **Readiness for ahead-of-time processing:** every node carries a live or ahead label (all live
    for now), each call receives its block size as an argument, events are found by their absolute
    sample position, and

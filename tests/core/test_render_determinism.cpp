@@ -40,6 +40,7 @@ RenderResult render(int workers, const std::vector<std::uint32_t>& callbacks) {
     }
     EngineConfig config;
     config.pool = pool.get();
+    config.parallel_gate = ParallelGateOptions::always_parallel(); // hash the parallel path
     Engine engine(config);
     CompileResult compiled = compile_plan(tn::make_mix_graph(kMaxBlock, kChannels, 8));
     REQUIRE(compiled);
