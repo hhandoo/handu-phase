@@ -56,13 +56,18 @@ TOOLS = Path(__file__).resolve().parent
 
 BLOCKED_STEPS = [
     ("packet capture of a clean installation",
-     "pktmon/ETW capture needs administrator rights; procedure in docs/release.md"),
+     "needs an isolated clean test machine or Windows Sandbox with administrator rights; none is "
+     "approved, and the reference machine is not used for it; procedure in docs/release.md"),
     ("capture of the real update request to api.github.com",
-     "needs a network-connected test machine and administrator rights for the capture; the loopback "
-     "test records the exact request instead"),
+     "needs the same isolated, network-connected test machine and administrator rights for the "
+     "capture; the loopback test records the exact request instead"),
+]
+# Run on its own, not by the dry run: it creates and deletes a certificate in the user's store.
+SEPARATE_STEPS = [
     ("signed-swap test (signed binaries, user-replaced Qt library)",
-     "needs a test code-signing certificate; owner decision D-65 is not approved, so no certificate "
-     "is created"),
+     "run separately on this package with tools/release/signed_swap.ps1 (D-65 approves a "
+     "throwaway self-signed test certificate for it, which the test creates and deletes); see "
+     "docs/release.md"),
 ]
 NO_UI_STEP = ("first-start question and settings switch of the update check",
               "the build has no UI (configure with HP_BUILD_UI=ON and Qt to include it)")
@@ -89,6 +94,11 @@ class Report:
         detail = f"exit code {result.returncode}" + (f"; {last[-1].strip()}" if last else "")
         ok = result.returncode == expect
         self.add(step, "PASS" if ok else "FAIL", detail + f" (log: logs/{log})", time.monotonic() - start)
+        if not ok:
+            # The logs folder is not uploaded by CI, so a failure must be diagnosable from stdout.
+            print(f"dry_run: last lines of logs/{log}:", flush=True)
+            for line in last[-FAILED_LOG_LINES:]:
+                print(f"dry_run:   {line}", flush=True)
         return ok
 
 
@@ -102,6 +112,9 @@ def _prepare(out: Path) -> None:
 
 
 KEEP = (MARKER, "logs", "dry-run-report.txt", "dry-run-report.json")
+
+# How many non-empty lines of a failing step's output the dry run prints.
+FAILED_LOG_LINES = 40
 
 # Qt modules licensed only under the GPL or commercially, tried in order as the negative control
 # of the Qt licence policy (the first whose licence data is installed).
@@ -491,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     # 7. What cannot run here.
     for step, why in BLOCKED_STEPS + ([] if has_ui else [NO_UI_STEP]):
         report.add(step, "BLOCKED", why)
+    for step, why in SEPARATE_STEPS:
+        report.add(step, "SKIP", why)
     report.add("publishing", "SKIP", "dry run: nothing is uploaded, tagged, signed or published")
 
     # Every log the report cites must exist next to it (logs/ is never trimmed).

@@ -148,10 +148,14 @@ socket that is opened and closed between two samples is not seen, and name resol
 system service on the program's behalf leaves no row for the program; the packet capture below
 closes these gaps.
 
-### Packet capture of a clean installation (BLOCKED: needs administrator rights)
+### Packet capture of a clean installation (BLOCKED: no isolated test machine)
 
-The capture needs an elevated prompt on a test machine (never the self-hosted measurement
-machine while it measures), so the dry run reports it as BLOCKED. Procedure:
+The capture needs a clean Windows installation that is isolated from other software and an
+elevated prompt on it. No isolated test machine or Windows Sandbox has been approved for this
+(owner decision of 2026-12-30), and the capture is never made on the reference machine
+([measurements/rig.md](measurements/rig.md)), which is a development machine with other software
+installed. The dry run therefore reports it as BLOCKED. Procedure, for when such a machine
+exists:
 
 1. Install the package on a clean Windows installation (or a fresh user account with the package
    unpacked into a protected folder).
@@ -206,25 +210,48 @@ The Qt sources are not in the bundle. A release that ships Qt publishes the Qt p
 archive of the exact version next to it (the LGPL duty in [third-party.md](third-party.md)); the
 dry run does not download it.
 
-## Signing (BLOCKED: no certificate)
+## Signing
 
-Who signs releases is not decided yet (owner decision D-65, not approved). Until it is, every
-release says that it is unsigned (ADR 0013 item 11), and the tools create no certificate. The
-signed-swap test will be run once a test certificate exists:
+Decision D-65 (2026-12-30): releases ship **unsigned**, with SHA-256 checksums, until a signing
+service is chosen. Every release says that it is unsigned (ADR 0013 item 11). The release tools
+sign nothing and hold no certificate.
 
-1. Sign every program and DLL of a package with the test certificate.
-2. Replace `Qt6Core.dll` with a compatible build of the same Qt version that is not signed.
-3. Start each program: it must run with the replaced library. No signature or hash check may stop
-   a user from replacing a Qt library (ADR 0001).
-4. Record the result in the release notes.
+### Signed-swap test
+
+The test shows that signing a package does not stop a user from replacing a Qt library (ADR 0001,
+ADR 0013 item 11). For this test only, D-65 approves a local, throwaway, self-signed code-signing
+test certificate in the current user's certificate store. It is never used for a release, never
+published and never put into a trusted store, and the test creates and deletes it itself.
+
+`tools/release/signed_swap.ps1` runs the test on a deployed package (from the dry run) without
+administrator rights or network access:
+
+1. Copy the deployed package to a temporary folder next to it; the deployed package itself is not
+   changed. With `-QtDir`, the offscreen platform plug-in is added to the copy so that
+   `handuphase.exe` can run without a display.
+2. Remove leftovers of an interrupted earlier run (certificates with the test subject in any
+   current-user store), then create the throwaway certificate in `Cert:\CurrentUser\My`. Windows
+   also puts a copy without the private key into `Cert:\CurrentUser\CA`. The script checks that
+   it is in no trusted store.
+3. Sign every program and DLL of the copy with that certificate (SHA-256, no time stamp server).
+4. Replace `Qt6Core.dll` in the signed copy with an unsigned copy of the same file.
+5. Start each program of the copy: it must start and run with the replaced library. No signature
+   or hash check may stop it.
+6. Remove the certificate from every current-user store that holds it, also when an earlier step
+   failed, check that no certificate with the test subject is left in any current-user store,
+   delete the temporary folder, and write a result file with the outcome of each step and each
+   program.
+
+The dry run lists the test as SKIP ("run separately"), because it changes the user's certificate
+store. Result: [measurements/m2.6-signed-swap.md](measurements/m2.6-signed-swap.md).
 
 ## What is BLOCKED and why
 
 | Step | Needs |
 |---|---|
-| Packet capture of a clean installation | administrator rights on a test machine |
-| Capture of the real update request to `api.github.com` | a network-connected test machine and administrator rights for the capture; the loopback test records the request instead |
-| Signed-swap test | a test code-signing certificate (owner decision D-65) |
+| Packet capture of a clean installation | an isolated clean test machine or Windows Sandbox, with administrator rights on it; none has been approved, and the reference machine is not used for it |
+| Capture of the real update request to `api.github.com` | the same isolated, network-connected test machine and administrator rights for the capture; the loopback test records the request instead |
+| Signing of releases | a signing service (D-65); until one is chosen, releases are unsigned and published with SHA-256 checksums |
 
 Measurements and timings reported by a dry run on a workstation are not release evidence; a real
 release runs these checks in CI.

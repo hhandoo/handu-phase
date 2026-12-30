@@ -63,7 +63,29 @@
 // blocks after an over-budget block, helpers requested, mode switches, the cost estimate and the
 // largest block cost).
 //
-// Exit status: 0 all runs passed, 1 a run failed, 2 usage or set-up error.
+// Device session. --device-session --out FILE.csv [--device ID] [--mode shared|exclusive]
+// [--period N] [--rate HZ] [--workers N] [--simulate] makes no timing runs: it opens the device
+// through the device manager (the device's own rate and period unless --rate and --period are
+// given), plays digital silence through the same engine and graph without edits, and records how
+// the device manager handles device trouble until a line "quit" or the end of the input arrives
+// on standard input. It is driven by tools/sessions/device-recovery-session.ps1. FILE is replaced;
+// it gets one row per device-manager notice ("started", "lost", "recovered", "rate-changed",
+// "device-changed", "open-failed", "failed", "stopped", ...), per change of the manager's state
+// ("state"), per rise of the underrun count ("underrun") and per line "mark <text>" ("mark"),
+// between a "session-start" and a "session-end" row, with the columns utc_iso8601, qpc_ticks,
+// kind, detail, stream_state (the manager's state), rate and period (of the running stream, empty
+// when none runs) and the running counters recoveries, losses and underruns (summed over the
+// streams opened in turn). The file is flushed after every row, so a crash keeps what was written.
+// Standard input is read on its own thread; the main thread polls the device manager every 20 ms
+// and writes the rows in time order. The underrun count is read from the running stream at each
+// poll, so underruns a stream reports in its last 20 ms before the device manager closes it
+// (after a loss) are not counted. A notice's time is the manager's (millisecond resolution); a
+// state change's is when it was seen. When the session ends it prints a summary. With --simulate
+// the device manager drives the timer-paced simulated device instead of a real one (a smoke test
+// of the session itself). Exclusive mode needs HP_ALLOW_EXCLUSIVE_TEST=1 as for timing runs.
+//
+// Exit status: 0 all runs passed (a device session: it ended on "quit" or the end of the input),
+// 1 a run failed, 2 usage or set-up error.
 
 #include "hp/audio/device_manager.hpp"
 #include "hp/audio/engine_callback.hpp"
@@ -73,6 +95,7 @@
 #include "hp/platform/win/wasapi.hpp"
 #include "hp/platform/win/win.hpp"
 #include "hp/render/nodes.hpp"
+#include "device_session.hpp"
 #include "timing_events.hpp"
 
 #include <windows.h>
@@ -83,9 +106,12 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ratio>
 #include <string>
@@ -119,6 +145,11 @@ struct Options {
     unsigned node_cost_us = 0;      // 0: the plain test graph
     unsigned insert_cost_us = 0;    // 0: a plain insert node
     std::string events;             // --events FILE; empty: none
+    bool device_session = false;    // --device-session
+    std::string out;                // --out FILE (device session)
+    bool period_set = false;        // --period given (a device session uses the device's otherwise)
+    bool rate_set = false;          // --rate given
+    bool timing_option = false;     // an option of timing runs only was given
 };
 
 template <class T>
@@ -142,10 +173,15 @@ void usage() {
                  "                         [--rate HZ] [--mode shared|exclusive] [--device ID] [--workers N]\n"
                  "                         [--node-cost-us N] [--insert-cost-us N]\n"
                  "                         [--simulate [--simulate-stall MS]] [--events FILE]\n"
+                 "       hp-timing-harness --device-session --out FILE.csv [--device ID] [--mode shared|exclusive]\n"
+                 "                         [--period FRAMES] [--rate HZ] [--workers N] [--simulate]\n"
                  "  --events FILE  write every late start, deadline miss and discontinuity of all runs to the CSV\n"
                  "                 file FILE (column \"run\" holds the run number) and one row per run to\n"
                  "                 FILE with its extension replaced by \".summary.csv\"; both are replaced.\n"
-                 "                 Times are UTC, for matching events with a performance trace.\n";
+                 "                 Times are UTC, for matching events with a performance trace.\n"
+                 "  --device-session  play digital silence and write one row per device-manager notice, state\n"
+                 "                 change, underrun rise and stdin line \"mark <text>\" to FILE.csv until stdin\n"
+                 "                 says \"quit\" or ends; prints a summary.\n";
 }
 
 std::optional<Options> parse(int argc, char** argv) {
@@ -155,31 +191,43 @@ std::optional<Options> parse(int argc, char** argv) {
         const auto next = [&]() -> std::string_view { return i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{}; };
         if (a == "--simulate") {
             o.simulate = true;
+        } else if (a == "--device-session") {
+            o.device_session = true;
+        } else if (a == "--out") {
+            o.out = std::string(next());
+            if (o.out.empty()) {
+                return std::nullopt;
+            }
         } else if (a == "--simulate-stall") {
+            o.timing_option = true;
             const auto v = number<unsigned>(next());
             if (!v || *v == 0 || *v > 10000) {
                 return std::nullopt;
             }
             o.simulate_stall_ms = *v;
         } else if (a == "--node-cost-us" || a == "--insert-cost-us") {
+            o.timing_option = true;
             const auto v = number<unsigned>(next());
             if (!v || *v > (a == "--node-cost-us" ? 5000u : 50000u)) {
                 return std::nullopt;
             }
             (a == "--node-cost-us" ? o.node_cost_us : o.insert_cost_us) = *v;
         } else if (a == "--runs") {
+            o.timing_option = true;
             const auto v = number<unsigned>(next());
             if (!v || *v == 0) {
                 return std::nullopt;
             }
             o.runs = *v;
         } else if (a == "--minutes" || a == "--seconds") {
+            o.timing_option = true;
             const auto v = number<unsigned>(next());
             if (!v || *v == 0) {
                 return std::nullopt;
             }
             o.seconds = a == "--minutes" ? 60.0 * *v : static_cast<double>(*v);
         } else if (a == "--edits") {
+            o.timing_option = true;
             const auto v = number<unsigned>(next());
             if (!v) {
                 return std::nullopt;
@@ -192,8 +240,10 @@ std::optional<Options> parse(int argc, char** argv) {
             }
             if (a == "--period") {
                 o.period = *v;
+                o.period_set = true;
             } else if (a == "--rate") {
                 o.rate = *v;
+                o.rate_set = true;
             } else {
                 o.workers = *v;
             }
@@ -207,6 +257,7 @@ std::optional<Options> parse(int argc, char** argv) {
                 return std::nullopt;
             }
         } else if (a == "--events") {
+            o.timing_option = true;
             o.events = std::string(next());
             if (o.events.empty()) {
                 return std::nullopt;
@@ -221,6 +272,9 @@ std::optional<Options> parse(int argc, char** argv) {
         }
     }
     if (o.period == 0 || o.period > 8192 || o.rate < 8000 || (o.simulate_stall_ms != 0 && !o.simulate)) {
+        return std::nullopt;
+    }
+    if (o.device_session ? (o.out.empty() || o.timing_option) : !o.out.empty()) {
         return std::nullopt;
     }
     return o;
@@ -787,6 +841,379 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
     return (events_out == nullptr || events_out->good()) && (summary_out == nullptr || summary_out->good());
 }
 
+// ---- device session (see the header comment) ----------------------------------------------------
+
+/// The timer-paced simulated device as a device-manager stream (--device-session --simulate).
+class SimulatedStream final : public audio::IAudioStream {
+public:
+    SimulatedStream(audio::IRenderCallback& callback, Options pacing, audio::StreamFormat format)
+        : callback_(callback), pacing_(std::move(pacing)), format_(std::move(format)) {}
+    ~SimulatedStream() override { stop(); }
+    SimulatedStream(const SimulatedStream&) = delete;
+    SimulatedStream& operator=(const SimulatedStream&) = delete;
+    SimulatedStream(SimulatedStream&&) = delete;
+    SimulatedStream& operator=(SimulatedStream&&) = delete;
+
+    bool start() override {
+        if (!thread_.joinable()) {
+            stop_.store(false, std::memory_order_release);
+            thread_ = std::thread([this] { simulate(callback_, pacing_, stop_); });
+        }
+        return true;
+    }
+    void stop() override {
+        stop_.store(true, std::memory_order_release);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+    [[nodiscard]] bool running() const noexcept override { return thread_.joinable(); }
+    [[nodiscard]] const audio::StreamFormat& format() const noexcept override { return format_; }
+    bool poll_event(audio::StreamEvent& /*event*/) override { return false; }
+    [[nodiscard]] audio::StreamCounters counters() const noexcept override { return {}; }
+
+private:
+    audio::IRenderCallback& callback_;
+    Options pacing_;
+    audio::StreamFormat format_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+/// One always-present simulated device, opened at the requested rate and period (48000 Hz and
+/// 480 frames when the request leaves them to the device).
+class SimulatedBackend final : public audio::IAudioBackend {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "simulated"; }
+    bool enumerate(std::vector<audio::DeviceInfo>& out) override {
+        audio::DeviceInfo d;
+        d.id = kId;
+        d.name = kId;
+        d.is_default = true;
+        d.mix_rate = 48000;
+        d.mix_channels = 2;
+        d.default_period_frames = 480;
+        out.push_back(d);
+        return true;
+    }
+    [[nodiscard]] std::string default_device_id() override { return kId; }
+    audio::OpenResult open(const audio::StreamRequest& request, audio::IRenderCallback& callback,
+                           std::unique_ptr<audio::IAudioStream>& stream) override {
+        audio::OpenResult r;
+        if (!request.device_id.empty() && request.device_id != kId) {
+            r.error = audio::OpenError::NotFound;
+            r.message = "no such simulated device";
+            return r;
+        }
+        Options pacing;
+        pacing.period = request.period_frames != 0 ? request.period_frames : 480;
+        pacing.rate = request.sample_rate != 0 ? request.sample_rate : 48000;
+        r.format.device_id = kId;
+        r.format.device_name = kId;
+        r.format.mode = request.mode;
+        r.format.sample_rate = pacing.rate;
+        r.format.channels = request.channels;
+        r.format.device_channels = 2;
+        r.format.period_frames = pacing.period;
+        r.format.buffer_frames = pacing.period * 2;
+        r.format.max_callback_frames = pacing.period;
+        stream = std::make_unique<SimulatedStream>(callback, pacing, r.format);
+        r.error = audio::OpenError::None;
+        return r;
+    }
+    bool poll_device_event(audio::DeviceEvent& /*event*/) override { return false; }
+    [[nodiscard]] std::uint64_t device_events_dropped() const noexcept override { return 0; }
+
+private:
+    static constexpr const char* kId = "simulated";
+};
+
+/// Commands read from standard input on the reader thread, with the QPC tick of their arrival.
+struct InputQueue {
+    struct Entry {
+        timing::SessionCommand command;
+        std::uint64_t ticks = 0;
+    };
+    std::mutex mutex;
+    std::deque<Entry> entries;
+    std::atomic<bool> finished{false}; ///< the reader thread has returned
+};
+
+std::atomic<bool> console_quit{false};
+
+BOOL WINAPI on_console_control(DWORD type) noexcept {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        console_quit.store(true, std::memory_order_release);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/// Not real-time: blocks on standard input. Ends after "quit" or at the end of the input, which
+/// it reports as a Quit command with the text "end of input".
+void read_input(InputQueue& queue) {
+    std::string line;
+    bool quit = false;
+    while (!quit && std::getline(std::cin, line)) {
+        timing::SessionCommand c = timing::parse_session_command(line);
+        if (c.kind == timing::SessionCommandKind::Empty) {
+            continue;
+        }
+        quit = c.kind == timing::SessionCommandKind::Quit;
+        if (quit) {
+            c.text = "quit";
+        }
+        const std::lock_guard lock(queue.mutex);
+        queue.entries.push_back({std::move(c), win::qpc_now()});
+    }
+    if (!quit) {
+        timing::SessionCommand c;
+        c.kind = timing::SessionCommandKind::Quit;
+        c.text = "end of input";
+        const std::lock_guard lock(queue.mutex);
+        queue.entries.push_back({std::move(c), win::qpc_now()});
+    }
+    queue.finished.store(true, std::memory_order_release);
+}
+
+std::string notice_detail(const audio::Notice& n) {
+    std::string d = n.message;
+    if (n.kind == audio::NoticeKind::RateChanged) {
+        d += " (" + std::to_string(n.old_rate) + " -> " + std::to_string(n.new_rate) + " Hz)";
+    }
+    if (n.outage_ms >= 0) {
+        d += ", outage " + std::to_string(n.outage_ms) + " ms";
+    }
+    if (!n.device_id.empty()) {
+        d += ", device " + n.device_id;
+    }
+    return d;
+}
+
+int device_session(const Options& o) {
+    std::ofstream out(o.out, std::ios::binary | std::ios::trunc);
+    out << timing::session_csv_header();
+    out.flush();
+    if (!out.good()) {
+        std::cerr << "cannot write " << o.out << "\n";
+        return 2;
+    }
+    std::cout << "hp-timing-harness device session" << (o.simulate ? " (SIMULATED DEVICE: smoke test only)" : "")
+              << "\nThe device receives digital silence only. Type \"mark <text>\" to add a marker row and"
+                 " \"quit\" to end.\n"
+              << std::flush;
+
+    const unsigned workers = o.workers != 0 ? o.workers : win::default_worker_count();
+    win::WinWorkerPool pool(workers);
+    engine::XrunCounter xruns;
+    engine::EngineConfig config;
+    config.pool = &pool;
+    config.xrun = &xruns;
+    config.xrun_detector.ticks_per_second = win::qpc_frequency();
+    config.clock_now = [](void*) noexcept { return win::qpc_now(); };
+    config.cost_clock = engine::CostClock{[](void*) noexcept { return win::qpc_now(); }, nullptr, win::qpc_frequency()};
+    engine::Engine eng(config);
+    GraphNodes nodes(0, 0);
+    {
+        // The engine renders longer device blocks in chunks of max_block frames.
+        engine::CompileResult c = engine::compile_plan(nodes.graph(false, 2048, 1));
+        if (!c) {
+            std::cerr << "graph does not compile: " << c.message << "\n";
+            return 2;
+        }
+        eng.publish(std::move(c.plan));
+    }
+    audio::EngineRenderCallback callback(eng, audio::OutputPolicy::Silence);
+
+    std::unique_ptr<audio::IAudioBackend> backend;
+    if (o.simulate) {
+        backend = std::make_unique<SimulatedBackend>();
+    } else {
+        win::WasapiOptions wo;
+        wo.allow_exclusive = o.mode == audio::ShareMode::Exclusive;
+        backend = std::make_unique<win::WasapiBackend>(wo);
+    }
+    audio::DeviceManagerConfig mc;
+    mc.request.device_id = o.device;
+    mc.request.mode = o.mode;
+    mc.request.sample_rate = o.rate_set ? o.rate : 0;
+    mc.request.period_frames = o.period_set ? o.period : 0;
+    mc.shared_fallback = false; // a fallback would hide the mode that was asked for
+    audio::DeviceManager manager(*backend, callback, mc);
+    audio::DeviceManagerThread manager_thread(manager);
+
+    const std::uint64_t tps = win::qpc_frequency();
+    timing::SessionTally tally;
+    timing::StreamTotal underruns;
+    timing::StreamTotal nonsilent;
+    std::uint64_t underruns_written = 0;
+    bool write_failed = false;
+    const auto write = [&](timing::SessionRow row, std::int64_t outage_ms) {
+        out << timing::session_csv_row(row);
+        out.flush();
+        write_failed = write_failed || !out.good();
+        tally.add(row, outage_ms);
+    };
+    struct Pending {
+        timing::SessionRow row;
+        std::int64_t outage_ms = -1;
+    };
+    const auto row_now = [&](std::uint64_t ticks, std::string kind, std::string detail) {
+        timing::SessionRow r;
+        r.ticks = ticks;
+        r.kind = std::move(kind);
+        r.detail = std::move(detail);
+        return r;
+    };
+    // Fills in the columns that describe the manager now: its state, the running stream, the
+    // counters. `pending` rows get the UTC time of their tick and are written in time order.
+    const auto flush_rows = [&](std::vector<Pending>& pending) {
+        const timing::ClockPair clock = capture_clock_pair();
+        const audio::ManagerMetrics metrics = manager.metrics();
+        const std::optional<audio::StreamFormat> format = manager.format();
+        std::stable_sort(pending.begin(), pending.end(),
+                         [](const Pending& a, const Pending& b) { return a.row.ticks < b.row.ticks; });
+        for (Pending& p : pending) {
+            p.row.utc_us = timing::ticks_to_utc_us(clock, p.row.ticks, tps);
+            p.row.stream_state = audio::to_string(manager.state());
+            if (format) {
+                p.row.rate = format->sample_rate;
+                p.row.period = format->period_frames;
+            }
+            p.row.counters.recoveries = metrics.recoveries;
+            p.row.counters.losses = metrics.losses;
+            p.row.counters.underruns = underruns.total();
+            write(std::move(p.row), p.outage_ms);
+        }
+        pending.clear();
+    };
+    audio::ManagerState last_state = manager.state();
+    // Collects the manager's notices, its state and the stream counters into `pending`.
+    const auto poll_manager = [&](std::vector<Pending>& pending, bool thread_running) {
+        const std::uint64_t now_ticks = win::qpc_now();
+        const std::uint64_t now_ms = audio::DeviceManagerThread::now_ms();
+        for (const audio::Notice& n : manager.take_notices()) {
+            const std::uint64_t ago_ms = now_ms > n.at_ms ? now_ms - n.at_ms : 0;
+            const std::uint64_t ago_ticks = (std::min)(now_ticks, ago_ms * tps / 1000);
+            pending.push_back({row_now(now_ticks - ago_ticks, audio::to_string(n.kind), notice_detail(n)), n.outage_ms});
+        }
+        const audio::ManagerState state = manager.state();
+        if (state != last_state) {
+            pending.push_back({row_now(now_ticks, "state",
+                                       std::string(audio::to_string(last_state)) + " -> " + audio::to_string(state)),
+                               -1});
+            last_state = state;
+        }
+        if (thread_running) {
+            std::uintptr_t id = 0;
+            audio::StreamCounters counters;
+            manager_thread.run_on_thread([&] {
+                if (audio::IAudioStream* s = manager.stream()) {
+                    id = reinterpret_cast<std::uintptr_t>(s);
+                    counters = s->counters();
+                }
+            });
+            underruns.update(id, counters.underruns);
+            nonsilent.update(id, counters.nonzero_output_blocks);
+        } else {
+            underruns.update(0, 0);
+            nonsilent.update(0, 0);
+        }
+        if (underruns.total() > underruns_written) {
+            pending.push_back({row_now(now_ticks, "underrun", "+" + std::to_string(underruns.total() - underruns_written)),
+                               -1});
+            underruns_written = underruns.total();
+        }
+    };
+
+    std::vector<Pending> pending;
+    {
+        std::string detail = "device " + (o.device.empty() ? std::string("(default)") : o.device) + ", mode " +
+                             audio::to_string(o.mode) + ", period " +
+                             (o.period_set ? std::to_string(o.period) : std::string("(device)")) + ", rate " +
+                             (o.rate_set ? std::to_string(o.rate) : std::string("(device)")) + ", " +
+                             std::to_string(workers) + " helper threads" + (o.simulate ? ", simulated" : "");
+        pending.push_back({row_now(win::qpc_now(), "session-start", std::move(detail)), -1});
+        flush_rows(pending);
+    }
+    SetConsoleCtrlHandler(&on_console_control, TRUE);
+    manager_thread.start();
+    // Shared with the reader thread, which may outlive this function if its read cannot be ended.
+    const auto input_ptr = std::make_shared<InputQueue>();
+    InputQueue& input = *input_ptr;
+    std::thread reader([input_ptr] { read_input(*input_ptr); });
+
+    std::string end_reason;
+    while (end_reason.empty() && !write_failed) {
+        poll_manager(pending, true);
+        {
+            const std::lock_guard lock(input.mutex);
+            while (!input.entries.empty()) {
+                InputQueue::Entry e = std::move(input.entries.front());
+                input.entries.pop_front();
+                if (e.command.kind == timing::SessionCommandKind::Mark) {
+                    pending.push_back({row_now(e.ticks, "mark", std::move(e.command.text)), -1});
+                } else if (e.command.kind == timing::SessionCommandKind::Quit) {
+                    end_reason = e.command.text;
+                    break; // later input is ignored
+                } else {
+                    std::cerr << "ignored input line: " << e.command.text << "\n";
+                }
+            }
+        }
+        if (end_reason.empty() && console_quit.load(std::memory_order_acquire)) {
+            end_reason = "console interrupt";
+        }
+        flush_rows(pending);
+        if (end_reason.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    poll_manager(pending, true);
+    flush_rows(pending);
+    manager_thread.stop(); // closes the stream: a "stopped" notice and state
+    poll_manager(pending, false);
+    pending.push_back({row_now(win::qpc_now(), "session-end", end_reason.empty() ? "write error" : end_reason), -1});
+    flush_rows(pending);
+
+    if (!input.finished.load(std::memory_order_acquire)) {
+        // Interrupted while the reader still waits for input: cancel its read, then wait briefly.
+        for (int i = 0; i < 20 && !input.finished.load(std::memory_order_acquire); ++i) {
+            CancelSynchronousIo(static_cast<HANDLE>(reader.native_handle()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    const bool reader_detached = !input.finished.load(std::memory_order_acquire);
+    if (reader_detached) {
+        reader.detach();
+    } else {
+        reader.join();
+    }
+    eng.publish(nullptr);
+    (void)eng.collect();
+
+    const engine::XrunCounts x = xruns.counts();
+    std::cout << "device session summary (" << o.out << ")\n"
+              << tally.summary() << "  engine: late starts " << x.late_starts << ", deadline misses "
+              << x.deadline_misses << ", discontinuities " << x.discontinuities() << "; non-silent device blocks "
+              << nonsilent.total() << "\n"
+              << "  ended by: " << (end_reason.empty() ? "write error" : end_reason) << "\n";
+    if (write_failed) {
+        std::cerr << "cannot write " << o.out << "\n";
+    }
+    const int status = write_failed ? 2 : 0;
+    if (reader_detached) {
+        // The reader thread may still be inside std::cin. Returning from main() would destroy the
+        // standard streams under it, so end the process without running static destructors. The
+        // CSV file has been flushed row by row; flush the console streams first.
+        out.close();
+        std::cout.flush();
+        std::cerr.flush();
+        std::quick_exit(status);
+    }
+    return status;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -799,6 +1226,9 @@ int main(int argc, char** argv) {
     if (o.mode == audio::ShareMode::Exclusive && !o.simulate && !exclusive_allowed()) {
         std::cerr << "exclusive mode stops all other audio on the device; set HP_ALLOW_EXCLUSIVE_TEST=1 to allow it\n";
         return 2;
+    }
+    if (o.device_session) {
+        return device_session(o);
     }
     std::ofstream events_out;
     std::ofstream summary_out;
