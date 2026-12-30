@@ -17,6 +17,15 @@ std::string_view library_name() noexcept {
     return "hp_engine";
 }
 
+namespace {
+
+/// Single-writer counter increment (the audio thread): a relaxed load and store, no RMW.
+void bump(std::atomic<std::uint64_t>& counter, std::uint64_t amount) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
+
+} // namespace
+
 Engine::Engine(const EngineConfig& config)
     : domain_(config.retire_reserve),
       slot_(domain_.register_reader()),
@@ -25,7 +34,9 @@ Engine::Engine(const EngineConfig& config)
       xrun_(config.xrun),
       detector_(config.xrun_detector),
       clock_now_(config.clock_now),
-      clock_context_(config.clock_context) {
+      clock_context_(config.clock_context),
+      cost_clock_(config.cost_clock.valid() ? config.cost_clock : steady_cost_clock()),
+      gate_(config.parallel_gate, cost_clock_.ticks_per_second) {
     if (!slot_.valid()) {
         // The domain is private to this engine and has many slots, so this cannot happen.
         throw std::logic_error("hp::engine::Engine: no epoch reader slot");
@@ -119,7 +130,26 @@ void Engine::render(const BlockContext& ctx, float* const* out, std::uint32_t ou
         BlockContext block = ctx;
         block.frames = chunk;
         block.sample_time = ctx.sample_time + std::int64_t{done};
-        plan->execute(block, pool_);
+        // Cost gate: a cheap block renders on this thread without calling the pool.
+        unsigned helpers = 0;
+        const unsigned workers = pool_ != nullptr ? pool_->worker_count() : 0;
+        if (workers != 0 && plan->parallelism() >= 2) {
+            helpers = gate_.decide(chunk, ctx.sample_rate, plan->parallelism(), workers);
+            if (helpers == 0) {
+                bump(serial_by_cost_, 1);
+            } else {
+                bump(parallel_blocks_, 1);
+                bump(helpers_requested_, helpers);
+            }
+        }
+        plan->execute(block, pool_, helpers, cost_clock_);
+        const std::uint64_t cost = plan->last_block_cost();
+        gate_.observe(cost);
+        cost_estimate_.store(gate_.estimate(), std::memory_order_relaxed);
+        gate_switches_.store(gate_.switches(), std::memory_order_relaxed);
+        if (cost > max_cost_.load(std::memory_order_relaxed)) {
+            max_cost_.store(cost, std::memory_order_relaxed);
+        }
         const std::size_t bytes = sizeof(float) * chunk;
         for (std::uint32_t c = 0; c < out_channels; ++c) {
             if (c < plan->channels()) {

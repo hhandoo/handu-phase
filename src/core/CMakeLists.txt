@@ -88,6 +88,7 @@ hp_add_core_library(engine
         engine/include/hp/engine/latency.hpp
         engine/include/hp/engine/meter.hpp
         engine/include/hp/engine/node.hpp
+        engine/include/hp/engine/parallel_gate.hpp
         engine/include/hp/engine/render_plan.hpp
         engine/include/hp/engine/worker_pool.hpp
         engine/include/hp/engine/xrun.hpp
@@ -97,6 +98,7 @@ hp_add_core_library(engine
         engine/src/graph_controller.cpp
         engine/src/latency.cpp
         engine/src/meter.cpp
+        engine/src/parallel_gate.cpp
         engine/src/render_plan.cpp
         engine/src/worker_pool.cpp
         engine/src/xrun.cpp

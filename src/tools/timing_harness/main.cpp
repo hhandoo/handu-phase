@@ -16,7 +16,11 @@
 //     only (OutputPolicy::Silence): the engine output never reaches the speakers. The pool has
 //     --workers helpers, by default win::default_worker_count() (as many as there are physical
 //     performance cores besides the audio thread's; not pinned to them); a block wakes at most
-//     the plan's parallelism minus one;
+//     the plan's parallelism minus one, and only when the engine's cost gate finds the block
+//     expensive enough (hp/engine/parallel_gate.hpp; cheap blocks render on the audio thread);
+//   * --node-cost-us N makes each of the 32 track nodes (16 sources, 16 filters) also do about
+//     N microseconds of deterministic arithmetic per block (calibrated once at start-up), so that
+//     a heavier graph exercises the parallel path on the device; the audio is unchanged;
 //   * while it plays, a non-real-time thread alternately inserts and removes a processing node
 //     (--edits times, evenly spread), compiling and publishing a new render plan each time;
 //   * counts late starts, deadline misses and discontinuities (engine xrun counter), device
@@ -29,6 +33,10 @@
 // machine and fails when callbacks are late or miss their deadline. --simulate-stall MS makes
 // the simulated device thread stall once per run, half-way through, for MS milliseconds (as a
 // preempted audio thread would), to check that such a run fails.
+//
+// Besides the xrun counters it prints the worker-pool counters and the cost-gate counters (blocks
+// rendered serially because they were cheap, parallel blocks, helpers requested, the cost
+// estimate and the largest block cost).
 //
 // Exit status: 0 all runs passed, 1 a run failed, 2 usage or set-up error.
 
@@ -54,6 +62,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -74,6 +83,7 @@ struct Options {
     unsigned workers = 0; // 0: win::default_worker_count()
     bool simulate = false;
     unsigned simulate_stall_ms = 0; // 0: none
+    unsigned node_cost_us = 0;      // 0: the plain test graph
 };
 
 template <class T>
@@ -95,7 +105,7 @@ bool exclusive_allowed() {
 void usage() {
     std::cerr << "usage: hp-timing-harness [--runs N] [--minutes M | --seconds S] [--edits N] [--period FRAMES]\n"
                  "                         [--rate HZ] [--mode shared|exclusive] [--device ID] [--workers N]\n"
-                 "                         [--simulate [--simulate-stall MS]]\n";
+                 "                         [--node-cost-us N] [--simulate [--simulate-stall MS]]\n";
 }
 
 std::optional<Options> parse(int argc, char** argv) {
@@ -111,6 +121,12 @@ std::optional<Options> parse(int argc, char** argv) {
                 return std::nullopt;
             }
             o.simulate_stall_ms = *v;
+        } else if (a == "--node-cost-us") {
+            const auto v = number<unsigned>(next());
+            if (!v || *v > 5000) {
+                return std::nullopt;
+            }
+            o.node_cost_us = *v;
         } else if (a == "--runs") {
             const auto v = number<unsigned>(next());
             if (!v || *v == 0) {
@@ -165,6 +181,57 @@ std::optional<Options> parse(int argc, char** argv) {
     return o;
 }
 
+/// Iterations of burn() per microsecond on this machine, measured once on the main thread.
+std::uint64_t burn_iterations_per_us = 0;
+
+/// Deterministic arithmetic that takes about `iterations` / burn_iterations_per_us microseconds.
+std::uint32_t burn(std::uint64_t iterations, std::uint32_t state) noexcept {
+    for (std::uint64_t i = 0; i < iterations; ++i) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+    }
+    return state;
+}
+
+void calibrate_burn() {
+    std::uint64_t iterations = 1u << 16;
+    volatile std::uint32_t sink = 0;
+    for (;;) {
+        const auto start = std::chrono::steady_clock::now();
+        sink = burn(iterations, sink + 1u);
+        const auto took = std::chrono::steady_clock::now() - start;
+        const double us = std::chrono::duration<double, std::micro>(took).count();
+        if (us >= 20'000.0 || iterations >= (1ull << 40)) {
+            burn_iterations_per_us = static_cast<std::uint64_t>(static_cast<double>(iterations) / us) + 1;
+            return;
+        }
+        iterations *= 2;
+    }
+}
+
+/// Runs an inner node, then burns a fixed number of iterations (the "plug-in" getting heavier).
+/// The output is the inner node's, so the audio does not change.
+class CostlyNode final : public engine::Node {
+public:
+    CostlyNode(std::shared_ptr<engine::Node> inner, std::uint64_t iterations)
+        : inner_(std::move(inner)), iterations_(iterations) {}
+    void prepare(double sample_rate, std::uint32_t max_block, std::uint32_t channels) override {
+        inner_->prepare(sample_rate, max_block, channels);
+    }
+    [[nodiscard]] std::uint32_t latency_samples() const noexcept override { return inner_->latency_samples(); }
+    void process(const engine::BlockContext& ctx, const float* const* in, float* const* out,
+                 std::uint32_t channels) noexcept override {
+        inner_->process(ctx, in, out, channels);
+        state_ = burn(iterations_, state_ + 1u);
+    }
+
+private:
+    std::shared_ptr<engine::Node> inner_;
+    std::uint64_t iterations_;
+    volatile std::uint32_t state_ = 1; // one thread at a time runs a node
+};
+
 /// The nodes of the measured graph. They are created once per run and shared by every plan, so
 /// that node state carries across edits as it does in the application.
 struct GraphNodes {
@@ -174,10 +241,17 @@ struct GraphNodes {
     std::shared_ptr<engine::Node> master = std::make_shared<render::Mixer>();
     std::shared_ptr<engine::Node> insert = std::make_shared<render::OnePole>(8, 0.6f); // the "plugin"
 
-    GraphNodes() {
+    explicit GraphNodes(unsigned node_cost_us) {
+        const std::uint64_t iterations = std::uint64_t{node_cost_us} * burn_iterations_per_us;
+        const auto costly = [&](std::shared_ptr<engine::Node> node) -> std::shared_ptr<engine::Node> {
+            if (iterations == 0) {
+                return node;
+            }
+            return std::make_shared<CostlyNode>(std::move(node), iterations);
+        };
         for (std::uint32_t t = 0; t < 16; ++t) {
-            sources.push_back(std::make_shared<render::NoiseSource>(1234u + t * 77u));
-            filters.push_back(std::make_shared<render::OnePole>(4, 0.3f + 0.01f * static_cast<float>(t)));
+            sources.push_back(costly(std::make_shared<render::NoiseSource>(1234u + t * 77u)));
+            filters.push_back(costly(std::make_shared<render::OnePole>(4, 0.3f + 0.01f * static_cast<float>(t))));
         }
         for (std::uint32_t b = 0; b < 4; ++b) {
             groups.push_back(std::make_shared<render::Gain>(0.125f));
@@ -220,6 +294,12 @@ struct RunResult {
     std::uint64_t serial_runs = 0;
     std::uint64_t late_wakeups = 0;
     std::uint32_t parallelism = 0;
+    std::uint64_t serial_by_cost = 0;
+    std::uint64_t parallel_blocks = 0;
+    std::uint64_t helpers_requested = 0;
+    std::uint64_t gate_switches = 0;
+    double cost_estimate_us = 0.0;
+    double max_cost_us = 0.0;
     audio::StreamCounters stream;
     audio::ManagerMetrics manager;
     unsigned edits_published = 0;
@@ -327,8 +407,9 @@ RunResult run_once(const Options& o, unsigned index) {
     config.xrun = &xruns;
     config.xrun_detector.ticks_per_second = win::qpc_frequency();
     config.clock_now = [](void*) noexcept { return win::qpc_now(); };
+    config.cost_clock = engine::CostClock{[](void*) noexcept { return win::qpc_now(); }, nullptr, win::qpc_frequency()};
     engine::Engine eng(config);
-    GraphNodes nodes;
+    GraphNodes nodes(o.node_cost_us);
     std::uint64_t version = 1;
     const std::uint32_t max_block = o.period * 4;
     {
@@ -386,7 +467,11 @@ RunResult run_once(const Options& o, unsigned index) {
 
     std::cout << "run " << (index + 1) << ": device \"" << r.device << "\", " << r.rate << " Hz, period " << r.period
               << " frames, " << workers << " helper threads" << (o.workers != 0 ? " (--workers)" : " (default)")
-              << ", plan parallelism " << r.parallelism << ", " << o.seconds << " s, " << o.edits << " edits\n";
+              << ", plan parallelism " << r.parallelism << ", " << o.seconds << " s, " << o.edits << " edits";
+    if (o.node_cost_us != 0) {
+        std::cout << ", node cost " << o.node_cost_us << " us x 32 nodes";
+    }
+    std::cout << "\n";
     // Let the stream settle before the first edit, and forget anything counted during start-up.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // A baseline, not XrunCounter::reset(): the audio thread is already reporting. The stream's
@@ -399,6 +484,10 @@ RunResult run_once(const Options& o, unsigned index) {
     const std::uint64_t notifies_baseline = stats.notifies();
     const std::uint64_t serial_baseline = stats.serial_runs();
     const std::uint64_t late_baseline = stats.late_wakeups();
+    const std::uint64_t serial_by_cost_baseline = eng.serial_by_cost_blocks();
+    const std::uint64_t parallel_blocks_baseline = eng.parallel_blocks();
+    const std::uint64_t requested_baseline = eng.helpers_requested();
+    const std::uint64_t switches_baseline = eng.gate_switches();
     audio::StreamCounters stream_baseline;
     std::uint32_t losses_baseline = 0;
     if (!o.simulate) {
@@ -431,6 +520,13 @@ RunResult run_once(const Options& o, unsigned index) {
     r.wakeup_calls = stats.notifies() - notifies_baseline;
     r.serial_runs = stats.serial_runs() - serial_baseline;
     r.late_wakeups = stats.late_wakeups() - late_baseline;
+    r.serial_by_cost = eng.serial_by_cost_blocks() - serial_by_cost_baseline;
+    r.parallel_blocks = eng.parallel_blocks() - parallel_blocks_baseline;
+    r.helpers_requested = eng.helpers_requested() - requested_baseline;
+    r.gate_switches = eng.gate_switches() - switches_baseline;
+    const double us_per_tick = 1e6 / static_cast<double>(eng.cost_ticks_per_second());
+    r.cost_estimate_us = static_cast<double>(eng.cost_estimate_ticks()) * us_per_tick;
+    r.max_cost_us = static_cast<double>(eng.max_block_cost_ticks()) * us_per_tick;
     if (o.simulate) {
         stop_sim.store(true, std::memory_order_release);
         sim.join();
@@ -476,6 +572,10 @@ int main(int argc, char** argv) {
               << topology.classes << " efficiency class(es); highest class " << topology.performance_logical
               << " logical on " << topology.performance_cores << " cores; default helpers "
               << win::default_worker_count() << "\n";
+    if (o.node_cost_us != 0) {
+        calibrate_burn();
+        std::cout << "node cost calibration: " << burn_iterations_per_us << " iterations per microsecond\n";
+    }
     unsigned passed = 0;
     for (unsigned i = 0; i < o.runs; ++i) {
         const RunResult r = run_once(o, i);
@@ -491,7 +591,11 @@ int main(int argc, char** argv) {
                   << r.stream.nonzero_output_blocks << " -> " << (r.passed ? "PASS" : "FAIL") << "\n"
                   << "  pool: runs " << r.pool_runs << ", helpers offered " << r.helpers_offered << ", helper joins "
                   << r.helper_joins << ", wake-up calls " << r.wakeup_calls << ", late wake-ups " << r.late_wakeups
-                  << ", serial runs (a helper still inside the previous run) " << r.serial_runs << "\n";
+                  << ", serial runs (a helper still inside the previous run) " << r.serial_runs << "\n"
+                  << "  gate: serial by cost " << r.serial_by_cost << ", parallel blocks " << r.parallel_blocks
+                  << ", helpers requested " << r.helpers_requested << ", mode switches " << r.gate_switches
+                  << ", cost estimate " << r.cost_estimate_us << " us, largest block cost " << r.max_cost_us
+                  << " us (since start-up)\n";
         if (r.passed) {
             ++passed;
         }

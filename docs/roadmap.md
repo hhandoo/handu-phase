@@ -35,7 +35,15 @@ a 10-minute comparison run with the new default helper count is still to do. The
 chance of a stall but does not remove it: a pre-empted helper holding a node still holds up the
 block, and a plan as wide as the helper count still wakes every helper. Each chosen helper that
 has parked costs the audio thread one wake-up call, so when the helpers' spin window is shorter
-than the callback period a block makes up to one call per chosen helper.
+than the callback period a block makes up to one call per chosen helper. A 10-minute device run
+with that fix still failed (2 late starts, 5 deadline misses; about nine in ten woken helpers
+arrived after the block was done, because the test graph's blocks cost well under 0.5 ms of
+their 10 ms). Parallel rendering is therefore now gated on measured block cost: a block below
+the larger of 25 % of its budget and 0.5 ms renders on the audio thread without waking any
+helper, and an expensive block asks for helpers in proportion to its cost (ADR 0007).
+`hp-timing-harness` prints the gate counters, and `--node-cost-us N` makes the test graph
+heavier so that the parallel path is exercised on the device. A 10-minute run with the gate is
+still to do.
 
 ### M2.5 status
 

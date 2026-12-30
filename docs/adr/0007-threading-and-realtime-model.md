@@ -32,8 +32,18 @@ graph ahead of time, without a redesign.
    timing. The compiler records how many nodes of a plan can run at once; a block wakes at most
    that many workers minus the audio thread, and a chain renders on the audio thread without
    waking any (M2.1 timing runs showed that waking every worker for every block causes missed
-   deadlines when a woken worker holding a node is pre-empted). Work stealing is considered only
-   if the ready queue proves to be a bottleneck.
+   deadlines when a woken worker holding a node is pre-empted). Parallel rendering is also gated
+   on measured cost: the engine measures each block's serial-equivalent cost (the sum of its node
+   times on whichever thread ran them; a serial block is timed as a whole, a parallel block per
+   node) and keeps a decaying-peak estimate that follows a sustained rise within two blocks and
+   falls by 1/64 per block. A block whose estimate is below the larger of 25 % of its real-time
+   budget and 0.5 ms renders on the audio thread without calling the pool; above it, the block
+   asks for ceil(cost / 0.5 ms) - 1 helpers, capped by the plan and the pool, and it returns to
+   serial only below 60 % of the threshold (hysteresis). A 10-minute device run showed why: on a
+   block costing well under 0.5 ms of 10 ms about nine in ten woken workers arrived after the
+   block was done, and the run still missed deadlines. The thresholds are engine options; a zero
+   threshold forces every block parallel, which tests and render-hash tests use. Work stealing
+   is considered only if the ready queue proves to be a bottleneck.
 5. **Readiness for ahead-of-time processing:** every node carries a live or ahead label (all live
    for now), each call receives its block size as an argument, events are found by their absolute
    sample position, and

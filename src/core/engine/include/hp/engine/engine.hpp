@@ -24,12 +24,19 @@
 // keeps its epoch read-side section open across callbacks while any helper is inside a job, so a
 // plan retired in the meantime is not freed under a helper; see process().
 //
+// Parallel rendering is gated on measured block cost (parallel_gate.hpp). The Engine owns the
+// gate: before every block it asks the gate how many helpers to request (none on a cheap block,
+// which then renders on the audio thread without calling the pool) and after the block it feeds
+// the gate the plan's measured serial-equivalent cost. The gate's estimate carries across plan
+// switches and follows a more expensive plan within two blocks.
+//
 // Switching plans does not carry per-plan state across: latency-compensation delay lines start
 // silent in the new plan. Node state lives in the nodes, which the plans share.
 
 #pragma once
 
 #include "hp/engine/node.hpp"
+#include "hp/engine/parallel_gate.hpp"
 #include "hp/engine/render_plan.hpp"
 #include "hp/engine/worker_pool.hpp"
 #include "hp/engine/xrun.hpp"
@@ -61,6 +68,13 @@ struct EngineConfig {
     void* clock_context = nullptr;
     /// Retired plans that can be pending before retire() has to grow its list.
     std::size_t retire_reserve = 16;
+    /// Cost gate for parallel rendering (parallel_gate.hpp). ParallelGateOptions::always_parallel()
+    /// makes every block with a usable plan and pool parallel (tests, render-hash tests).
+    ParallelGateOptions parallel_gate{};
+    /// Clock that measures block costs for the gate; read on the audio thread and on pool helpers.
+    /// Separate from clock_now so that a scripted deadline clock sees only its own reads. An
+    /// invalid clock (the default) selects steady_cost_clock().
+    CostClock cost_clock{};
 };
 
 /// Per-callback information from the device back end.
@@ -78,7 +92,8 @@ struct CallbackInfo {
 
 class Engine {
 public:
-    /// Not real-time. Throws std::invalid_argument for an invalid xrun detector configuration.
+    /// Not real-time. Throws std::invalid_argument for an invalid xrun detector or gate
+    /// configuration.
     explicit Engine(const EngineConfig& config = {});
     /// Not real-time. The caller guarantees that process() is no longer running. Waits (yielding)
     /// until no pool helper is inside a job, then releases the plans.
@@ -126,6 +141,37 @@ public:
         return held_sections_.load(std::memory_order_relaxed);
     }
 
+    /// Cost-gate statistics. A block is one plan execution (a callback longer than the plan's
+    /// maximum block is several). Only blocks for which parallel rendering was possible (a pool
+    /// with helpers and a plan whose parallelism is 2 or more) are counted.
+    /// Blocks the gate rendered on the audio thread alone because they were cheap.
+    [[nodiscard]] std::uint64_t serial_by_cost_blocks() const noexcept {
+        return serial_by_cost_.load(std::memory_order_relaxed);
+    }
+    /// Blocks handed to the pool with at least one helper requested.
+    [[nodiscard]] std::uint64_t parallel_blocks() const noexcept {
+        return parallel_blocks_.load(std::memory_order_relaxed);
+    }
+    /// Sum, over parallel blocks, of the helpers requested.
+    [[nodiscard]] std::uint64_t helpers_requested() const noexcept {
+        return helpers_requested_.load(std::memory_order_relaxed);
+    }
+    /// Times the gate changed between serial and parallel mode.
+    [[nodiscard]] std::uint64_t gate_switches() const noexcept {
+        return gate_switches_.load(std::memory_order_relaxed);
+    }
+    /// Current cost estimate, and the largest single block cost measured so far, in cost-clock
+    /// ticks (cost_ticks_per_second() per second).
+    [[nodiscard]] std::uint64_t cost_estimate_ticks() const noexcept {
+        return cost_estimate_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t max_block_cost_ticks() const noexcept {
+        return max_cost_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t cost_ticks_per_second() const noexcept { return cost_clock_.ticks_per_second; }
+    /// True when the gate is configured to force parallel rendering.
+    [[nodiscard]] bool gate_forced() const noexcept { return gate_.forced(); }
+
 private:
     void render(const BlockContext& ctx, float* const* out, std::uint32_t out_channels) noexcept;
 
@@ -144,6 +190,14 @@ private:
     std::atomic<std::uint32_t> plan_latency_{0};
     std::atomic<std::uint64_t> held_sections_{0};
     bool in_section_ = false; // audio thread only: the epoch read-side section is open
+    CostClock cost_clock_;
+    ParallelGate gate_; // audio thread only
+    std::atomic<std::uint64_t> serial_by_cost_{0};
+    std::atomic<std::uint64_t> parallel_blocks_{0};
+    std::atomic<std::uint64_t> helpers_requested_{0};
+    std::atomic<std::uint64_t> gate_switches_{0};
+    std::atomic<std::uint64_t> cost_estimate_{0};
+    std::atomic<std::uint64_t> max_cost_{0};
 
     [[nodiscard]] bool helpers_idle() const noexcept { return pool_ == nullptr || pool_->helpers_idle(); }
 };

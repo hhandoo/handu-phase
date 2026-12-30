@@ -1251,6 +1251,7 @@ TEST_CASE("the audio thread completes blocks while a helper is stalled inside a 
     {
         EngineConfig config;
         config.pool = &pool;
+        config.parallel_gate = ParallelGateOptions::always_parallel(); // helpers must join
         Engine engine(config);
         engine.publish(sum_plan(1.0f, 2.0f, 1, &destroyed_a));
         std::vector<float> a(64);
@@ -1331,6 +1332,7 @@ TEST_CASE("the render path neither allocates nor frees on real-time threads", "[
     XrunCounter xruns;
     EngineConfig config;
     config.pool = &pool;
+    config.parallel_gate = ParallelGateOptions::always_parallel(); // helpers run nodes too
     config.xrun = &xruns;
     Engine engine(config);
     CompileResult r = compile_plan(tn::make_mix_graph(128));

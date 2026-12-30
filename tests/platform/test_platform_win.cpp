@@ -186,6 +186,7 @@ TEST_CASE("rendering with WinWorkerPool matches serial rendering bit for bit", "
     auto render = [](IWorkerPool* pool) {
         EngineConfig config;
         config.pool = pool;
+        config.parallel_gate = ParallelGateOptions::always_parallel(); // hash the parallel path
         Engine engine(config);
         CompileResult r = compile_plan(hp::test::make_mix_graph(256));
         REQUIRE(r);

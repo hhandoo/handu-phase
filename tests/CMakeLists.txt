@@ -32,6 +32,7 @@ add_executable(hp_core_tests
     core/test_meter.cpp
     core/test_peaks.cpp
     core/test_offline_render.cpp
+    core/test_parallel_gate.cpp
     core/test_plugin_api.cpp
     core/test_project_autosave.cpp
     core/test_project_bundle.cpp

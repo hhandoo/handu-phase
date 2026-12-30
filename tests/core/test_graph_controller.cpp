@@ -236,6 +236,7 @@ TEST_CASE("a restart takes the node out of the live plan and back without stoppi
     engine::PortableWorkerPool pool(2);
     engine::EngineConfig config;
     config.pool = &pool;
+    config.parallel_gate = engine::ParallelGateOptions::always_parallel();
     engine::Engine eng(config);
     GraphController graph(eng, test_format());
     auto node = std::make_shared<PreparedNode>();

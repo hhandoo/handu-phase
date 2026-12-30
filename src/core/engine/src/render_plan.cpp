@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace hp::engine {
@@ -138,12 +139,20 @@ void RenderPlan::run_node(std::uint32_t slot_index) noexcept {
 }
 
 void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
+    execute(ctx, pool, std::numeric_limits<unsigned>::max(), CostClock{});
+}
+
+void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool, unsigned max_helpers,
+                         const CostClock& clock) noexcept {
     const rtcheck::ScopedRealtime realtime;
+    last_cost_ = 0;
     ctx_ = ctx;
     ctx_.frames = std::min(ctx.frames, max_block_);
     if (ctx_.frames == 0) {
         return;
     }
+    clock_ = clock.now != nullptr ? clock : CostClock{};
+    const bool measure = clock_.now != nullptr;
 
     const rt::FpState saved = rt::fp_state_get();
     job_fp_ = options_.flush_denormals ? rt::fp_with_flush(saved) : saved;
@@ -151,8 +160,10 @@ void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
 
     parallel_ = false;
     const unsigned workers = pool != nullptr ? pool->worker_count() : 0;
-    if (workers == 0 || parallelism_ < 2) {
-        // A chain (or a single node) has nothing to share: no helper is woken for it.
+    const unsigned helpers = parallelism_ < 2 ? 0u : std::min({parallelism_ - 1, workers, max_helpers});
+    const std::uint64_t start = measure ? clock_.now(clock_.context) : 0;
+    if (helpers == 0) {
+        // A chain (or a single node), a cheap block or no pool: no helper is woken.
         for (const std::uint32_t slot_index : topo_) {
             run_node(slot_index);
         }
@@ -161,7 +172,17 @@ void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
         // work(0) runs the nodes serially when begin_parallel() did not run. The caller is one of
         // the parallelism_ threads that can find work, so at most parallelism_ - 1 helpers are
         // asked for.
-        pool->run(*this, std::min<unsigned>(parallelism_ - 1, workers));
+        pool->run(*this, helpers);
+    }
+    if (measure) {
+        if (parallel_) {
+            // Every node added its time before it decremented remaining_, and work(0) returned
+            // only after reading remaining_ == 0 with acquire, so every addition is visible.
+            last_cost_ = cost_.load(std::memory_order_relaxed);
+        } else {
+            const std::uint64_t end = clock_.now(clock_.context);
+            last_cost_ = end > start ? end - start : 0;
+        }
     }
     rt::fp_state_set(saved);
 }
@@ -175,6 +196,7 @@ bool RenderPlan::begin_parallel() noexcept {
         pending_[i].store(slots_[i].input_count, std::memory_order_relaxed);
     }
     remaining_.store(count, std::memory_order_relaxed);
+    cost_.store(0, std::memory_order_relaxed);
     for (const std::uint32_t root : roots_) {
         // The queue holds at least node_count() entries, every node is queued at most once per
         // block and every entry of the previous block has been popped, so this cannot fail.
@@ -246,7 +268,14 @@ void RenderPlan::work(unsigned worker_index) noexcept {
             rt::fp_state_set(job_fp_);
             adopted = true;
         }
-        run_node(slot_index);
+        if (clock_.now != nullptr) {
+            const std::uint64_t begin = clock_.now(clock_.context);
+            run_node(slot_index);
+            const std::uint64_t end = clock_.now(clock_.context);
+            cost_.fetch_add(end > begin ? end - begin : 0, std::memory_order_relaxed);
+        } else {
+            run_node(slot_index);
+        }
         release_dependents(slot_index, local_head);
         remaining_.fetch_sub(1, std::memory_order_acq_rel);
     }
