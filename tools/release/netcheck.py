@@ -34,11 +34,13 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from ctypes import wintypes
 from pathlib import Path
 
 NAME = "netcheck"
+OUTPUT_TAIL_LINES = 40  # lines of the program's output shown when it exits unexpectedly
 
 AF_INET = 2
 AF_INET6 = 23
@@ -143,8 +145,10 @@ class Sampler:
 def run(command: list[str], seconds: float, interval_ms: int, cwd: Path | None) -> dict:
     sampler = Sampler()
     started = time.monotonic()
+    # The program's output goes to a temporary file, so that an unexpected exit can be explained.
+    output = tempfile.TemporaryFile()
     proc = subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=output, stderr=subprocess.STDOUT)
     tree = {proc.pid}
     findings: dict[tuple, dict] = {}
     samples = 0
@@ -175,9 +179,12 @@ def run(command: list[str], seconds: float, interval_ms: int, cwd: Path | None) 
             proc.wait()
             break
         time.sleep(interval_ms / 1000.0)
+    output.seek(0)
+    text = output.read().decode("utf-8", errors="replace")
+    output.close()
     return {"samples": samples, "findings": sorted(findings.values(), key=lambda r: (r["pid"], r["proto"], r["local"])),
             "processes": len(tree), "exit_code": proc.returncode, "stopped": stopped,
-            "elapsed": time.monotonic() - started}
+            "elapsed": time.monotonic() - started, "output": text}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -218,6 +225,11 @@ def main(argv: list[str] | None = None) -> int:
         failed = bool(result["findings"])
     if args.expect_exit is not None and (result["stopped"] or result["exit_code"] != args.expect_exit):
         print(f"{NAME}: expected exit code {args.expect_exit}")
+        lines = [line for line in result["output"].splitlines() if line.strip()]
+        if lines:
+            print(f"{NAME}: last lines of the program's output:")
+            for line in lines[-OUTPUT_TAIL_LINES:]:
+                print(f"{NAME}: | {line}")
         failed = True
     if args.min_processes is not None and result["processes"] < args.min_processes:
         print(f"{NAME}: expected at least {args.min_processes} process(es)")

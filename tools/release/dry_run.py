@@ -94,6 +94,11 @@ class Report:
         detail = f"exit code {result.returncode}" + (f"; {last[-1].strip()}" if last else "")
         ok = result.returncode == expect
         self.add(step, "PASS" if ok else "FAIL", detail + f" (log: logs/{log})", time.monotonic() - start)
+        if not ok:
+            # The logs folder is not uploaded by CI, so a failure must be diagnosable from stdout.
+            print(f"dry_run: last lines of logs/{log}:", flush=True)
+            for line in last[-FAILED_LOG_LINES:]:
+                print(f"dry_run:   {line}", flush=True)
         return ok
 
 
@@ -107,6 +112,9 @@ def _prepare(out: Path) -> None:
 
 
 KEEP = (MARKER, "logs", "dry-run-report.txt", "dry-run-report.json")
+
+# How many non-empty lines of a failing step's output the dry run prints.
+FAILED_LOG_LINES = 40
 
 # Qt modules licensed only under the GPL or commercially, tried in order as the negative control
 # of the Qt licence policy (the first whose licence data is installed).
