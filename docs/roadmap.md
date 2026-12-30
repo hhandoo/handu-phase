@@ -26,7 +26,10 @@ the device manager's recovery paths are tested against a scripted back end. Not 
 timing goal for live graph edits needs the reference machine. `hp-timing-harness` is written
 for it but **has not yet been run there**, and results from any other machine (including its
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
-still open.
+still open. The helper wake-up fix (a block wakes only the helpers its plan can use, chains
+render without the pool, and the default helper count leaves out efficiency cores and
+second hardware threads) came from the M2.1 timing run, which traced missed deadlines to
+pre-empted helpers when every helper was woken for every block.
 
 ### M2.5 status
 

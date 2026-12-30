@@ -150,14 +150,18 @@ void RenderPlan::execute(const BlockContext& ctx, IWorkerPool* pool) noexcept {
     rt::fp_state_set(job_fp_);
 
     parallel_ = false;
-    if (pool == nullptr || pool->worker_count() == 0 || slots_.size() < 2) {
+    const unsigned workers = pool != nullptr ? pool->worker_count() : 0;
+    if (workers == 0 || parallelism_ < 2) {
+        // A chain (or a single node) has nothing to share: no helper is woken for it.
         for (const std::uint32_t slot_index : topo_) {
             run_node(slot_index);
         }
     } else {
         // The pool calls begin_parallel() only if helpers may join this block, and then work(0);
-        // work(0) runs the nodes serially when begin_parallel() did not run.
-        pool->run(*this);
+        // work(0) runs the nodes serially when begin_parallel() did not run. The caller is one of
+        // the parallelism_ threads that can find work, so at most parallelism_ - 1 helpers are
+        // asked for.
+        pool->run(*this, std::min<unsigned>(parallelism_ - 1, workers));
     }
     rt::fp_state_set(saved);
 }

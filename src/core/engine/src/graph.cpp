@@ -6,7 +6,9 @@
 #include "hp/rt/cpu.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <new>
@@ -45,6 +47,92 @@ bool checked_multiply(std::size_t a, std::size_t b, std::size_t& out) noexcept {
     }
     out = a * b;
     return true;
+}
+
+/// Widest level of the graph when nodes are levelled by their longest path from a source (as
+/// soon as possible) or to a sink (as late as possible). Every level is an antichain, so this is
+/// a lower bound of the maximum antichain; it is exact for chains, fan-outs, fan-ins, diamonds and
+/// other layered graphs, and it is 1 exactly when the graph is a chain. O(nodes + edges).
+std::uint32_t widest_level(const std::vector<std::uint32_t>& topo, const std::vector<std::uint32_t>& dependent_begin,
+                           const std::vector<std::uint32_t>& dependent_target) {
+    const auto n = static_cast<std::uint32_t>(topo.size());
+    std::vector<std::uint32_t> level(n, 0);
+    std::vector<std::uint32_t> width(n, 0);
+    std::uint32_t widest = 0;
+    for (const std::uint32_t v : topo) { // longest path from a source
+        for (std::uint32_t d = dependent_begin[v]; d < dependent_begin[std::size_t{v} + 1]; ++d) {
+            level[dependent_target[d]] = std::max(level[dependent_target[d]], level[v] + 1);
+        }
+        widest = std::max(widest, ++width[level[v]]);
+    }
+    std::fill(width.begin(), width.end(), 0);
+    for (auto it = topo.rbegin(); it != topo.rend(); ++it) { // longest path to a sink
+        const std::uint32_t v = *it;
+        std::uint32_t depth = 0;
+        for (std::uint32_t d = dependent_begin[v]; d < dependent_begin[std::size_t{v} + 1]; ++d) {
+            depth = std::max(depth, level[dependent_target[d]] + 1);
+        }
+        level[v] = depth; // level[] of the dependents already holds their distance to a sink
+        widest = std::max(widest, ++width[depth]);
+    }
+    return widest;
+}
+
+/// Exact maximum antichain (Dilworth: nodes minus a maximum matching in the bipartite graph of
+/// the transitive closure, which is the size of a minimum chain cover). Bit sets keep it at
+/// O(nodes^3 / 64) time and O(nodes^2 / 8) bytes, which is why it is used for small graphs only.
+std::uint32_t max_antichain(const std::vector<std::uint32_t>& topo, const std::vector<std::uint32_t>& dependent_begin,
+                            const std::vector<std::uint32_t>& dependent_target) {
+    const auto n = static_cast<std::uint32_t>(topo.size());
+    const std::size_t words = (std::size_t{n} + 63) / 64;
+    std::vector<std::uint64_t> reach(words * n, 0); // reach[v]: nodes reachable from v (not v)
+    for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
+        const std::uint32_t v = *it;
+        std::uint64_t* row = &reach[words * v];
+        for (std::uint32_t d = dependent_begin[v]; d < dependent_begin[std::size_t{v} + 1]; ++d) {
+            const std::uint32_t t = dependent_target[d];
+            const std::uint64_t* from = &reach[words * t];
+            for (std::size_t w = 0; w < words; ++w) {
+                row[w] |= from[w];
+            }
+            row[t / 64] |= std::uint64_t{1} << (t % 64);
+        }
+    }
+    // Kuhn's augmenting paths: left copy u -> right copy v for every v reachable from u.
+    std::vector<std::uint32_t> match(n, kNone); // right v -> left u
+    std::vector<std::uint64_t> visited(words, 0);
+    struct Augment {
+        const std::vector<std::uint64_t>& reach;
+        std::vector<std::uint32_t>& match;
+        std::vector<std::uint64_t>& visited;
+        std::size_t words;
+        bool operator()(std::uint32_t u) { // recursion depth is at most the node count
+            const std::uint64_t* row = &reach[words * u];
+            for (std::size_t w = 0; w < words; ++w) {
+                for (std::uint64_t bits = row[w] & ~visited[w]; bits != 0; bits &= bits - 1) {
+                    const auto v = static_cast<std::uint32_t>(w * 64 + static_cast<unsigned>(std::countr_zero(bits)));
+                    const std::uint64_t mask = std::uint64_t{1} << (v % 64);
+                    if ((visited[w] & mask) != 0) {
+                        continue; // visited by a deeper call since `bits` was read
+                    }
+                    visited[w] |= mask;
+                    if (match[v] == kNone || (*this)(match[v])) {
+                        match[v] = u;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    } augment{reach, match, visited, words};
+    std::uint32_t matched = 0;
+    for (std::uint32_t u = 0; u < n; ++u) {
+        std::fill(visited.begin(), visited.end(), 0);
+        if (augment(u)) {
+            ++matched;
+        }
+    }
+    return n - matched;
 }
 
 } // namespace
@@ -334,6 +422,8 @@ CompileResult PlanBuilder::build(const GraphDesc& graph, const PlanOptions& opti
             slot.out[c] = base + stride * (std::size_t{graph.channels} + c);
         }
     }
+    plan->parallelism_ = n <= kExactParallelismNodes ? max_antichain(topo, dependent_begin, dependent_target)
+                                                      : widest_level(topo, dependent_begin, dependent_target);
     plan->topo_ = std::move(topo);
     plan->topo_ids_.reserve(n);
     for (const std::uint32_t v : plan->topo_) {

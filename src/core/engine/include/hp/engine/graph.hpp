@@ -20,6 +20,9 @@ namespace hp::engine {
 inline constexpr std::uint32_t kMaxBlockLimit = 1u << 16;
 /// Largest node count a plan accepts.
 inline constexpr std::uint32_t kMaxNodes = 1u << 20;
+/// Largest node count for which compile_plan() computes RenderPlan::parallelism() exactly; larger
+/// graphs get a lower bound (see RenderPlan::parallelism()).
+inline constexpr std::uint32_t kExactParallelismNodes = 1024;
 
 /// Mutable description of a processing graph, edited off the real-time thread.
 struct GraphDesc {
@@ -69,9 +72,10 @@ struct CompileResult {
 
 /// Not real-time. Validates the description, orders the nodes topologically (ties broken by
 /// smallest NodeId), fixes the summation order of every node's inputs (ascending source NodeId),
-/// computes latency compensation from Node::latency_samples() and preallocates every buffer,
-/// queue and delay line the plan needs. Does not call Node::prepare(). Throws std::bad_alloc if
-/// memory runs out; every other problem is reported in the result.
+/// computes latency compensation from Node::latency_samples() and the plan's parallelism, and
+/// preallocates every buffer, queue and delay line the plan needs. Does not call
+/// Node::prepare(). Throws std::bad_alloc if memory runs out; every other problem is reported in
+/// the result.
 [[nodiscard]] CompileResult compile_plan(const GraphDesc& graph, const PlanOptions& options = {});
 
 } // namespace hp::engine

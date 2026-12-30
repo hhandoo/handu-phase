@@ -278,6 +278,204 @@ TEST_CASE("a plan sums its inputs and runs serially or in parallel with equal re
     }
 }
 
+// ---- plan parallelism ---------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<Node> unit_gain() {
+    return std::make_shared<tn::Gain>(1.0f);
+}
+
+std::uint32_t parallelism_of(const GraphDesc& g) {
+    const CompileResult r = compile_plan(g);
+    REQUIRE(r);
+    return r.plan->parallelism();
+}
+
+/// 1 -> 2 -> ... -> length.
+GraphDesc chain_graph(NodeId length) {
+    GraphDesc g;
+    g.max_block = 16;
+    g.output = length;
+    g.add_node(1, std::make_shared<tn::ConstantSource>(1.0f), "source");
+    for (NodeId id = 2; id <= length; ++id) {
+        g.add_node(id, unit_gain(), "gain");
+        g.connect(id - 1, id);
+    }
+    return g;
+}
+
+/// source 1 -> `width` gains (ids 100...) -> mixer 2.
+GraphDesc fan_graph(NodeId width) {
+    GraphDesc g;
+    g.max_block = 16;
+    g.output = 2;
+    g.add_node(1, std::make_shared<tn::ConstantSource>(1.0f), "source");
+    g.add_node(2, mixer(), "mix");
+    for (NodeId k = 0; k < width; ++k) {
+        g.add_node(100 + k, unit_gain(), "branch");
+        g.connect(1, 100 + k);
+        g.connect(100 + k, 2);
+    }
+    return g;
+}
+
+/// Adds a chain base -> base+1 -> base+2 -> base+3, a node base+4 fed by base+2, and a node base+5
+/// with no edges: its largest antichain {base+3, base+4, base+5} has 3 nodes, but levelled from
+/// the sources its widest level has 2. With `reversed`, every edge is turned round (then the
+/// levelling towards the sinks is the one that falls short).
+void add_skewed(GraphDesc& g, NodeId base, bool reversed) {
+    const auto edge = [&](NodeId from, NodeId to) {
+        if (reversed) {
+            g.connect(to, from);
+        } else {
+            g.connect(from, to);
+        }
+    };
+    for (NodeId k = 0; k < 6; ++k) {
+        g.add_node(base + k, k == 0 ? std::make_shared<tn::ConstantSource>(1.0f) : mixer(), "skewed");
+    }
+    edge(base, base + 1);
+    edge(base + 1, base + 2);
+    edge(base + 2, base + 3);
+    edge(base + 2, base + 4);
+}
+
+} // namespace
+
+TEST_CASE("compile_plan computes how many nodes can run at once", "[engine][compile][parallelism]") {
+    CHECK(parallelism_of(chain_graph(1)) == 1);
+    CHECK(parallelism_of(chain_graph(2)) == 1);
+    CHECK(parallelism_of(chain_graph(12)) == 1);
+
+    // Diamond: 1 -> {2, 3} -> 4.
+    GraphDesc diamond;
+    diamond.output = 4;
+    diamond.add_node(1, std::make_shared<tn::ConstantSource>(1.0f), "top");
+    diamond.add_node(2, unit_gain(), "left");
+    diamond.add_node(3, unit_gain(), "right");
+    diamond.add_node(4, mixer(), "bottom");
+    diamond.connect(1, 2);
+    diamond.connect(1, 3);
+    diamond.connect(2, 4);
+    diamond.connect(3, 4);
+    CHECK(parallelism_of(diamond) == 2);
+
+    for (const NodeId width : {2u, 3u, 8u, 64u}) {
+        INFO("fan-out width " << width);
+        CHECK(parallelism_of(fan_graph(width)) == width);
+    }
+
+    // Unconnected sources summed by a mixer, and a fan-out without a fan-in.
+    GraphDesc sum;
+    sum.output = 9;
+    sum.add_node(9, mixer(), "sum");
+    for (NodeId id = 1; id <= 5; ++id) {
+        sum.add_node(id, std::make_shared<tn::ConstantSource>(1.0f), "source");
+        sum.connect(id, 9);
+    }
+    CHECK(parallelism_of(sum) == 5);
+    GraphDesc spray;
+    spray.output = 1;
+    spray.add_node(1, std::make_shared<tn::ConstantSource>(1.0f), "source");
+    for (NodeId id = 2; id <= 7; ++id) {
+        spray.add_node(id, unit_gain(), "leaf");
+        spray.connect(1, id);
+    }
+    CHECK(parallelism_of(spray) == 6);
+
+    // 16 parallel tracks.
+    CHECK(parallelism_of(tn::make_mix_graph(64)) == 16);
+
+    // Exact where both levellings fall short: each levelling finds a widest level of 5 here.
+    GraphDesc skewed;
+    skewed.max_block = 16;
+    skewed.output = 10;
+    add_skewed(skewed, 10, false);
+    add_skewed(skewed, 20, true);
+    CHECK(parallelism_of(skewed) == 6);
+}
+
+TEST_CASE("compile_plan bounds the parallelism of large graphs by their widest level",
+          "[engine][compile][parallelism]") {
+    CHECK(parallelism_of(chain_graph(kExactParallelismNodes + 50)) == 1);
+    CHECK(parallelism_of(fan_graph(kExactParallelismNodes + 100)) == kExactParallelismNodes + 100);
+    // Beyond the exact limit the result is the widest level, a lower bound: here a long chain
+    // and the two skewed gadgets have a largest antichain of 1 + 3 + 3 = 7, but every level of
+    // either levelling holds at most 6 nodes.
+    GraphDesc g = chain_graph(kExactParallelismNodes);
+    add_skewed(g, 5000, false);
+    add_skewed(g, 6000, true);
+    CHECK(parallelism_of(g) == 6);
+}
+
+namespace {
+
+/// A pool that records what the plan asks of it and runs every job on the caller alone (which
+/// the pool contract allows: begin_parallel() is not called, so work(0) renders serially).
+class RecordingPool final : public IWorkerPool {
+public:
+    explicit RecordingPool(unsigned workers) : workers_(workers) {}
+    [[nodiscard]] unsigned worker_count() const noexcept override { return workers_; }
+    using IWorkerPool::run;
+    void run(IWorkerJob& job, unsigned max_helpers) noexcept override {
+        ++runs_;
+        largest_ = std::max(largest_, max_helpers);
+        job.work(0);
+    }
+    [[nodiscard]] bool helpers_idle() const noexcept override { return true; }
+    [[nodiscard]] unsigned runs() const noexcept { return runs_; }
+    [[nodiscard]] unsigned largest() const noexcept { return largest_; }
+
+private:
+    unsigned workers_;
+    unsigned runs_ = 0;
+    unsigned largest_ = 0;
+};
+
+} // namespace
+
+TEST_CASE("a chain plan never calls the pool and wider plans ask for parallelism - 1 helpers",
+          "[engine][render][pool]") {
+    const std::vector<std::uint32_t> blocks(40, 16);
+    {
+        CompileResult r = compile_plan(chain_graph(6));
+        REQUIRE(r);
+        const std::vector<float> serial = render(*r.plan, nullptr, blocks);
+        RecordingPool recording(7);
+        CHECK(render(*r.plan, &recording, blocks) == serial);
+        CHECK(recording.runs() == 0);
+        PortableWorkerPool pool(3);
+        CHECK(render(*r.plan, &pool, blocks) == serial);
+        CHECK(pool.runs() == 0);
+        CHECK(pool.helper_joins() == 0);
+        CHECK(pool.notifies() == 0);
+    }
+    const auto largest_request = [&](const GraphDesc& g, unsigned workers) {
+        CompileResult r = compile_plan(g);
+        REQUIRE(r);
+        RecordingPool recording(workers);
+        (void)render(*r.plan, &recording, blocks);
+        CHECK(recording.runs() == blocks.size());
+        return recording.largest();
+    };
+    CHECK(largest_request(fan_graph(2), 7) == 1);
+    CHECK(largest_request(fan_graph(5), 7) == 4);
+    CHECK(largest_request(tn::make_mix_graph(16), 7) == 7);  // 15 useful, capped by the pool
+    CHECK(largest_request(tn::make_mix_graph(16), 31) == 15); // 16 tracks: caller + 15 helpers
+    {
+        // A real pool larger than the plan needs: only helper 1 ever joins a two-wide plan.
+        CompileResult r = compile_plan(fan_graph(2));
+        REQUIRE(r);
+        const std::vector<float> serial = render(*r.plan, nullptr, blocks);
+        PortableWorkerPool pool(4);
+        CHECK(render(*r.plan, &pool, blocks) == serial);
+        CHECK(pool.runs() == blocks.size());
+        CHECK(pool.helper_joins() <= blocks.size());
+        CHECK(pool.helpers_offered() == blocks.size() - pool.serial_runs());
+    }
+}
+
 // ---- latency compensation -----------------------------------------------------------------------
 
 TEST_CASE("latency compensation aligns parallel paths", "[engine][latency]") {
@@ -535,10 +733,10 @@ class JoinLog final : public IWorkerJob {
 public:
     static constexpr unsigned kMaxHelpers = 8;
 
-    static void on_join(unsigned index, std::uint32_t run, void* user) noexcept {
+    static void on_join(unsigned index, std::uint64_t run, void* user) noexcept {
         auto* self = static_cast<JoinLog*>(user);
         // Only helper `index` writes its own entries.
-        std::uint32_t& last = self->last_run_[index];
+        std::uint64_t& last = self->last_run_[index];
         if (run <= last) {
             self->repeated_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -557,7 +755,7 @@ public:
     [[nodiscard]] std::uint64_t entries() const noexcept { return entries_.load(); }
 
 private:
-    std::array<std::uint32_t, kMaxHelpers + 1> last_run_{};
+    std::array<std::uint64_t, kMaxHelpers + 1> last_run_{};
     std::atomic<std::uint64_t> repeated_{0};
     std::atomic<std::uint64_t> joins_{0};
     std::atomic<std::uint64_t> entries_{0};
@@ -600,10 +798,11 @@ TEST_CASE("PortableWorkerPool wakes parked helpers and skips the wake-up for spi
     };
     {
         // No spin window: helpers park as soon as they are idle, and a run that finds them parked
-        // pays for at most one notify_all(). It can pay for none: a "parked" helper may still be in
-        // the standard library's short spin inside std::atomic::wait, see the new generation and
-        // unpark before run() reads the parked count; then no wake-up is needed. Either way every
-        // helper must join every run (the rendezvous job only completes once all have arrived).
+        // pays for at most one wake-up call per helper. It can pay for fewer: a "parked" helper may
+        // still be in the standard library's short spin inside std::atomic::wait, see its new word
+        // and unpark before run() reads its parked flag; then no wake-up is needed. Either way
+        // every helper must join every run (the rendezvous job only completes once all have
+        // arrived).
         constexpr unsigned kRuns = 5;
         RendezvousJob job(3);
         PortableWorkerPool pool(2, {}, 0);
@@ -614,7 +813,7 @@ TEST_CASE("PortableWorkerPool wakes parked helpers and skips the wake-up for spi
             job.reset();
             const std::uint64_t before = pool.notifies();
             pool.run(job);
-            CHECK(pool.notifies() - before <= 1);
+            CHECK(pool.notifies() - before <= 2);
             REQUIRE(wait_until_idle(pool));
         }
         for (unsigned index = 0; index < 3; ++index) {
@@ -625,7 +824,7 @@ TEST_CASE("PortableWorkerPool wakes parked helpers and skips the wake-up for spi
     }
     {
         // A spin window far longer than the test: helpers never park, so the audio thread never
-        // calls notify_all(), yet every run is still picked up.
+        // makes a wake-up call, yet every run is still picked up.
         JoinLog log;
         PortableWorkerPool pool(2, WorkerHooks{nullptr, nullptr, &log, &JoinLog::on_join}, 1u << 30);
         for (unsigned i = 0; i < 2000; ++i) {
@@ -635,6 +834,200 @@ TEST_CASE("PortableWorkerPool wakes parked helpers and skips the wake-up for spi
         CHECK(pool.notifies() == 0);
         CHECK(pool.parked() == 0);
         CHECK(log.repeated() == 0);
+    }
+}
+
+namespace {
+
+/// Records, per run id, how many helpers the run allowed (written by the test before the run can
+/// open) and checks every join against it in the on_join hook.
+class BoundedJoinLog final : public IWorkerJob {
+public:
+    static constexpr unsigned kMaxRuns = 8192;
+    static constexpr unsigned kMaxHelpers = 8;
+
+    static void on_join(unsigned index, std::uint64_t run, void* user) noexcept {
+        auto* self = static_cast<BoundedJoinLog*>(user);
+        if (run >= kMaxRuns) {
+            self->violations_.fetch_add(1);
+            return;
+        }
+        if (index > self->allowed_[run].load()) {
+            self->violations_.fetch_add(1);
+        }
+        if (self->joined_[run].fetch_add(1) + 1 > self->allowed_[run].load()) {
+            self->violations_.fetch_add(1);
+        }
+        self->per_helper_[index].fetch_add(1);
+    }
+    void work(unsigned) noexcept override {}
+
+    void allow(std::uint64_t run, unsigned helpers) noexcept { allowed_[run].store(helpers); }
+    [[nodiscard]] std::uint64_t violations() const noexcept { return violations_.load(); }
+    [[nodiscard]] std::uint64_t joins_of(unsigned index) const noexcept { return per_helper_[index].load(); }
+
+private:
+    std::array<std::atomic<unsigned>, kMaxRuns> allowed_{};
+    std::array<std::atomic<unsigned>, kMaxRuns> joined_{};
+    std::array<std::atomic<std::uint64_t>, kMaxHelpers + 1> per_helper_{};
+    std::atomic<std::uint64_t> violations_{0};
+};
+
+bool wait_parked(const PortableWorkerPool& pool, unsigned count) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pool.parked() != count && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return pool.parked() == count;
+}
+
+} // namespace
+
+TEST_CASE("PortableWorkerPool lets at most max_helpers helpers into a run", "[engine][pool][threads]") {
+    constexpr unsigned kHelpers = 4;
+    SECTION("every chosen helper joins, no other helper does") {
+        for (const unsigned spin : {0u, 1u << 20}) {
+            for (const unsigned k : {0u, 1u, 2u, 4u, 9u}) {
+                INFO("spin " << spin << ", max_helpers " << k);
+                const unsigned chosen = std::min(k, kHelpers);
+                RendezvousJob job(chosen + 1);
+                PortableWorkerPool pool(kHelpers, {}, spin);
+                constexpr unsigned kRuns = 20;
+                for (unsigned i = 0; i < kRuns; ++i) {
+                    REQUIRE(wait_until_idle(pool));
+                    job.reset();
+                    pool.run(job, k);
+                }
+                REQUIRE(wait_until_idle(pool));
+                CHECK(job.seen(0) == kRuns);
+                for (unsigned index = 1; index <= kHelpers; ++index) {
+                    CHECK(job.seen(index) == (index <= chosen ? kRuns : 0));
+                }
+                CHECK(pool.helper_joins() == std::uint64_t{kRuns} * chosen);
+                CHECK(pool.helpers_offered() == std::uint64_t{kRuns} * chosen);
+                CHECK(pool.serial_runs() == 0);
+            }
+        }
+    }
+    SECTION("back-to-back runs of changing width never exceed their bound") {
+        for (const unsigned spin : {0u, 64u, 4096u, 1u << 20}) {
+            INFO("spin " << spin);
+            auto log = std::make_unique<BoundedJoinLog>();
+            constexpr unsigned kRuns = 6000;
+            {
+                PortableWorkerPool pool(kHelpers, WorkerHooks{nullptr, nullptr, log.get(), &BoundedJoinLog::on_join},
+                                        spin);
+                std::uint64_t parallel_runs = 0;
+                std::uint64_t allowed_total = 0;
+                for (unsigned i = 0; i < kRuns; ++i) {
+                    const unsigned k = (i * 7) % 4; // 0, 3, 2, 1, 0, 3, ...
+                    // The id the run gets if it goes parallel; no helper reads it before it opens.
+                    log->allow(parallel_runs + 1, k);
+                    const std::uint64_t serial_before = pool.serial_runs();
+                    pool.run(*log, k);
+                    if (k != 0 && pool.serial_runs() == serial_before) {
+                        ++parallel_runs;
+                        allowed_total += k;
+                    }
+                }
+                REQUIRE(wait_until_idle(pool));
+                CHECK(pool.runs() == kRuns);
+                CHECK(log->violations() == 0);
+                CHECK(pool.helper_joins() <= allowed_total);
+                CHECK(pool.helpers_offered() == allowed_total);
+                CHECK(log->joins_of(4) == 0); // never chosen
+            }
+        }
+    }
+}
+
+TEST_CASE("PortableWorkerPool wakes only the helpers a run chooses", "[engine][pool][threads]") {
+    constexpr unsigned kHelpers = 4;
+    SECTION("parked helpers that are not chosen stay parked") {
+        PortableWorkerPool pool(kHelpers, {}, 0);
+        RendezvousJob job(2);
+        for (unsigned i = 0; i < 5; ++i) {
+            REQUIRE(wait_parked(pool, kHelpers));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            job.reset();
+            const std::uint64_t before = pool.notifies();
+            pool.run(job, 1);
+            CHECK(pool.notifies() - before <= 1);
+            REQUIRE(wait_until_idle(pool));
+        }
+        CHECK(job.seen(1) == 5);
+        for (unsigned index = 2; index <= kHelpers; ++index) {
+            CHECK(job.seen(index) == 0);
+        }
+        CHECK(pool.late_wakeups() == 0);
+        CHECK(pool.notifies() <= 5);
+    }
+    SECTION("spinning helpers that a run does not choose stop spinning and park") {
+        // A spin window far longer than the test: only the cut-off can make a helper park.
+        PortableWorkerPool pool(3, {}, 1u << 30);
+        RendezvousJob all(4);
+        pool.run(all, 3); // every helper joins, then spins
+        REQUIRE(wait_until_idle(pool));
+        RendezvousJob one(2);
+        REQUIRE(wait_parked(pool, 0));
+        pool.run(one, 1);
+        REQUIRE(wait_until_idle(pool));
+        // Helpers 2 and 3 park; helper 1 was chosen and keeps spinning.
+        REQUIRE(wait_parked(pool, 2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(pool.parked() == 2);
+        CHECK(one.seen(1) == 1);
+        CHECK(one.seen(2) == 0);
+        CHECK(one.seen(3) == 0);
+        // A wider run wakes them again (at most one call each) and every helper joins.
+        all.reset();
+        const std::uint64_t before = pool.notifies();
+        pool.run(all, 3);
+        CHECK(pool.notifies() - before <= 2);
+        REQUIRE(wait_until_idle(pool));
+        for (unsigned index = 0; index <= 3; ++index) {
+            CHECK(all.seen(index) == 2);
+        }
+    }
+    SECTION("a helper woken from its park after its run closed parks again without spinning") {
+        struct Instant final : IWorkerJob {
+            void work(unsigned) noexcept override {}
+        } instant;
+        PortableWorkerPool pool(2, {}, 1u << 30);
+        RendezvousJob all(3);
+        RendezvousJob one(2);
+        bool seen_late = false;
+        for (int attempt = 0; attempt < 20 && !seen_late; ++attempt) {
+            // Park helper 2 through the cut-off (helper 1 keeps spinning)...
+            all.reset();
+            pool.run(all, 2);
+            REQUIRE(wait_until_idle(pool));
+            one.reset();
+            pool.run(one, 1);
+            REQUIRE(wait_until_idle(pool));
+            REQUIRE(wait_parked(pool, 1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            // ...then offer it a job that is over long before it can come out of the kernel. Each
+            // chosen helper handles the run once, by joining it or by finding it closed.
+            const std::uint64_t handled_before = pool.late_wakeups() + pool.helper_joins();
+            pool.run(instant, 2);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (pool.late_wakeups() + pool.helper_joins() < handled_before + 2 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            REQUIRE(pool.late_wakeups() + pool.helper_joins() == handled_before + 2);
+            REQUIRE(wait_until_idle(pool));
+            // Helper 1 spins on. If helper 2 came out of its park late it parks again at once;
+            // without the rule it would spin for 2^30 pauses. (If it made it in time, it joined
+            // and spins: try again.)
+            const auto settle = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (pool.parked() != 1 && std::chrono::steady_clock::now() < settle) {
+                std::this_thread::yield();
+            }
+            seen_late = pool.parked() == 1;
+        }
+        CHECK(seen_late);
     }
 }
 
@@ -797,7 +1190,7 @@ namespace {
 /// release() (bounded, so a broken pool fails the test instead of hanging it).
 class StallControl {
 public:
-    static void on_join(unsigned, std::uint32_t, void* user) noexcept {
+    static void on_join(unsigned, std::uint64_t, void* user) noexcept {
         auto* self = static_cast<StallControl*>(user);
         if (!self->armed_.exchange(false)) {
             return;

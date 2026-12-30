@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 
-// Tests for hp_platform_win: performance-counter clock, MMCSS scope and the Windows worker pool.
+// Tests for hp_platform_win: performance-counter clock, MMCSS scope, processor topology and the
+// Windows worker pool.
 
 #include "hp/engine/engine.hpp"
 #include "hp/engine/graph.hpp"
@@ -10,6 +11,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -83,6 +85,27 @@ private:
 
 } // namespace
 
+TEST_CASE("processor_topology finds the highest efficiency class and derives the helper count",
+          "[platform][win]") {
+    const win::ProcessorTopology t = win::processor_topology();
+    REQUIRE(t.logical > 0);
+    CHECK(t.cores > 0);
+    CHECK(t.cores <= t.logical);
+    CHECK(t.classes >= 1);
+    CHECK(t.performance_cores >= 1);
+    CHECK(t.performance_cores <= t.cores);
+    CHECK(t.performance_logical >= t.performance_cores);
+    CHECK(t.performance_logical <= t.logical);
+    if (t.classes == 1) {
+        CHECK(t.performance_logical == t.logical);
+        CHECK(t.performance_cores == t.cores);
+    } else {
+        CHECK(t.performance_cores < t.cores);
+    }
+    CHECK(win::performance_logical_processors() == t.performance_logical);
+    CHECK(win::default_worker_count() == std::min(t.performance_logical, t.performance_cores) - 1);
+}
+
 TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of them", "[platform][win][threads]") {
     constexpr unsigned kHelpers = 3;
     // The job outlives the pool: run() returns without waiting for helpers to leave work().
@@ -107,6 +130,18 @@ TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of 
         pool.run(job);
         REQUIRE(job.arrived() == kHelpers + 1);
     }
+
+    // A bounded run lets only the chosen helper in.
+    CountingJob pair(2);
+    const std::uint64_t joins_before = pool.portable().helper_joins();
+    for (int i = 0; i < 20; ++i) {
+        REQUIRE(wait_idle());
+        pair.reset();
+        pool.run(pair, 1);
+        REQUIRE(pair.arrived() == 2);
+    }
+    REQUIRE(wait_idle());
+    CHECK(pool.portable().helper_joins() - joins_before == 20);
 
     win::WorkerPoolOptions options;
     options.mmcss = false;

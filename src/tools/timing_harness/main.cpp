@@ -13,7 +13,9 @@
 //   * opens the default output device (or --device) through the device manager, in shared mode
 //     by default; exclusive mode needs --mode exclusive and HP_ALLOW_EXCLUSIVE_TEST=1;
 //   * renders the "mix" graph with the Windows worker pool; the device receives DIGITAL SILENCE
-//     only (OutputPolicy::Silence): the engine output never reaches the speakers;
+//     only (OutputPolicy::Silence): the engine output never reaches the speakers. The pool has
+//     --workers helpers, by default win::default_worker_count() (one per physical performance
+//     core besides the audio thread's); a block wakes at most the plan's parallelism minus one;
 //   * while it plays, a non-real-time thread alternately inserts and removes a processing node
 //     (--edits times, evenly spread), compiling and publishing a new render plan each time;
 //   * counts late starts, deadline misses and discontinuities (engine xrun counter), device
@@ -68,7 +70,7 @@ struct Options {
     std::uint32_t rate = 48000;
     audio::ShareMode mode = audio::ShareMode::Shared;
     std::string device;
-    unsigned workers = 0; // 0: hardware threads - 1
+    unsigned workers = 0; // 0: win::default_worker_count()
     bool simulate = false;
     unsigned simulate_stall_ms = 0; // 0: none
 };
@@ -210,6 +212,11 @@ struct GraphNodes {
 
 struct RunResult {
     engine::XrunCounts xruns;
+    std::uint64_t pool_runs = 0;
+    std::uint64_t helpers_offered = 0;
+    std::uint64_t helper_joins = 0;
+    std::uint64_t wakeup_calls = 0;
+    std::uint32_t parallelism = 0;
     audio::StreamCounters stream;
     audio::ManagerMetrics manager;
     unsigned edits_published = 0;
@@ -309,8 +316,7 @@ T since(T now, T baseline) {
 
 RunResult run_once(const Options& o, unsigned index) {
     RunResult r;
-    const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned workers = o.workers != 0 ? o.workers : (hw > 1 ? hw - 1 : 0);
+    const unsigned workers = o.workers != 0 ? o.workers : win::default_worker_count();
     win::WinWorkerPool pool(workers);
     engine::XrunCounter xruns;
     engine::EngineConfig config;
@@ -328,6 +334,7 @@ RunResult run_once(const Options& o, unsigned index) {
             std::cerr << "graph does not compile: " << c.message << "\n";
             return r;
         }
+        r.parallelism = c.plan->parallelism();
         eng.publish(std::move(c.plan));
     }
     audio::EngineRenderCallback callback(eng, audio::OutputPolicy::Silence);
@@ -375,12 +382,18 @@ RunResult run_once(const Options& o, unsigned index) {
     }
 
     std::cout << "run " << (index + 1) << ": device \"" << r.device << "\", " << r.rate << " Hz, period " << r.period
-              << " frames, " << workers << " helper threads, " << o.seconds << " s, " << o.edits << " edits\n";
+              << " frames, " << workers << " helper threads" << (o.workers != 0 ? " (--workers)" : " (default)")
+              << ", plan parallelism " << r.parallelism << ", " << o.seconds << " s, " << o.edits << " edits\n";
     // Let the stream settle before the first edit, and forget anything counted during start-up.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // A baseline, not XrunCounter::reset(): the audio thread is already reporting. The stream's
     // underrun and stall counters and the manager's losses get one too.
     const engine::XrunCounts baseline = xruns.counts();
+    const engine::PortableWorkerPool& stats = pool.portable();
+    const std::uint64_t runs_baseline = stats.runs();
+    const std::uint64_t offered_baseline = stats.helpers_offered();
+    const std::uint64_t joins_baseline = stats.helper_joins();
+    const std::uint64_t notifies_baseline = stats.notifies();
     audio::StreamCounters stream_baseline;
     std::uint32_t losses_baseline = 0;
     if (!o.simulate) {
@@ -407,6 +420,10 @@ RunResult run_once(const Options& o, unsigned index) {
     std::this_thread::sleep_until(start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(length));
 
     r.xruns = engine::counts_since(xruns.counts(), baseline);
+    r.pool_runs = stats.runs() - runs_baseline;
+    r.helpers_offered = stats.helpers_offered() - offered_baseline;
+    r.helper_joins = stats.helper_joins() - joins_baseline;
+    r.wakeup_calls = stats.notifies() - notifies_baseline;
     if (o.simulate) {
         stop_sim.store(true, std::memory_order_release);
         sim.join();
@@ -447,6 +464,11 @@ int main(int argc, char** argv) {
     std::cout << "hp-timing-harness" << (o.simulate ? " (SIMULATED DEVICE: smoke test only, not evidence)" : "") << "\n"
               << "Only results from the prepared reference machine count as evidence.\n"
               << "The device receives digital silence only.\n";
+    const win::ProcessorTopology topology = win::processor_topology();
+    std::cout << "processors: " << topology.logical << " logical, " << topology.cores << " cores, "
+              << topology.classes << " efficiency class(es); highest class " << topology.performance_logical
+              << " logical on " << topology.performance_cores << " cores; default helpers "
+              << win::default_worker_count() << "\n";
     unsigned passed = 0;
     for (unsigned i = 0; i < o.runs; ++i) {
         const RunResult r = run_once(o, i);
@@ -459,7 +481,9 @@ int main(int argc, char** argv) {
                   << ", timeline discontinuities " << r.xruns.timeline_discontinuities << ", device discontinuities "
                   << r.xruns.device_discontinuities << ", underruns " << r.stream.underruns << ", stalls "
                   << r.stream.wait_timeouts << ", stream losses " << r.manager.losses << ", non-silent device blocks "
-                  << r.stream.nonzero_output_blocks << " -> " << (r.passed ? "PASS" : "FAIL") << "\n";
+                  << r.stream.nonzero_output_blocks << " -> " << (r.passed ? "PASS" : "FAIL") << "\n"
+                  << "  pool: runs " << r.pool_runs << ", helpers offered " << r.helpers_offered << ", helper joins "
+                  << r.helper_joins << ", wake-up calls " << r.wakeup_calls << "\n";
         if (r.passed) {
             ++passed;
         }

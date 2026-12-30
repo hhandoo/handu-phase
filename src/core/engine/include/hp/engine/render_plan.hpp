@@ -7,6 +7,11 @@
 // thread with an atomic pointer swap (Engine) and never changed afterwards, apart from per-block
 // scratch state: dependency counters, sample buffers and latency-compensation delay lines.
 //
+// Parallelism. The compiler records how many nodes can usefully run at once (parallelism()). A
+// plan whose parallelism is 1 (a chain, or a single node) always renders serially on the calling
+// thread and never calls the worker pool; a wider plan asks the pool for at most
+// parallelism() - 1 helpers, so a block wakes only helpers that can find work.
+//
 // Scheduling. Every node has a counter of unfinished inputs. At the start of a block the counters
 // are reset and the nodes without inputs are queued. Any participating thread pops a ready node,
 // sums its inputs, runs it, then decrements the counters of the nodes it feeds and queues those
@@ -71,9 +76,19 @@ public:
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
     [[nodiscard]] NodeId output_node() const noexcept { return slots_[output_slot_].id; }
 
+    /// Most nodes that can be ready or running at the same time: the size of the largest set of
+    /// nodes no two of which are connected by a path (a maximum antichain). The threads that can
+    /// usefully work on a block, the caller included, number at most this. Exact for plans of up
+    /// to kExactParallelismNodes nodes (graph.hpp); for larger plans it is the widest level of the
+    /// plan's as-soon-as-possible or as-late-as-possible levelling, a lower bound that is exact
+    /// for chains, fan-outs, fan-ins and layered graphs and is 1 only for a chain.
+    [[nodiscard]] std::uint32_t parallelism() const noexcept { return parallelism_; }
+
     /// Real-time. Renders one block of min(ctx.frames, max_block()) frames. A null pool, a pool
-    /// without helpers, or a run that the pool executes on the caller alone runs the nodes
-    /// serially in topological order. Never allocates or locks, and never waits for helpers to
+    /// without helpers, a plan whose parallelism() is 1, or a run that the pool executes on the
+    /// caller alone runs the nodes serially in topological order; only the first three skip the
+    /// pool entirely. Otherwise the pool is asked for min(parallelism() - 1, worker_count())
+    /// helpers. Never allocates or locks, and never waits for helpers to
     /// leave the block. With helpers, the plan must stay alive until pool->helpers_idle() is true
     /// or the pool is destroyed (Engine guarantees this).
     void execute(const BlockContext& ctx, IWorkerPool* pool) noexcept;
@@ -159,6 +174,7 @@ private:
     std::uint32_t channels_ = 0;
     std::uint32_t max_block_ = 0;
     std::uint32_t output_slot_ = 0;
+    std::uint32_t parallelism_ = 1;
     std::uint64_t version_ = 0;
     PlanOptions options_{};
 
