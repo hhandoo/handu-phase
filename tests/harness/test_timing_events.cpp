@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 
-// Tests for the OS-free part of the hp-timing-harness event log: the event log sink, the
-// callback statistics, the tick-to-UTC conversion and the CSV formatting. A scripted clock makes
-// every number exact.
+// Tests for the OS-free part of the hp-timing-harness event log: the event log sink and its
+// agreement with the counter behind it, the callback statistics, the tick-to-UTC conversion and
+// the CSV formatting. A scripted clock makes every number exact.
 
 #include "timing_events.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using hp::engine::Discontinuity;
 using hp::engine::XrunCounter;
@@ -20,6 +22,7 @@ using hp::tools::timing::ClockPair;
 using hp::tools::timing::Event;
 using hp::tools::timing::EventKind;
 using hp::tools::timing::EventLog;
+using hp::tools::timing::LogMark;
 using hp::tools::timing::RunSummary;
 
 namespace timing = hp::tools::timing;
@@ -45,7 +48,8 @@ TEST_CASE("EventLog records each event with its tick and forwards it to the coun
     XrunCounter counter;
     EventLog log(counter, &scripted_now, 8);
     g_ticks = 1000;
-    log.late_start(480, 12345);
+    log.late_start(480, 12345); // no callback begun: wake-up and budget unknown
+    log.begin_callback(1500, 400);
     g_ticks = 2000;
     log.deadline_miss(960, 777);
     g_ticks = 3000;
@@ -67,9 +71,14 @@ TEST_CASE("EventLog records each event with its tick and forwards it to the coun
     CHECK(log.at(0).ticks == 1000);
     CHECK(log.at(0).sample_time == 480);
     CHECK(log.at(0).magnitude_ticks == 12345);
+    CHECK(log.at(0).wake_ticks == 0);
+    CHECK(log.at(0).budget_ticks == 0);
     CHECK(log.at(1).kind == EventKind::DeadlineMiss);
     CHECK(log.at(1).ticks == 2000);
     CHECK(log.at(1).magnitude_ticks == 777);
+    CHECK(log.at(1).wake_ticks == 1500);
+    CHECK(log.at(1).budget_ticks == 400);
+    CHECK(log.at(3).wake_ticks == 1500); // until the next callback begins
     CHECK(log.at(2).kind == EventKind::TimelineDiscontinuity);
     CHECK(log.at(2).sample_time == 1920);
     CHECK(log.at(2).frames_skipped == 480);
@@ -101,6 +110,75 @@ TEST_CASE("EventLog counts the events that do not fit and still forwards them") 
     CHECK(none.size() == 0);
     CHECK(none.dropped() == 1);
     CHECK(counter.counts().deadline_misses == 1);
+}
+
+TEST_CASE("mark() reads the log and the counter so that they agree") {
+    XrunCounter counter;
+    EventLog log(counter, &scripted_now, 2);
+    const LogMark empty = timing::mark(log, counter);
+    CHECK(empty.consistent);
+    CHECK(empty.size == 0);
+    CHECK(empty.counts.total() == 0);
+    log.late_start(1, 1);
+    log.deadline_miss(2, 2);
+    log.discontinuity(Discontinuity::Device, 3, 3); // does not fit
+    const LogMark m = timing::mark(log, counter);
+    CHECK(m.consistent);
+    CHECK(m.size == 2);
+    CHECK(m.dropped == 1);
+    CHECK(m.counts.late_starts == 1);
+    CHECK(m.counts.deadline_misses == 1);
+    CHECK(m.counts.device_discontinuities == 1);
+
+    // A counter that also hears of events the log did not record never agrees with it.
+    counter.late_start(4, 4);
+    CHECK_FALSE(timing::mark(log, counter).consistent);
+}
+
+TEST_CASE("EventLog can be read and marked while the writer runs") {
+    constexpr std::size_t kCapacity = 20000;
+    constexpr std::int64_t kEvents = 30000; // some do not fit
+    XrunCounter counter;
+    EventLog log(counter, &scripted_now, kCapacity);
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+        for (std::int64_t i = 0; i < kEvents; ++i) {
+            log.begin_callback(static_cast<std::uint64_t>(i) + 1, 7);
+            if (i % 2 == 0) {
+                log.late_start(i, static_cast<std::uint64_t>(i));
+            } else {
+                log.deadline_miss(i, static_cast<std::uint64_t>(i));
+            }
+        }
+        done.store(true, std::memory_order_release);
+    });
+    bool marks_agree = true;
+    bool slots_intact = true;
+    std::size_t previous = 0;
+    while (!done.load(std::memory_order_acquire)) {
+        const LogMark m = timing::mark(log, counter);
+        // A mark that found a quiet moment counts exactly the logged and dropped events, kind by
+        // kind (events alternate between the two kinds, starting with a late start).
+        const std::uint64_t seen = m.size + m.dropped;
+        marks_agree = marks_agree && (!m.consistent || (m.counts.late_starts == (seen + 1) / 2 &&
+                                                        m.counts.deadline_misses == seen / 2));
+        // Every published slot is complete, also while later ones are being written.
+        for (std::size_t i = previous; i < m.size; ++i) {
+            const Event& e = log.at(i);
+            const auto n = static_cast<std::int64_t>(i);
+            slots_intact = slots_intact && e.sample_time == n && e.magnitude_ticks == i && e.wake_ticks == i + 1 &&
+                           e.kind == (n % 2 == 0 ? EventKind::LateStart : EventKind::DeadlineMiss);
+        }
+        previous = m.size;
+    }
+    writer.join();
+    CHECK(marks_agree);
+    CHECK(slots_intact);
+    const LogMark end = timing::mark(log, counter);
+    CHECK(end.consistent);
+    CHECK(end.size == kCapacity);
+    CHECK(end.dropped == static_cast<std::uint64_t>(kEvents) - kCapacity);
+    CHECK(end.counts.total() == static_cast<std::uint64_t>(kEvents));
 }
 
 TEST_CASE("CallbackStats keeps maxima and a histogram while armed") {
@@ -166,15 +244,18 @@ TEST_CASE("CSV formatting of events and run summaries") {
     CHECK(timing::format_fixed(1.5, 3) == "1.500");
     CHECK(timing::format_fixed(-0.26, 1) == "-0.3");
 
-    CHECK(timing::csv_events_header() ==
-          "run,kind,utc_iso8601,qpc_ticks,seconds_since_run_start,sample_time,magnitude_ms,discontinuity_frames\n");
+    const std::string events_header = timing::csv_events_header();
+    CHECK(events_header == "run,kind,utc_iso8601,qpc_ticks,wake_qpc,budget_ms,seconds_since_run_start,sample_time,"
+                           "magnitude_ms,discontinuity_frames\n");
     const ClockPair start{1'000'000, 1798634096789012};
-    const Event late{EventKind::LateStart, 1'000'000 + 52'500'017, 2'400'000, 301'234, 0};
-    CHECK(timing::csv_event_row(2, late, start, kTps) ==
-          "2,late_start,2026-12-30T12:35:02.039014Z,53500017,5.250002,2400000,30.1234,\n");
-    const Event gap{EventKind::TimelineDiscontinuity, 999'990, 960, 0, -480};
-    CHECK(timing::csv_event_row(1, gap, start, kTps) ==
-          "1,timeline_discontinuity,2026-12-30T12:34:56.789011Z,999990,-0.000001,960,,-480\n");
+    const Event late{EventKind::LateStart, 1'000'000 + 52'500'017, 2'400'000, 301'234, 0, 53'499'000, 53'333};
+    const std::string late_row = timing::csv_event_row(2, late, start, kTps);
+    CHECK(late_row == "2,late_start,2026-12-30T12:35:02.039014Z,53500017,53499000,5.3333,5.250002,2400000,30.1234,\n");
+    CHECK(count_char(late_row, ',') == count_char(events_header, ','));
+    const Event gap{EventKind::TimelineDiscontinuity, 999'990, 960, 0, -480, 0, 0};
+    const std::string gap_row = timing::csv_event_row(1, gap, start, kTps);
+    CHECK(gap_row == "1,timeline_discontinuity,2026-12-30T12:34:56.789011Z,999990,,,-0.000001,960,,-480\n");
+    CHECK(count_char(gap_row, ',') == count_char(events_header, ','));
 
     RunSummary s;
     s.run = 3;

@@ -417,10 +417,10 @@ if(TARGET hp_timing_harness)
         PASS_REGULAR_EXPRESSION "late starts [1-9][0-9]*,.* -> FAIL")
     # The stalled run's late start appears in the event log, its summary and the CSV files.
     add_test(NAME tools.hp-timing-harness.events
-        COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE} --simulate-stall 200
-                --events "${CMAKE_CURRENT_BINARY_DIR}/hp_timing_events.csv")
-    set_tests_properties(tools.hp-timing-harness.events PROPERTIES
-        PASS_REGULAR_EXPRESSION "late_start [1-9][0-9]*,.*largest events.*events written to")
+        COMMAND ${CMAKE_COMMAND} "-DHP_TIMING_HARNESS=$<TARGET_FILE:hp_timing_harness>"
+                "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hp_timing_events"
+                "-DARGS=${HP_HARNESS_SIMULATE};--simulate-stall;200"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/harness/hp_timing_events_files.cmake")
     set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall
                          tools.hp-timing-harness.events PROPERTIES
         TIMEOUT 60

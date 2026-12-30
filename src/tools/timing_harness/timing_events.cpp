@@ -6,6 +6,7 @@
 #include <charconv>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 
 namespace hp::tools::timing {
 
@@ -106,24 +107,45 @@ void EventLog::record(const Event& e) noexcept {
     size_.store(i + 1, std::memory_order_release); // publishes the slot to readers
 }
 
+// Each event is recorded before it is forwarded, so at any moment the counter behind the log has
+// seen a subset of the events in the log (mark() relies on that).
 void EventLog::late_start(std::int64_t sample_time, std::uint64_t late_by_ticks) noexcept {
-    const std::uint64_t now = clock_();
+    record({EventKind::LateStart, clock_(), sample_time, late_by_ticks, 0, wake_ticks_, budget_ticks_});
     forward_.late_start(sample_time, late_by_ticks);
-    record({EventKind::LateStart, now, sample_time, late_by_ticks, 0});
 }
 
 void EventLog::deadline_miss(std::int64_t sample_time, std::uint64_t over_by_ticks) noexcept {
-    const std::uint64_t now = clock_();
+    record({EventKind::DeadlineMiss, clock_(), sample_time, over_by_ticks, 0, wake_ticks_, budget_ticks_});
     forward_.deadline_miss(sample_time, over_by_ticks);
-    record({EventKind::DeadlineMiss, now, sample_time, over_by_ticks, 0});
 }
 
 void EventLog::discontinuity(engine::Discontinuity kind, std::int64_t expected_sample_time,
                              std::int64_t actual_sample_time) noexcept {
-    const std::uint64_t now = clock_();
+    const EventKind k =
+        kind == engine::Discontinuity::Timeline ? EventKind::TimelineDiscontinuity : EventKind::DeviceDiscontinuity;
+    record({k, clock_(), actual_sample_time, 0, actual_sample_time - expected_sample_time, wake_ticks_, budget_ticks_});
     forward_.discontinuity(kind, expected_sample_time, actual_sample_time);
-    record({kind == engine::Discontinuity::Timeline ? EventKind::TimelineDiscontinuity : EventKind::DeviceDiscontinuity,
-            now, actual_sample_time, 0, actual_sample_time - expected_sample_time});
+}
+
+LogMark mark(const EventLog& log, const engine::XrunCounter& counter) {
+    // Events are recorded before they are counted, and the log only grows. If the log reads the
+    // same before and after the counts, and the counts add up to it, the counter had seen
+    // exactly the logged and dropped events when it was read.
+    constexpr int kAttempts = 1000;
+    LogMark m;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        const std::size_t size = log.size();
+        const std::uint64_t dropped = log.dropped();
+        m.counts = counter.counts();
+        m.size = log.size();
+        m.dropped = log.dropped();
+        m.consistent = m.size == size && m.dropped == dropped && m.counts.total() == m.size + m.dropped;
+        if (m.consistent) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    return m;
 }
 
 // ---- CallbackStats --------------------------------------------------------------------------------
@@ -259,7 +281,8 @@ std::string csv_field(std::string_view text) {
 }
 
 std::string csv_events_header() {
-    return "run,kind,utc_iso8601,qpc_ticks,seconds_since_run_start,sample_time,magnitude_ms,discontinuity_frames\n";
+    return "run,kind,utc_iso8601,qpc_ticks,wake_qpc,budget_ms,seconds_since_run_start,sample_time,magnitude_ms,"
+           "discontinuity_frames\n";
 }
 
 std::string csv_event_row(unsigned run, const Event& e, const ClockPair& run_start, std::uint64_t ticks_per_second) {
@@ -274,6 +297,12 @@ std::string csv_event_row(unsigned run, const Event& e, const ClockPair& run_sta
     row += format_utc_iso8601(ticks_to_utc_us(run_start, e.ticks, ticks_per_second));
     row += ',';
     row += to_text(e.ticks);
+    row += ',';
+    if (e.wake_ticks != 0) {
+        row += to_text(e.wake_ticks);
+    }
+    row += ',';
+    row += ms_or_empty(e.wake_ticks != 0 && e.budget_ticks != 0, e.budget_ticks, ticks_per_second);
     row += ',';
     row += format_fixed(since, 6);
     row += ',';

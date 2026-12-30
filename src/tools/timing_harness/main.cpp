@@ -28,13 +28,16 @@
 // preempted audio thread would), to check that such a run fails.
 //
 // Event log. Besides counting, every run records each late start, deadline miss and
-// discontinuity with the performance-counter (QPC) tick at which the engine reported it, its
-// timeline position and its size, into a preallocated log of 65536 events (events beyond that
-// are still counted, and the number that did not fit is reported). It also records the longest
-// callback (wake-up to end of render), the longest wake-to-wake interval and a histogram of
-// callback durations. At the start and the end of the measured interval of each run the harness
-// reads QPC together with GetSystemTimePreciseAsFileTime, so that event ticks can be converted to
-// UTC with microsecond resolution and matched with a performance trace taken at the same time.
+// discontinuity with the performance-counter (QPC) tick at which the engine reported it, the QPC
+// tick at which its callback woke up and the callback's budget, its timeline position and its
+// size, into a preallocated log of 65536 events (events beyond that are still counted, and the
+// number that did not fit is reported). It also records the longest callback (wake-up to end of
+// render), the longest wake-to-wake interval and a histogram of callback durations; these count
+// blocks, and a later block of a wake-up that renders several is timed from the shared wake-up.
+// At the start and the end of the measured interval of each run the harness reads QPC together
+// with GetSystemTimePreciseAsFileTime, so that event ticks can be converted to UTC with
+// microsecond resolution and matched with a performance trace taken at the same time. The UTC
+// times are extrapolated from the start pair; the raw QPC ticks are the exact key.
 // After each run it prints the number of events of each kind, the largest late_by and over_by
 // and the ten largest events with their local time of day. With --events FILE it also writes
 // FILE, a CSV file with one row per event of every run (the "run" column holds the run number;
@@ -248,7 +251,8 @@ struct RunResult {
     audio::StreamCounters stream;
     audio::ManagerMetrics manager;
     unsigned edits_published = 0;
-    std::uint64_t blocks = 0;
+    std::uint64_t blocks = 0;          // the whole run, start-up included
+    std::uint64_t measured_blocks = 0; // the measured interval
     std::string device;
     std::uint32_t period = 0;
     std::uint32_t rate = 0;
@@ -277,7 +281,8 @@ timing::ClockPair capture_clock_pair() noexcept {
         if (span < best_span) {
             best_span = span;
             best.ticks = before + span / 2;
-            const auto filetime = static_cast<std::int64_t>((std::uint64_t{ft.dwHighDateTime} << 32) | ft.dwLowDateTime);
+            const auto filetime =
+                static_cast<std::int64_t>((std::uint64_t{ft.dwHighDateTime} << 32) | ft.dwLowDateTime);
             best.utc_us = timing::filetime_to_unix_us(filetime);
         }
     }
@@ -302,19 +307,23 @@ std::string local_time_of_day(std::int64_t utc_us) {
     return timing::format_time_of_day_ms(timing::filetime_to_unix_us(local_filetime));
 }
 
-/// Wraps the engine callback to time every block for CallbackStats (real-time safe: two QPC
-/// reads and a few relaxed atomics per block).
+/// Wraps the engine callback to hand each block's wake-up tick and budget to the event log and
+/// to time every block for CallbackStats (real-time safe: two plain stores, one QPC read and a
+/// few relaxed atomics per block).
 class TimedCallback final : public audio::IRenderCallback {
 public:
-    TimedCallback(audio::IRenderCallback& inner, timing::CallbackStats& stats) noexcept : inner_(inner), stats_(stats) {}
+    TimedCallback(audio::IRenderCallback& inner, timing::EventLog& log, timing::CallbackStats& stats) noexcept
+        : inner_(inner), log_(log), stats_(stats) {}
 
     void render(const audio::RenderBlock& block) noexcept override {
+        log_.begin_callback(block.wake_ticks, block.budget_ticks);
         inner_.render(block);
         stats_.record(block.wake_ticks, win::qpc_now(), block.first_block);
     }
 
 private:
     audio::IRenderCallback& inner_;
+    timing::EventLog& log_;
     timing::CallbackStats& stats_;
 };
 
@@ -432,7 +441,7 @@ RunResult run_once(const Options& o, unsigned index) {
         eng.publish(std::move(c.plan));
     }
     audio::EngineRenderCallback engine_callback(eng, audio::OutputPolicy::Silence);
-    TimedCallback callback(engine_callback, callback_stats);
+    TimedCallback callback(engine_callback, event_log, callback_stats);
 
     std::unique_ptr<win::WasapiBackend> backend;
     std::unique_ptr<audio::DeviceManager> manager;
@@ -483,9 +492,9 @@ RunResult run_once(const Options& o, unsigned index) {
     // A baseline, not XrunCounter::reset(): the audio thread is already reporting. The stream's
     // underrun and stall counters and the manager's losses get one too.
     r.start_clock = capture_clock_pair();
-    const engine::XrunCounts baseline = xruns.counts();
-    const std::size_t first_event = event_log.size();
-    const std::uint64_t dropped_baseline = event_log.dropped();
+    // One reading of the counter and the log, so that both count the same events.
+    const timing::LogMark first = timing::mark(event_log, xruns);
+    const std::uint64_t blocks_baseline = engine_callback.blocks();
     callback_stats.arm(true);
     audio::StreamCounters stream_baseline;
     std::uint32_t losses_baseline = 0;
@@ -512,15 +521,19 @@ RunResult run_once(const Options& o, unsigned index) {
     }
     std::this_thread::sleep_until(start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(length));
 
-    r.xruns = engine::counts_since(xruns.counts(), baseline);
-    const std::size_t last_event = event_log.size();
-    r.events_dropped = since(event_log.dropped(), dropped_baseline);
+    const timing::LogMark last = timing::mark(event_log, xruns);
+    r.measured_blocks = since(engine_callback.blocks(), blocks_baseline);
     callback_stats.arm(false);
+    r.xruns = engine::counts_since(last.counts, first.counts);
+    r.events_dropped = since(last.dropped, first.dropped);
+    if (!first.consistent || !last.consistent) {
+        std::cerr << "  warning: the event log and the counters may differ by events reported while they were read\n";
+    }
     r.end_clock = capture_clock_pair();
     r.stats = callback_stats.snapshot();
-    // Off the audio thread; the slots below last_event are complete and no longer written.
-    r.events.reserve(last_event - first_event);
-    for (std::size_t i = first_event; i < last_event; ++i) {
+    // Off the audio thread; the slots below last.size are complete and no longer written.
+    r.events.reserve(last.size - first.size);
+    for (std::size_t i = first.size; i < last.size; ++i) {
         r.events.push_back(event_log.at(i));
     }
     if (o.simulate) {
@@ -568,7 +581,8 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
     }
     std::cout << "\n  largest late_by " << timing::format_fixed(timing::ticks_to_ms(max_late, tps), 3)
               << " ms, largest over_by " << timing::format_fixed(timing::ticks_to_ms(max_over, tps), 3)
-              << " ms, longest callback " << timing::format_fixed(timing::ticks_to_ms(r.stats.max_duration_ticks, tps), 3)
+              << " ms, longest callback "
+              << timing::format_fixed(timing::ticks_to_ms(r.stats.max_duration_ticks, tps), 3)
               << " ms, longest wake-to-wake "
               << timing::format_fixed(timing::ticks_to_ms(r.stats.max_wake_interval_ticks, tps), 3)
               << " ms\n  callback durations (wake-up to end of render, " << r.stats.callbacks << " callbacks):";
@@ -577,11 +591,29 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
         const double bound = timing::kDurationBucketMs[last ? b - 1 : b];
         std::cout << (b == 0 ? " " : ", ") << (last ? ">" : "<=") << bound << " ms " << r.stats.histogram[b];
     }
-    const std::int64_t drift = (r.end_clock.utc_us - r.start_clock.utc_us) -
-                               timing::ticks_delta_us(r.end_clock.ticks, r.start_clock.ticks, tps);
-    std::cout << "\n  measured from " << timing::format_utc_iso8601(r.start_clock.utc_us) << " (QPC " << r.start_clock.ticks
-              << ") to " << timing::format_utc_iso8601(r.end_clock.utc_us) << " (QPC " << r.end_clock.ticks
-              << "), QPC " << tps << " Hz, UTC minus QPC drift " << drift << " us\n";
+    timing::RunSummary s;
+    s.run = run;
+    s.passed = r.passed;
+    s.device = r.device;
+    s.sample_rate = r.rate;
+    s.period_frames = r.period;
+    s.ticks_per_second = tps;
+    s.start = r.start_clock;
+    s.end = r.end_clock;
+    s.callbacks = r.measured_blocks;
+    s.counts = {r.xruns.late_starts, r.xruns.deadline_misses, r.xruns.timeline_discontinuities,
+                r.xruns.device_discontinuities};
+    s.underruns = r.stream.underruns;
+    s.stalls = r.stream.wait_timeouts;
+    s.stream_losses = r.manager.losses;
+    s.events_logged = r.events.size();
+    s.events_dropped = r.events_dropped;
+    s.max_late_ticks = max_late;
+    s.max_over_ticks = max_over;
+    s.stats = r.stats;
+    std::cout << "\n  measured from " << timing::format_utc_iso8601(r.start_clock.utc_us) << " (QPC "
+              << r.start_clock.ticks << ") to " << timing::format_utc_iso8601(r.end_clock.utc_us) << " (QPC "
+              << r.end_clock.ticks << "), QPC " << tps << " Hz, UTC minus QPC drift " << s.clock_drift_us() << " us\n";
 
     std::vector<timing::Event> largest;
     for (const timing::Event& e : r.events) {
@@ -591,7 +623,9 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
     }
     const std::size_t shown = (std::min)(largest.size(), kLargestEvents);
     std::partial_sort(largest.begin(), largest.begin() + static_cast<std::ptrdiff_t>(shown), largest.end(),
-                      [](const timing::Event& a, const timing::Event& b) { return a.magnitude_ticks > b.magnitude_ticks; });
+                      [](const timing::Event& a, const timing::Event& b) {
+                          return a.magnitude_ticks > b.magnitude_ticks;
+                      });
     if (shown > 0) {
         std::cout << "  largest events (local time):\n";
     }
@@ -600,7 +634,8 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
         const double since_start = static_cast<double>(static_cast<std::int64_t>(e.ticks - r.start_clock.ticks)) /
                                    static_cast<double>(tps);
         std::cout << "    " << local_time_of_day(timing::ticks_to_utc_us(r.start_clock, e.ticks, tps)) << "  "
-                  << timing::to_string(e.kind) << " " << timing::format_fixed(timing::ticks_to_ms(e.magnitude_ticks, tps), 3)
+                  << timing::to_string(e.kind) << " "
+                  << timing::format_fixed(timing::ticks_to_ms(e.magnitude_ticks, tps), 3)
                   << " ms, sample " << e.sample_time << ", +" << timing::format_fixed(since_start, 3) << " s\n";
     }
 
@@ -611,26 +646,6 @@ bool report_events(const RunResult& r, unsigned run, std::ofstream* events_out, 
         events_out->flush();
     }
     if (summary_out != nullptr) {
-        timing::RunSummary s;
-        s.run = run;
-        s.passed = r.passed;
-        s.device = r.device;
-        s.sample_rate = r.rate;
-        s.period_frames = r.period;
-        s.ticks_per_second = tps;
-        s.start = r.start_clock;
-        s.end = r.end_clock;
-        s.callbacks = r.blocks;
-        s.counts = {r.xruns.late_starts, r.xruns.deadline_misses, r.xruns.timeline_discontinuities,
-                    r.xruns.device_discontinuities};
-        s.underruns = r.stream.underruns;
-        s.stalls = r.stream.wait_timeouts;
-        s.stream_losses = r.manager.losses;
-        s.events_logged = r.events.size();
-        s.events_dropped = r.events_dropped;
-        s.max_late_ticks = max_late;
-        s.max_over_ticks = max_over;
-        s.stats = r.stats;
         *summary_out << timing::csv_summary_row(s);
         summary_out->flush();
     }
@@ -675,9 +690,10 @@ int main(int argc, char** argv) {
             std::cout << "run " << (i + 1) << ": could not open the device\n";
             return 2;
         }
-        std::cout << "  callbacks " << r.blocks << ", edits " << r.edits_published << "/" << o.edits << ", late starts "
-                  << r.xruns.late_starts << ", deadline misses " << r.xruns.deadline_misses
-                  << ", timeline discontinuities " << r.xruns.timeline_discontinuities << ", device discontinuities "
+        std::cout << "  callbacks " << r.measured_blocks << " (" << r.blocks << " with start-up), edits "
+                  << r.edits_published << "/" << o.edits << ", late starts " << r.xruns.late_starts
+                  << ", deadline misses " << r.xruns.deadline_misses << ", timeline discontinuities "
+                  << r.xruns.timeline_discontinuities << ", device discontinuities "
                   << r.xruns.device_discontinuities << ", underruns " << r.stream.underruns << ", stalls "
                   << r.stream.wait_timeouts << ", stream losses " << r.manager.losses << ", non-silent device blocks "
                   << r.stream.nonzero_output_blocks << " -> " << (r.passed ? "PASS" : "FAIL") << "\n";
