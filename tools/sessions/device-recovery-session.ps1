@@ -52,6 +52,17 @@
     Rate changes (default 2: to 44100 Hz and back).
 .PARAMETER Takeovers
     Exclusive-mode takeovers (default 3).
+.PARAMETER SettleSeconds
+    Wait after each change before its end marker (default 5).
+.PARAMETER Simulate
+    Run the device session on the simulated device (hp-timing-harness --device-session
+    --simulate) and the rig-check probe with --simulate: a test of this script, never evidence.
+    No takeover by a second, exclusive-mode harness is started. The simulated device is never
+    disturbed, so its takeover and unplug steps are flagged "no disturbance seen".
+.PARAMETER AutoAnswer
+    Test hook: every question, the hands-on steps included, takes its default answer without
+    waiting (nothing is unplugged or changed). Used with -Simulate by run-all.ps1 -Simulate, so
+    that the whole script runs with no one at the machine. The summary says SCRIPTED.
 .PARAMETER Summarize
     Only summarise an existing device-events CSV file and exit (no device is used).
 #>
@@ -63,6 +74,9 @@ param(
     [Parameter(ParameterSetName = 'Session')][ValidateRange(0, 100)][int]$DefaultChanges = 10,
     [Parameter(ParameterSetName = 'Session')][ValidateRange(0, 100)][int]$RateChanges = 2,
     [Parameter(ParameterSetName = 'Session')][ValidateRange(0, 100)][int]$Takeovers = 3,
+    [Parameter(ParameterSetName = 'Session')][ValidateRange(0, 60)][int]$SettleSeconds = 5,
+    [Parameter(ParameterSetName = 'Session')][switch]$Simulate,
+    [Parameter(ParameterSetName = 'Session')][switch]$AutoAnswer,
     [Parameter(Mandatory, ParameterSetName = 'Summarize')][string]$Summarize
 )
 
@@ -171,13 +185,18 @@ try {
 $Out = New-HpOutDir -Out $Out -Prefix 'device-recovery-session'
 $eventsFile = Join-Path $Out 'device-events.csv'
 $summaryFile = Join-Path $Out 'summary.txt'
-$exclusiveAllowed = ($env:HP_ALLOW_EXCLUSIVE_TEST -eq '1')
+# Never a real exclusive-mode stream in a simulated session.
+$exclusiveAllowed = ($env:HP_ALLOW_EXCLUSIVE_TEST -eq '1') -and -not $Simulate
+if ($AutoAnswer) { Set-HpScripted $true }
+$scripted = Test-HpScripted
 
 Write-HpStep 'device-recovery session'
 Write-HpNote "harness: $exe"
 Write-HpNote "events:  $eventsFile"
 Write-HpNote ("steps:   {0} takeover(s), {1} unplug(s), {2} default-device change(s), {3} rate change(s)" -f $Takeovers, $Unplugs, $DefaultChanges, $RateChanges)
 Write-HpNote 'The device receives digital silence only. You make every change by hand; the script changes nothing.'
+if ($Simulate) { Write-HpNote 'SIMULATED device (--simulate): a test of this script, never evidence' }
+if ($scripted) { Write-HpNote 'SCRIPTED (-AutoAnswer): the hands-on steps are answered automatically; nothing is changed' }
 
 $session = $null
 function Send-Line([string]$Text) {
@@ -189,23 +208,28 @@ function Send-Mark([string]$Text) {
     Send-Line "mark $Text"
     Write-HpNote "marked: $Text"
 }
-function Wait-Settle([int]$Seconds) {
+function Wait-Settle([int]$Seconds = $script:SettleSeconds) {
     Write-HpNote "waiting $Seconds s for the device manager..."
     Start-Sleep -Seconds $Seconds
 }
 
 $exitCode = 0
+$rigPrepared = $false
 $skipped = New-Object System.Collections.Generic.List[string]
 try {
     Write-HpStep 'step 1: rig check'
-    [void](Invoke-HpRigCheck -Out $Out -Arguments @{ Harness = $exe })
+    $rigArgs = @{ Harness = $exe }
+    if ($Simulate) { $rigArgs['Simulate'] = $true }
+    $rigPrepared = Invoke-HpRigCheck -Out $Out -Arguments $rigArgs
 
     Write-HpStep 'step 2: start the device session'
-    Write-HpNote "command: hp-timing-harness --device-session --out $eventsFile"
+    $sessionArgs = @('--device-session', '--out', $eventsFile)
+    if ($Simulate) { $sessionArgs += '--simulate' }
+    Write-HpNote ("command: hp-timing-harness {0}" -f ($sessionArgs -join ' '))
     if (-not (Confirm-HpStep 'Start it now (digital silence through the default output device)?')) {
         throw 'the device session was not started'
     }
-    $session = Start-HpProcess -FilePath $exe -Arguments @('--device-session', '--out', $eventsFile) -RedirectInput
+    $session = Start-HpProcess -FilePath $exe -Arguments $sessionArgs -RedirectInput
     Start-Sleep -Seconds 3
     if ($session.HasExited) {
         throw "the device session ended at once (exit code $($session.ExitCode)); does this hp-timing-harness have --device-session?"
@@ -223,7 +247,7 @@ try {
         } else {
             Write-HpNote 'Use any application that takes exclusive mode on the interface, start its playback, then stop it.'
         }
-        if (Confirm-HpStep 'Do the takeover steps?') {
+        if (Confirm-HpStep 'Do the takeover steps?' -HandsOn:(-not $exclusiveAllowed)) {
             for ($i = 1; $i -le $Takeovers; $i++) {
                 Send-Mark "takeover $i start"
                 if ($exclusiveAllowed) {
@@ -240,7 +264,7 @@ try {
                 } else {
                     Wait-HpEnter "Takeover $i of ${Takeovers}: start exclusive-mode playback, let it play about 10 s, then stop it."
                 }
-                Wait-Settle 5
+                Wait-Settle
                 Send-Mark "takeover $i end"
             }
         } else { $skipped.Add('takeover') }
@@ -249,13 +273,13 @@ try {
     # --- unplug ---
     if ($Unplugs -gt 0) {
         Write-HpStep "unplug and replug the USB audio interface ($Unplugs times)"
-        if (Confirm-HpStep 'Do the unplug steps?') {
+        if (Confirm-HpStep 'Do the unplug steps?' -HandsOn) {
             for ($i = 1; $i -le $Unplugs; $i++) {
                 Send-Mark "unplug $i start"
                 Wait-HpEnter "Unplug $i of ${Unplugs}: unplug the USB audio interface now and wait about 5 s."
                 Send-Mark "unplug $i unplugged"
                 Wait-HpEnter 'Plug it back in and wait until Windows shows it again (about 10 s).'
-                Wait-Settle 5
+                Wait-Settle
                 Send-Mark "unplug $i end"
             }
         } else { $skipped.Add('unplug') }
@@ -266,12 +290,12 @@ try {
         Write-HpStep "default output device changes ($DefaultChanges)"
         Write-HpNote 'Needs a second output device. Change the default in Settings > System > Sound (Output),'
         Write-HpNote 'or with the speaker icon in the taskbar.'
-        if (Confirm-HpStep 'Is there a second output device, and do the default-device steps?') {
+        if (Confirm-HpStep 'Is there a second output device, and do the default-device steps?' -Key 'secondOutputDevice') {
             for ($i = 1; $i -le $DefaultChanges; $i++) {
                 $toward = if ($i % 2 -eq 1) { 'to the other output device' } else { 'back to the USB audio interface' }
                 Send-Mark "default $i start"
                 Wait-HpEnter "Default change $i of ${DefaultChanges}: make the default output $toward."
-                Wait-Settle 5
+                Wait-Settle
                 Send-Mark "default $i end"
             }
             if ($DefaultChanges % 2 -eq 1) { Wait-HpEnter 'Make the USB audio interface the default output again.' }
@@ -282,8 +306,8 @@ try {
     if ($RateChanges -gt 0) {
         Write-HpStep "device rate changes ($RateChanges)"
         Write-HpNote 'In the Sound control panel: Playback, the interface, Properties, Advanced, Default Format.'
-        if (Confirm-HpStep 'Do the rate steps?') {
-            if (Read-HpYesNo 'Open the Sound control panel now?') {
+        if (Confirm-HpStep 'Do the rate steps?' -HandsOn) {
+            if (-not $scripted -and (Read-HpYesNo 'Open the Sound control panel now?' -Routine)) {
                 $cp = Start-HpProcess -FilePath (Join-Path $env:SystemRoot 'System32\control.exe') -Arguments @('mmsys.cpl')
                 $cp.Dispose()
             }
@@ -291,7 +315,7 @@ try {
                 $rate = if ($i % 2 -eq 1) { '44100 Hz' } else { '48000 Hz' }
                 Send-Mark "rate $i start"
                 Wait-HpEnter "Rate change $i of ${RateChanges}: set the Default Format to $rate and press Apply."
-                Wait-Settle 5
+                Wait-Settle
                 Send-Mark "rate $i end"
             }
             if ($RateChanges % 2 -eq 1) { Wait-HpEnter 'Set the Default Format back to 48000 Hz and press Apply.' }
@@ -317,6 +341,9 @@ try {
 
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("device-recovery session, $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')), commit $(Get-HpCommit)")
+$lines.Add(("rig prepared: {0} (rig\rig.txt)" -f $(if ($rigPrepared -and -not $Simulate -and -not $scripted) { 'yes' } else { 'NO (not evidence)' })))
+if ($Simulate) { $lines.Add('SIMULATED device (--simulate): a test of this script, not evidence') }
+if ($scripted) { $lines.Add('SCRIPTED (-AutoAnswer): no change was made by hand, not evidence') }
 foreach ($s in $skipped) { $lines.Add("skipped: $s") }
 if (Test-Path -LiteralPath $eventsFile) {
     $s = Get-RecoverySummary $eventsFile

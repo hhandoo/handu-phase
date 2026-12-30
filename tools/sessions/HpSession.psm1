@@ -16,6 +16,10 @@
 Set-StrictMode -Version 3.0
 
 $script:AssumeYes = $false
+# Answers given up front by run-all.ps1 (HP_SESSION_ANSWERS names a JSON file), and the scripted
+# test mode (-AutoAnswer, or "scripted": true in the answers file).
+$script:Answers = $null
+$script:Scripted = $false
 
 # The High performance plan that ships with Windows.
 $script:HighPerformanceGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
@@ -25,6 +29,50 @@ function Set-HpAssumeYes {
     param([bool]$Value)
     $script:AssumeYes = $Value
 }
+
+function Initialize-HpAnswers {
+    <#
+    Reads the answers file named by HP_SESSION_ANSWERS, if the variable is set. run-all.ps1 sets
+    it for its child sessions only, so that they ask nothing it has already asked. With answers:
+    routine "go ahead with this step?" questions (Confirm-HpStep without -Key) are answered yes;
+    a question with a -Key takes the answer of that key; every other question (hands-on steps:
+    unplug now, what did the screen reader say) is still asked. Answers never make a result
+    count as prepared: rig-check still judges every check it can read.
+    #>
+    $path = $env:HP_SESSION_ANSWERS
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "HP_SESSION_ANSWERS names a file that does not exist: $path"
+    }
+    $obj = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $h = @{}
+    foreach ($p in $obj.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    $script:Answers = $h
+    if ($h.ContainsKey('scripted') -and $h['scripted'] -eq $true) { $script:Scripted = $true }
+}
+
+function Test-HpAnswers {
+    <# True when the session runs with answers given up front (HP_SESSION_ANSWERS). #>
+    return ($null -ne $script:Answers)
+}
+
+function Get-HpAnswer {
+    <# The up-front answer for -Key, or $null when there is none. #>
+    param([Parameter(Mandatory)][string]$Key)
+    if ($null -eq $script:Answers -or -not $script:Answers.ContainsKey($Key)) { return $null }
+    return $script:Answers[$Key]
+}
+
+function Set-HpScripted {
+    <#
+    Scripted test mode (-AutoAnswer): every question, hands-on ones included, takes its default
+    answer without waiting. For end-to-end tests of the scripts only; never evidence.
+    #>
+    param([bool]$Value)
+    $script:Scripted = $Value
+}
+
+function Test-HpScripted { return $script:Scripted }
 
 function Write-HpStep {
     param([Parameter(Mandatory)][string]$Text)
@@ -46,10 +94,28 @@ function Confirm-HpStep {
     <#
     Asks "Proceed? [y]es / [s]kip / [q]uit". Returns $true for yes, $false for skip; throws
     "aborted by the person running the session" for quit. With Set-HpAssumeYes it returns $true.
+    With up-front answers (run-all): a question with -Key takes that answer; one without -Key is
+    a routine step and is answered yes, except a -HandsOn question (the person may have to skip
+    a hands-on step at the machine), which is still asked. In scripted mode it returns $true.
     #>
-    param([Parameter(Mandatory)][string]$Question)
+    param([Parameter(Mandatory)][string]$Question, [string]$Key, [switch]$HandsOn)
     if ($script:AssumeYes) {
         Write-Host "   $Question [y/s/q] y (assumed)"
+        return $true
+    }
+    if ($null -ne $script:Answers) {
+        if ($Key -and $script:Answers.ContainsKey($Key)) {
+            $v = ($script:Answers[$Key] -eq $true)
+            Write-Host "   $Question [y/s/q] $(if ($v) { 'y' } else { 's' }) (answered at the start of run-all)"
+            return $v
+        }
+        if (-not $Key -and -not $HandsOn) {
+            Write-Host "   $Question [y/s/q] y (routine step, answered by run-all)"
+            return $true
+        }
+    }
+    if ($script:Scripted) {
+        Write-Host "   $Question [y/s/q] y (scripted)"
         return $true
     }
     while ($true) {
@@ -64,10 +130,29 @@ function Confirm-HpStep {
 }
 
 function Read-HpYesNo {
-    <# A plain yes/no question; returns $true or $false. With Set-HpAssumeYes it returns $Default. #>
-    param([Parameter(Mandatory)][string]$Question, [bool]$Default = $true)
+    <#
+    A plain yes/no question; returns $true or $false. With Set-HpAssumeYes it returns $Default.
+    With up-front answers: the answer of -Key if there is one; -Routine questions get $Default;
+    any other question is still asked (hands-on and factual questions). Scripted: $Default.
+    #>
+    param([Parameter(Mandatory)][string]$Question, [bool]$Default = $true, [string]$Key, [switch]$Routine)
     if ($script:AssumeYes) {
         Write-Host "   $Question [y/n] $(if ($Default) { 'y' } else { 'n' }) (assumed)"
+        return $Default
+    }
+    if ($null -ne $script:Answers) {
+        if ($Key -and $script:Answers.ContainsKey($Key)) {
+            $v = ($script:Answers[$Key] -eq $true)
+            Write-Host "   $Question [y/n] $(if ($v) { 'y' } else { 'n' }) (answered at the start of run-all)"
+            return $v
+        }
+        if ($Routine) {
+            Write-Host "   $Question [y/n] $(if ($Default) { 'y' } else { 'n' }) (routine step, answered by run-all)"
+            return $Default
+        }
+    }
+    if ($script:Scripted) {
+        Write-Host "   $Question [y/n] $(if ($Default) { 'y' } else { 'n' }) (scripted)"
         return $Default
     }
     while ($true) {
@@ -81,9 +166,19 @@ function Read-HpYesNo {
 }
 
 function Read-HpText {
-    param([Parameter(Mandatory)][string]$Question, [string]$Default = '')
+    <# A free-text question. Up-front answer of -Key if there is one; scripted: $Default. #>
+    param([Parameter(Mandatory)][string]$Question, [string]$Default = '', [string]$Key)
     if ($script:AssumeYes) {
         Write-Host "   $Question $Default (assumed)"
+        return $Default
+    }
+    if ($null -ne $script:Answers -and $Key -and $script:Answers.ContainsKey($Key)) {
+        $v = [string]$script:Answers[$Key]
+        Write-Host "   $Question $v (answered at the start of run-all)"
+        return $v
+    }
+    if ($script:Scripted) {
+        Write-Host "   $Question $Default (scripted)"
         return $Default
     }
     $answer = Read-Host "   $Question"
@@ -92,12 +187,69 @@ function Read-HpText {
 }
 
 function Wait-HpEnter {
+    <# A hands-on step: always waits for Enter, also with up-front answers (not when scripted). #>
     param([Parameter(Mandatory)][string]$Text)
     if ($script:AssumeYes) {
         Write-Host "   $Text (continuing)"
         return
     }
+    if ($script:Scripted) {
+        Write-Host "   $Text (scripted: continuing)"
+        return
+    }
     if ($null -eq (Read-Host "   $Text Press Enter when done")) { throw 'no answer (end of input)' }
+}
+
+function Test-HpAnswerFromFile {
+    <#
+    True when the up-front answer of -Key came from an answers file written in advance
+    (run-all -Answers), not typed at the machine at the start of run-all.
+    #>
+    param([Parameter(Mandatory)][string]$Key)
+    $f = Get-HpAnswer 'answersFromFile'
+    return ($null -ne $f -and @($f) -contains $Key)
+}
+
+# --- boots in which the application was started -------------------------------------------------
+# One record per user, shared by every output folder and every mode (real, simulated, dry run),
+# so that a test run cannot leave a warm boot that a real cold start would take for a cold one.
+
+function Get-HpBootKey {
+    <# The time of the last boot, UTC, as yyyy-MM-ddTHH:mm:ssZ. #>
+    $os = Get-CimInstance Win32_OperatingSystem
+    return $os.LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function Get-HpAppBootsFile {
+    return (Join-Path $env:LOCALAPPDATA 'handuPHASE-sessions\app-started-boots.txt')
+}
+
+function Add-HpAppStartedBoot {
+    <#
+    Records that handuphase is about to be started (or was started) in this boot, with -What
+    saying by whom. Call it just before the application starts.
+    #>
+    param([Parameter(Mandatory)][string]$What)
+    $file = Get-HpAppBootsFile
+    $dir = Split-Path -Parent $file
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    $line = "{0}`t{1}`t{2}" -f (Get-HpBootKey), (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), ($What -replace '\s+', ' ')
+    Add-Content -LiteralPath $file -Value $line -Encoding ASCII
+}
+
+function Get-HpAppStartedBoot {
+    <#
+    The first record of an application start in this boot ("<time> by <what>"), or $null when
+    none is recorded.
+    #>
+    $file = Get-HpAppBootsFile
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    $key = Get-HpBootKey
+    foreach ($l in @(Get-Content -LiteralPath $file)) {
+        $f = $l -split "`t"
+        if ($f.Count -ge 3 -and $f[0] -eq $key) { return ('{0} by {1}' -f $f[1], $f[2]) }
+    }
+    return $null
 }
 
 function New-HpOutDir {
@@ -153,8 +305,12 @@ function New-HpStartInfo {
     $psi.UseShellExecute = $false
     $psi.WorkingDirectory = (Get-Location).Path
     foreach ($key in $Environment.Keys) {
-        # Only the child process sees these.
-        $psi.EnvironmentVariables[$key] = [string]$Environment[$key]
+        # Only the child process sees these. A value of $null removes the variable for the child.
+        if ($null -eq $Environment[$key]) {
+            $psi.EnvironmentVariables.Remove($key)
+        } else {
+            $psi.EnvironmentVariables[$key] = [string]$Environment[$key]
+        }
     }
     if ($RedirectOutput) {
         $psi.RedirectStandardOutput = $true
@@ -355,7 +511,8 @@ function Invoke-HpRigCheck {
     <#
     Runs rig-check.ps1 into <Out>\rig, in its own PowerShell process on this console, and
     returns $true if the rig is prepared (every check met; a check that cannot be read makes it
-    not prepared). If it is not, asks whether to go on (the results are then not evidence).
+    not prepared). If it is not, asks whether to go on (the results are then not evidence; with
+    up-front answers, the answer "continueIfNotPrepared" decides).
     The power plan is recorded but judged by the session itself, during its runs
     (Test-HpHighPerformance). -Arguments: more rig-check parameters (a value of $true is a
     switch).
@@ -383,11 +540,13 @@ function Invoke-HpRigCheck {
     $prepared = ($code -eq 0)
     if (-not $prepared) {
         Write-HpWarn "the rig is not prepared (see $rigOut\rig.txt); results of this session are not evidence"
-        if (-not (Confirm-HpStep 'Continue anyway?')) {
+        if (-not (Confirm-HpStep 'Continue anyway?' -Key 'continueIfNotPrepared')) {
             throw 'stopped: the rig is not prepared'
         }
     }
     return $prepared
 }
+
+Initialize-HpAnswers
 
 Export-ModuleMember -Function *-Hp*
