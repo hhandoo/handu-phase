@@ -15,7 +15,8 @@ graph ahead of time, without a redesign.
 1. **Threads:** a UI thread; a non-real-time graph-compiler thread; a non-real-time reclaimer; the
    audio callback thread, which also works on the graph; up to N-1 real-time worker threads that
    join the operating system's pro-audio scheduling class, where N counts the physical cores of
-   the fastest class (on a hybrid processor, no workers on efficiency cores and one per core);
+   the fastest class (on a hybrid processor the count leaves out efficiency cores and second
+   hardware threads; the workers are sized to those cores, not pinned to them);
    disk-prefetch and record-writer threads; a waveform-peak builder; and job threads for long,
    cancellable operations with progress.
 2. **Graph updates:** an immutable render plan is built off the audio thread from an immutable

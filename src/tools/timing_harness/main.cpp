@@ -14,8 +14,9 @@
 //     by default; exclusive mode needs --mode exclusive and HP_ALLOW_EXCLUSIVE_TEST=1;
 //   * renders the "mix" graph with the Windows worker pool; the device receives DIGITAL SILENCE
 //     only (OutputPolicy::Silence): the engine output never reaches the speakers. The pool has
-//     --workers helpers, by default win::default_worker_count() (one per physical performance
-//     core besides the audio thread's); a block wakes at most the plan's parallelism minus one;
+//     --workers helpers, by default win::default_worker_count() (as many as there are physical
+//     performance cores besides the audio thread's; not pinned to them); a block wakes at most
+//     the plan's parallelism minus one;
 //   * while it plays, a non-real-time thread alternately inserts and removes a processing node
 //     (--edits times, evenly spread), compiling and publishing a new render plan each time;
 //   * counts late starts, deadline misses and discontinuities (engine xrun counter), device
@@ -216,6 +217,8 @@ struct RunResult {
     std::uint64_t helpers_offered = 0;
     std::uint64_t helper_joins = 0;
     std::uint64_t wakeup_calls = 0;
+    std::uint64_t serial_runs = 0;
+    std::uint64_t late_wakeups = 0;
     std::uint32_t parallelism = 0;
     audio::StreamCounters stream;
     audio::ManagerMetrics manager;
@@ -394,6 +397,8 @@ RunResult run_once(const Options& o, unsigned index) {
     const std::uint64_t offered_baseline = stats.helpers_offered();
     const std::uint64_t joins_baseline = stats.helper_joins();
     const std::uint64_t notifies_baseline = stats.notifies();
+    const std::uint64_t serial_baseline = stats.serial_runs();
+    const std::uint64_t late_baseline = stats.late_wakeups();
     audio::StreamCounters stream_baseline;
     std::uint32_t losses_baseline = 0;
     if (!o.simulate) {
@@ -424,6 +429,8 @@ RunResult run_once(const Options& o, unsigned index) {
     r.helpers_offered = stats.helpers_offered() - offered_baseline;
     r.helper_joins = stats.helper_joins() - joins_baseline;
     r.wakeup_calls = stats.notifies() - notifies_baseline;
+    r.serial_runs = stats.serial_runs() - serial_baseline;
+    r.late_wakeups = stats.late_wakeups() - late_baseline;
     if (o.simulate) {
         stop_sim.store(true, std::memory_order_release);
         sim.join();
@@ -483,7 +490,8 @@ int main(int argc, char** argv) {
                   << r.stream.wait_timeouts << ", stream losses " << r.manager.losses << ", non-silent device blocks "
                   << r.stream.nonzero_output_blocks << " -> " << (r.passed ? "PASS" : "FAIL") << "\n"
                   << "  pool: runs " << r.pool_runs << ", helpers offered " << r.helpers_offered << ", helper joins "
-                  << r.helper_joins << ", wake-up calls " << r.wakeup_calls << "\n";
+                  << r.helper_joins << ", wake-up calls " << r.wakeup_calls << ", late wake-ups " << r.late_wakeups
+                  << ", serial runs (a helper still inside the previous run) " << r.serial_runs << "\n";
         if (r.passed) {
             ++passed;
         }

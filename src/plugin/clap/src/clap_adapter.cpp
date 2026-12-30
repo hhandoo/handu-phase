@@ -1109,7 +1109,9 @@ private:
                 PoolJob& job = instance->pool_job_;
                 job.bind(instance->plugin_, instance->thread_pool_);
                 job.reset(tasks);
-                pool->run(job);
+                // The caller takes one task, so a request never needs more than tasks - 1 helpers
+                // (the pool caps this at its size); one task runs on the caller alone.
+                pool->run(job, tasks > 1 ? tasks - 1 : 0u);
                 job.wait_complete();
                 pool_busy().clear(std::memory_order_release);
                 return true;

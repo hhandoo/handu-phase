@@ -27,9 +27,15 @@ timing goal for live graph edits needs the reference machine. `hp-timing-harness
 for it but **has not yet been run there**, and results from any other machine (including its
 `--simulate` mode) are not evidence. The guided recovery session with real devices is also
 still open. The helper wake-up fix (a block wakes only the helpers its plan can use, chains
-render without the pool, and the default helper count leaves out efficiency cores and
-second hardware threads) came from the M2.1 timing run, which traced missed deadlines to
-pre-empted helpers when every helper was woken for every block.
+render without the pool, and the default helper count is sized to the performance cores,
+leaving out efficiency cores and second hardware threads; helpers are not pinned to cores)
+came from the M2.1 timing run, which traced missed deadlines to pre-empted helpers when every
+helper was woken for every block. Short runs are not enough to show that the misses are gone:
+a 10-minute comparison run with the new default helper count is still to do. The fix lowers the
+chance of a stall but does not remove it: a pre-empted helper holding a node still holds up the
+block, and a plan as wide as the helper count still wakes every helper. Each chosen helper that
+has parked costs the audio thread one wake-up call, so when the helpers' spin window is shorter
+than the callback period a block makes up to one call per chosen helper.
 
 ### M2.5 status
 

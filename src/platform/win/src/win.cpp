@@ -137,16 +137,22 @@ unsigned performance_logical_processors() {
     return hw != 0 ? hw : 1;
 }
 
-unsigned default_worker_count() {
-    const ProcessorTopology topology = processor_topology();
+unsigned default_worker_count(const ProcessorTopology& topology, unsigned hardware_threads) noexcept {
     unsigned logical = topology.performance_logical;
     unsigned cores = topology.performance_cores;
     if (logical == 0) {
-        logical = std::thread::hardware_concurrency();
-        cores = logical;
+        // Unknown topology: assume simultaneous multithreading rather than one helper per
+        // hardware thread, which is what caused the misses of M2.1.
+        logical = hardware_threads;
+        cores = hardware_threads / 2;
     }
     const unsigned threads = logical < cores ? logical : cores;
-    return threads > 1 ? threads - 1 : 0;
+    const unsigned helpers = threads > 1 ? threads - 1 : 0;
+    return helpers < kMaxDefaultWorkers ? helpers : kMaxDefaultWorkers;
+}
+
+unsigned default_worker_count() {
+    return default_worker_count(processor_topology(), std::thread::hardware_concurrency());
 }
 
 // ---- worker pool --------------------------------------------------------------------------------

@@ -103,7 +103,39 @@ TEST_CASE("processor_topology finds the highest efficiency class and derives the
         CHECK(t.performance_cores < t.cores);
     }
     CHECK(win::performance_logical_processors() == t.performance_logical);
-    CHECK(win::default_worker_count() == std::min(t.performance_logical, t.performance_cores) - 1);
+    CHECK(win::default_worker_count() == win::default_worker_count(t, 0));
+}
+
+TEST_CASE("default_worker_count follows the performance cores", "[platform][win]") {
+    const auto topo = [](unsigned logical, unsigned cores, unsigned p_logical, unsigned p_cores, unsigned classes) {
+        win::ProcessorTopology t;
+        t.logical = logical;
+        t.cores = cores;
+        t.performance_logical = p_logical;
+        t.performance_cores = p_cores;
+        t.classes = classes;
+        return t;
+    };
+    // 8 performance cores with two threads each plus 4 efficiency cores: one helper per
+    // performance core besides the audio thread's.
+    CHECK(win::default_worker_count(topo(20, 12, 16, 8, 2), 20) == 7);
+    // Not hybrid, with simultaneous multithreading: every core is in the one class.
+    CHECK(win::default_worker_count(topo(16, 8, 16, 8, 1), 16) == 7);
+    // Not hybrid, one thread per core.
+    CHECK(win::default_worker_count(topo(6, 6, 6, 6, 1), 6) == 5);
+    // One core: no helpers.
+    CHECK(win::default_worker_count(topo(2, 1, 2, 1, 1), 2) == 0);
+    CHECK(win::default_worker_count(topo(1, 1, 1, 1, 1), 1) == 0);
+    // Many cores: capped.
+    CHECK(win::default_worker_count(topo(128, 64, 128, 64, 1), 128) == win::kMaxDefaultWorkers);
+    // Topology unavailable: assume two threads per core.
+    const win::ProcessorTopology unknown;
+    CHECK(win::default_worker_count(unknown, 20) == 9);
+    CHECK(win::default_worker_count(unknown, 4) == 1);
+    CHECK(win::default_worker_count(unknown, 2) == 0);
+    CHECK(win::default_worker_count(unknown, 1) == 0);
+    CHECK(win::default_worker_count(unknown, 0) == 0);
+    CHECK(win::default_worker_count(unknown, 200) == win::kMaxDefaultWorkers);
 }
 
 TEST_CASE("WinWorkerPool starts helpers, registers them and runs jobs on all of them", "[platform][win][threads]") {
