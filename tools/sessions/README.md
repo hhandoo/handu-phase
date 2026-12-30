@@ -118,7 +118,9 @@ hp-timing-harness --device-session --out FILE.csv
 ```
 
 It plays digital silence through the device manager and appends one CSV row per device-manager
-event (`utc`, `kind`, `detail`, and the stream state) until it reads the line `quit` on its
+event (`utc_iso8601`, `qpc_ticks`, `kind`, `detail`, `stream_state`, the stream's rate and period
+and the running loss, recovery and underrun counters; see docs/building.md) until it reads the
+line `quit` on its
 standard input; a line `mark TEXT` writes a marker row. The script marks the start and end of
 every step (`mark unplug 3 start`, `mark unplug 3 end`) and asks you to make the change in
 between: a takeover by an exclusive-mode stream (a second harness in exclusive mode for 10 s if

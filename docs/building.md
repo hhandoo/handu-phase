@@ -343,6 +343,33 @@ at the same time. For example:
 hp-timing-harness --period 480 --events timing-events.csv
 ```
 
+The device session records how the device manager handles device trouble, for the guided
+recovery session (`tools/sessions/device-recovery-session.ps1`, see
+[measurements/rig.md](measurements/rig.md)):
+
+```powershell
+hp-timing-harness --device-session --out device-events.csv [--device ID] [--mode shared|exclusive] [--period N] [--rate HZ]
+```
+
+It makes no timing runs and publishes no edits. It opens the default output device (or
+`--device`) through the device manager, at the device's own rate and period unless `--rate` and
+`--period` are given, and plays digital silence through the normal engine until a line `quit`
+arrives on standard input or the input ends. A line `mark <text>` adds a marker row. Standard
+input is read on its own thread, never on the audio thread. The CSV file is replaced when the
+session starts and flushed after every row, so a crash keeps what was written. Its columns are
+`utc_iso8601`, `qpc_ticks`, `kind`, `detail`, `stream_state` (the device manager's state when the
+row was written), `rate` and `period` (of the running stream; empty when none runs), and the
+running counters `recoveries`, `losses` and `underruns` (summed over the streams opened in turn).
+There is one row per device-manager notice (`kind` is `started`, `lost`, `recovered`,
+`rate-changed`, `device-changed`, `open-failed`, `failed` or `stopped`), per change of the
+manager's state (`state`), per rise of the underrun count (`underrun`) and per marker (`mark`),
+between a `session-start` and a `session-end` row. A notice's time is the device manager's, to the
+millisecond. When the session ends it prints a summary: the rows of each kind, the counters, the
+longest outage and the last state. Exclusive mode needs `HP_ALLOW_EXCLUSIVE_TEST=1`, as for timing
+runs. `--simulate` runs the session on the simulated device, as the smoke test does. Exit codes: 0
+when the session ended on `quit` or the end of the input, 2 for a usage error or a file that
+cannot be written.
+
 ## Audio device tests
 
 The Windows platform tests open the default output device in shared mode and play one second of

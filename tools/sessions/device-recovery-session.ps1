@@ -75,7 +75,7 @@ function Read-DeviceEvents([string]$Path) {
     }
     foreach ($r in $rows) {
         [pscustomobject]@{
-            Utc = [string]$r.utc
+            Utc = $(if ($r.PSObject.Properties['utc_iso8601']) { [string]$r.utc_iso8601 } else { [string]$r.utc })
             Kind = ([string]$r.kind).Trim().ToLowerInvariant()
             Detail = ([string]$r.detail).Trim()
             State = $(if ($stateColumn) { ([string]$r.$stateColumn).Trim() } else { '' })

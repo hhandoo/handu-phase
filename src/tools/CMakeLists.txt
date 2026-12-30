@@ -11,9 +11,11 @@ hp_target_defaults(hp_render_cli)
 # Shipped (tools/release/deploy.py installs the "runtime" component into the package root).
 install(TARGETS hp_render_cli RUNTIME DESTINATION "." COMPONENT runtime)
 
-# The operating-system-free parts of the timing harness's event log (unit tested on every
-# platform in tests/harness).
+# The operating-system-free parts of the timing harness: its event log and the parsing and CSV
+# rows of its device session (unit tested on every platform in tests/harness).
 add_library(hp_timing_events STATIC
+    timing_harness/device_session.cpp
+    timing_harness/device_session.hpp
     timing_harness/timing_events.cpp
     timing_harness/timing_events.hpp)
 target_include_directories(hp_timing_events PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/timing_harness")

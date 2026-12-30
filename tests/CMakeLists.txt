@@ -113,8 +113,9 @@ if(TARGET hp::update_probe_win)
         PROPERTIES TIMEOUT 120)
 endif()
 
-# hp-timing-harness event log (the OS-free part of the harness, every platform).
-add_executable(hp_timing_events_tests harness/test_timing_events.cpp)
+# hp-timing-harness event log and device-session helpers (the OS-free part of the harness, every
+# platform).
+add_executable(hp_timing_events_tests harness/test_timing_events.cpp harness/test_device_session.cpp)
 target_link_libraries(hp_timing_events_tests PRIVATE hp_timing_events Catch2::Catch2WithMain)
 hp_target_defaults(hp_timing_events_tests)
 set_target_properties(hp_timing_events_tests PROPERTIES FOLDER "tests")
@@ -422,8 +423,20 @@ if(TARGET hp_timing_harness)
                 "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hp_timing_events"
                 "-DARGS=${HP_HARNESS_SIMULATE};--simulate-stall;200"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/harness/hp_timing_events_files.cmake")
+    # The device session on the simulated device: "mark x" and "quit" on standard input give a
+    # CSV file with the header and the marker row; it needs --out and refuses timing-run options.
+    add_test(NAME tools.hp-timing-harness.device-session
+        COMMAND ${CMAKE_COMMAND} "-DHP_TIMING_HARNESS=$<TARGET_FILE:hp_timing_harness>"
+                "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hp_device_session"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/harness/hp_device_session.cmake")
+    add_test(NAME tools.hp-timing-harness.device-session-usage
+        COMMAND hp_timing_harness --device-session --simulate)
+    add_test(NAME tools.hp-timing-harness.device-session-timing-option
+        COMMAND hp_timing_harness --device-session --simulate --out unused.csv --runs 2)
+    set_tests_properties(tools.hp-timing-harness.device-session-usage
+                         tools.hp-timing-harness.device-session-timing-option PROPERTIES WILL_FAIL TRUE)
     set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall
-                         tools.hp-timing-harness.events PROPERTIES
+                         tools.hp-timing-harness.events tools.hp-timing-harness.device-session PROPERTIES
         TIMEOUT 60
         RUN_SERIAL TRUE)
 endif()
