@@ -310,6 +310,38 @@ paced by a high-resolution timer to check the harness itself; such runs are not 
 they are judged like real ones, so they pass on an idle machine and fail on late callbacks or
 missed deadlines (`--simulate-stall MS` stalls the simulated device once per run to show that).
 
+To find the cause of an intermittent failure, the harness also logs every late start, deadline
+miss and discontinuity with the performance-counter (QPC) tick at which it was reported, the QPC
+tick at which its callback woke up and the callback's budget, its timeline position and its size,
+and it records the longest callback, the longest wake-to-wake interval and a histogram of callback
+durations. After each run it prints the counts, the largest `late_by` and `over_by` and the ten
+largest events with their local time of day. `--events FILE` writes every event of all runs to
+the CSV file `FILE` (one row per event; the `run` column holds the run number) and one row per run
+to `FILE` with its extension replaced by `.summary.csv`, with the run's start and end in both
+clocks, the counters, the maxima and the histogram. Both files are replaced when the harness
+starts.
+
+In the events file, `qpc_ticks` is when the event was reported and `wake_qpc` when its callback
+woke up, so the audio thread's window to examine runs from `wake_qpc` to the end of render. A late
+start is reported just after the late wake-up and was due `magnitude_ms` before `wake_qpc`. A
+deadline miss is reported at the end of render, `qpc_ticks`, which is `magnitude_ms` after the
+deadline at `wake_qpc` plus `budget_ms`. `wake_qpc` and `budget_ms` are empty when the device did
+not measure them. In the summary, `callbacks` counts the blocks rendered in the measured interval
+(after the stream has settled) and `timed_callbacks` those of them with a wake-up tick; the event
+counts and `events_logged` plus `events_dropped` cover the same events. The duration histogram counts blocks: after an
+underrun a wake-up can render several blocks, all timed from the shared wake-up tick, so a later
+block's duration includes the blocks rendered before it.
+
+Event times are converted to UTC with microsecond resolution from a QPC and
+`GetSystemTimePreciseAsFileTime` pair read at the start of each run, extrapolated from that pair
+only (the end pair shows the drift between the two clocks, `clock_drift_us`). The raw QPC ticks
+are the exact key: they match the default clock of a Windows Performance Recorder trace recorded
+at the same time. For example:
+
+```powershell
+hp-timing-harness --period 480 --events timing-events.csv
+```
+
 ## Audio device tests
 
 The Windows platform tests open the default output device in shared mode and play one second of
