@@ -30,8 +30,7 @@ still open. The helper wake-up fix (a block wakes only the helpers its plan can 
 render without the pool, and the default helper count is sized to the performance cores,
 leaving out efficiency cores and second hardware threads; helpers are not pinned to cores)
 came from the M2.1 timing run, which traced missed deadlines to pre-empted helpers when every
-helper was woken for every block. Short runs are not enough to show that the misses are gone:
-a 10-minute comparison run with the new default helper count is still to do. The fix lowers the
+helper was woken for every block. The fix lowers the
 chance of a stall but does not remove it: a pre-empted helper holding a node still holds up the
 block, and a plan as wide as the helper count still wakes every helper. Each chosen helper that
 has parked costs the audio thread one wake-up call, so when the helpers' spin window is shorter
@@ -50,9 +49,13 @@ not the reference machine, so not evidence) with the gate: the plain graph ran e
 the audio thread with no xruns; a 32 x 400 us graph (about 12.8 ms of node work per 10 ms
 block, which one thread cannot finish in time) rendered every block in parallel with no
 deadline misses in two runs, one of which had 4 late starts while the helpers kept the machine
-busy; and a 3 ms insert node switched the gate 20 times over 20 edits with no xruns. These
-runs say little about a failure rate as low as the earlier run's: the 10-minute run with the
-gate, the acceptance criterion, is still to do.
+busy; and a 3 ms insert node switched the gate 20 times over 20 edits with no xruns. Ten-minute
+device runs with the gate then passed with no xruns, with the default and with 19 helpers on the
+plain graph and with a heavier graph rendered in parallel; before the fixes the same run had
+19 to 35 deadline misses. These runs are recorded in
+[measurements/m2.1-timing.md](measurements/m2.1-timing.md) as a RIG-A substitute at a 480-frame
+period; they are not evidence, and the gate stays open until the runs are made on the reference
+machine at 256 frames.
 
 ### M2.5 status
 
@@ -72,7 +75,7 @@ substitute for RIG-B (one 3840x2160 monitor at 175 %, discrete GPU); they meet t
 - Screen-reader sessions with Narrator and NVDA, for the project owner; the accessibility tree is
   checked by the UI tests only.
 
-**Open:** the CI job `windows-ui` has not yet passed on GitHub. It installs Qt with
+The CI job `windows-ui` passes on GitHub. It installs Qt with
 `tools/ci/fetch_qt.py`, which downloads only the archives pinned by SHA-256 in
 `tools/ci/qt-6.12.1-msvc2022_64.json` and checks every digest before extracting anything; no
 package index is involved.
@@ -103,7 +106,7 @@ package index is involved.
   system resolver makes on the application's behalf, so the gate "with the update check off, no
   connections are made" stays open until the packet capture (BLOCKED, below) is done.
 - CI: the job `release-dry-run` runs the dry run without the UI on every push, and `windows-ui`
-  runs it with the UI; neither has run on GitHub yet.
+  runs it with the UI; both pass on GitHub.
 
 **BLOCKED:**
 
