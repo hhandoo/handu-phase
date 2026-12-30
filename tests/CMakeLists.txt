@@ -112,6 +112,15 @@ if(TARGET hp::update_probe_win)
         PROPERTIES TIMEOUT 120)
 endif()
 
+# hp-timing-harness event log (the OS-free part of the harness, every platform).
+add_executable(hp_timing_events_tests harness/test_timing_events.cpp)
+target_link_libraries(hp_timing_events_tests PRIVATE hp_timing_events Catch2::Catch2WithMain)
+hp_target_defaults(hp_timing_events_tests)
+set_target_properties(hp_timing_events_tests PROPERTIES FOLDER "tests")
+catch_discover_tests(hp_timing_events_tests
+    DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX "tools.timing_events.")
+
 # ---- test plugins -------------------------------------------------------------------------------
 # Built from tests/plugins/test_plugins.cpp in several variants (see that file). They stand in for
 # third-party plugins, so they do not get the /DEPENDENTLOADFLAG link option (HpHardening.cmake).
@@ -397,8 +406,8 @@ add_test(NAME tools.hp-render.usage-error COMMAND hp_render_cli --graph mix)
 set_tests_properties(tools.hp-render.usage-error PROPERTIES WILL_FAIL TRUE)
 
 # hp-timing-harness smoke checks with the simulated device (no audio device is opened): a run on
-# an idle machine passes, and a run whose device thread stalls once fails with a late start. The
-# period is long enough (21 ms) for a loaded test machine to keep up.
+# an idle machine passes, and a run whose device thread stalls once fails with a late start, which
+# the event log records. The period is long enough (21 ms) for a loaded test machine to keep up.
 if(TARGET hp_timing_harness)
     set(HP_HARNESS_SIMULATE --simulate --runs 1 --seconds 2 --edits 4 --period 1024 --workers 1)
     add_test(NAME tools.hp-timing-harness.simulate COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE})
@@ -406,7 +415,14 @@ if(TARGET hp_timing_harness)
         COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE} --simulate-stall 200)
     set_tests_properties(tools.hp-timing-harness.simulate-stall PROPERTIES
         PASS_REGULAR_EXPRESSION "late starts [1-9][0-9]*,.* -> FAIL")
-    set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall PROPERTIES
+    # The stalled run's late start appears in the event log, its summary and the CSV files.
+    add_test(NAME tools.hp-timing-harness.events
+        COMMAND hp_timing_harness ${HP_HARNESS_SIMULATE} --simulate-stall 200
+                --events "${CMAKE_CURRENT_BINARY_DIR}/hp_timing_events.csv")
+    set_tests_properties(tools.hp-timing-harness.events PROPERTIES
+        PASS_REGULAR_EXPRESSION "late_start [1-9][0-9]*,.*largest events.*events written to")
+    set_tests_properties(tools.hp-timing-harness.simulate tools.hp-timing-harness.simulate-stall
+                         tools.hp-timing-harness.events PROPERTIES
         TIMEOUT 60
         RUN_SERIAL TRUE)
 endif()

@@ -310,6 +310,23 @@ paced by a high-resolution timer to check the harness itself; such runs are not 
 they are judged like real ones, so they pass on an idle machine and fail on late callbacks or
 missed deadlines (`--simulate-stall MS` stalls the simulated device once per run to show that).
 
+To find the cause of an intermittent failure, the harness also logs every late start, deadline
+miss and discontinuity with the performance-counter (QPC) tick at which it was reported, its
+timeline position and its size, and it records the longest callback, the longest wake-to-wake
+interval and a histogram of callback durations. After each run it prints the counts, the largest
+`late_by` and `over_by` and the ten largest events with their local time of day. `--events FILE`
+writes every event of all runs to the CSV file `FILE` (one row per event; the `run` column holds
+the run number) and one row per run to `FILE` with its extension replaced by `.summary.csv`, with
+the run's start and end in both clocks, the counters, the maxima and the histogram. Both files are
+replaced when the harness starts. Event times are converted to UTC with microsecond resolution
+from a QPC and `GetSystemTimePreciseAsFileTime` pair read at the start of each run; the CSV files
+are meant for matching the events with a performance trace (for example a Windows Performance
+Recorder trace) recorded at the same time:
+
+```powershell
+hp-timing-harness --period 480 --events timing-events.csv
+```
+
 ## Audio device tests
 
 The Windows platform tests open the default output device in shared mode and play one second of
