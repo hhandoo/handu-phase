@@ -141,6 +141,11 @@ struct Project {
     std::vector<Track> tracks;
     Extension ext = Json::object();        ///< unknown members of "project"
     Extension header_ext = Json::object(); ///< unknown members of the document root
+    /// Not stored. Set by load_document() for a document of a newer schema (see
+    /// LoadResult::read_only); serialize_document(), and so every save and snapshot, refuses such
+    /// a project with LoadError::too_new. A caller that deliberately converts the project to this
+    /// build's schema (accepting that it is then written as that schema) clears it first.
+    bool read_only = false;
 };
 
 /// True if `id` is a valid entity ID.

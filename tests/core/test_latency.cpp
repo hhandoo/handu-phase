@@ -218,6 +218,30 @@ TEST_CASE("the engine counts callbacks that overrun their budget", "[engine][xru
     CHECK(c.total() == c.deadline_misses + c.late_starts + c.discontinuities());
 }
 
+TEST_CASE("a saturated budget never reads as a missed deadline", "[engine][xrun][deadline]") {
+    XrunCounter counter;
+    ScriptedClock clock;
+    EngineConfig config;
+    config.xrun = &counter;
+    config.clock_now = &ScriptedClock::read;
+    config.clock_context = &clock;
+    Engine engine(config);
+    engine.publish(silence_plan());
+    std::vector<float> a(64);
+    float* out[1] = {a.data()};
+
+    // block_budget_ticks() saturates at the maximum; start + budget must not wrap round.
+    clock.now = 1100;
+    CallbackInfo info;
+    info.start_ticks = 1000;
+    info.budget_ticks = std::numeric_limits<std::uint64_t>::max();
+    engine.process(BlockContext{64, 0, 48000.0}, out, 1, info);
+    info.start_ticks = 1050;
+    info.budget_ticks = std::numeric_limits<std::uint64_t>::max() - 10;
+    engine.process(BlockContext{64, 64, 48000.0}, out, 1, info);
+    CHECK(counter.counts().deadline_misses == 0);
+}
+
 TEST_CASE("a stream restart is not counted as a late start", "[engine][xrun]") {
     XrunCounter counter;
     EngineConfig config;

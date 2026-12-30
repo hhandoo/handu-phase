@@ -93,7 +93,9 @@ using PluginResolver =
                                                   std::string& error)>;
 
 struct Instantiation {
-    std::unique_ptr<PluginInstance> instance; ///< never null
+    /// Null only when the reference itself cannot be kept: its state is larger than
+    /// kMaxStateBytes (then `reason` is StateRejected and `message` says why).
+    std::unique_ptr<PluginInstance> instance;
     bool placeholder = false;
     PlaceholderReason reason = PlaceholderReason::Missing;
     std::string message;
@@ -101,8 +103,9 @@ struct Instantiation {
 
 /// Main thread. Instantiates `reference` through `resolver` and loads its saved state. Falls back
 /// to a placeholder that keeps the reference (state bytes and layout included) when the resolver
-/// is empty or fails, or when the plugin rejects the state. The resolver sets the reason it
-/// failed (Missing by default).
+/// is empty, fails or throws (LoadFailed), or when the plugin rejects the state. The resolver sets
+/// the reason it failed (Missing by default). A reference whose state is over kMaxStateBytes is
+/// refused without calling the resolver: the result then has no instance.
 [[nodiscard]] Instantiation instantiate(const PluginReference& reference, const PluginResolver& resolver);
 
 /// Main thread. The reference to store for `instance` when the project is saved: for a

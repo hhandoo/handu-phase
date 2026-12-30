@@ -11,6 +11,7 @@
 //     is never taken from the scanner's current directory, from PATH or from the scanner's own
 //     folder, while a copy in the plugin's folder is used
 //   - command-line quoting matches the rules the C runtime uses to split it again
+//   - cache entries under a folder whose access-control list denies listing are kept
 
 #include "hp/platform/win/library.hpp"
 #include "hp/platform/win/process.hpp"
@@ -21,6 +22,7 @@
 
 #include <windows.h>
 
+#include <aclapi.h>
 #include <shellapi.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -30,6 +32,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -116,6 +120,38 @@ std::string plugin_description(const CacheEntry& e) {
     REQUIRE(e.plugins.size() == 1);
     return e.plugins.front().descriptor.description;
 }
+
+/// Replaces a folder's access-control list with an empty, protected one, so that nobody can list
+/// it, and puts the inherited list back when it goes away. The owner keeps the right to change
+/// the list, so the restore works without any privilege.
+class ListingDenied {
+public:
+    explicit ListingDenied(fs::path folder) : folder_(std::move(folder)) {
+        REQUIRE(InitializeAcl(reinterpret_cast<PACL>(acl_), sizeof(acl_), ACL_REVISION));
+        applied_ = set(PROTECTED_DACL_SECURITY_INFORMATION);
+        REQUIRE(applied_);
+    }
+    ~ListingDenied() {
+        if (applied_) {
+            (void)set(UNPROTECTED_DACL_SECURITY_INFORMATION);
+        }
+    }
+    ListingDenied(const ListingDenied&) = delete;
+    ListingDenied& operator=(const ListingDenied&) = delete;
+    ListingDenied(ListingDenied&&) = delete;
+    ListingDenied& operator=(ListingDenied&&) = delete;
+
+private:
+    bool set(SECURITY_INFORMATION protection) {
+        return SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                     DACL_SECURITY_INFORMATION | protection, nullptr, nullptr,
+                                     reinterpret_cast<PACL>(acl_), nullptr) == ERROR_SUCCESS;
+    }
+
+    fs::path folder_;
+    alignas(DWORD) unsigned char acl_[sizeof(ACL)] = {};
+    bool applied_ = false;
+};
 
 } // namespace
 
@@ -393,4 +429,38 @@ TEST_CASE("command-line quoting round-trips through the system's splitter", "[sc
     }
     LocalFree(split);
     CHECK_THROWS_AS(win::quote_argument(std::wstring(L"a\0b", 3)), std::invalid_argument);
+}
+
+TEST_CASE("cache entries under a folder that cannot be listed are kept", "[scanner][listing]") {
+    const TempDir dir("locked");
+    const fs::path root = dir.path() / "root";
+    put_file(kGood, root / "open" / "good.clap");
+    const fs::path locked = root / "locked";
+    put_file(kGood, locked / "crashed.clap");
+    ScanCache cache;
+    CacheEntry kept;
+    kept.path = key(locked / "crashed.clap");
+    kept.state = EntryState::Crashed;
+    cache.put(kept);
+    CacheEntry gone;
+    gone.path = key(root / "open" / "gone.clap");
+    gone.state = EntryState::Ok;
+    cache.put(gone);
+
+    const ListingDenied deny(locked);
+    std::error_code ec;
+    const fs::directory_iterator probe(locked, ec);
+    REQUIRE(ec);
+
+    win::WinScannerLauncher launcher(launch_options());
+    const std::vector<fs::path> roots = {root};
+    const ScanReport report = run_scan(roots, cache, launcher, test_options());
+    INFO(report.launch_error);
+    CHECK_FALSE(report.truncated);
+    REQUIRE(report.modules.size() == 1);
+    CHECK(report.modules.front().path == key(root / "open" / "good.clap"));
+    REQUIRE(report.removed.size() == 1);
+    CHECK(report.removed.front() == gone.path);
+    REQUIRE(cache.find(kept.path) != nullptr);
+    CHECK(cache.find(kept.path)->state == EntryState::Crashed);
 }

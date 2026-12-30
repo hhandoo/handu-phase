@@ -6,9 +6,11 @@
 // complete document of the generation it expects.
 //
 //   hp_kill_child init   <folder> <bytes>        new bundle with generation 0
-//   hp_kill_child write  <folder> <bytes> <gen>  save generations gen, gen+1, ... forever;
-//                                                prints "ready", then "committed N" after each
-//   hp_kill_child verify <folder> <bytes>        open (with recovery) and print
+//   hp_kill_child write  <folder> <bytes> <gen>  take the bundle lock and save generations
+//                                                gen, gen+1, ... forever; prints "ready",
+//                                                then "committed N" after each
+//   hp_kill_child verify <folder> <bytes>        take over the killed writer's lock, open
+//                                                (with recovery) and print
 //                                                "generation N <open status>"
 //
 // Exit codes: 0 success, 1 the bundle is corrupt or unexpected, 2 usage or setup error.
@@ -53,7 +55,17 @@ int run_init(IBundleFileSystem& fs, std::uint64_t bytes) {
     return 0;
 }
 
+/// Lock owner texts. The writer holds the lock while it saves, as a session with the project
+/// open does, so every kill leaves it behind for the verifier to take over.
+constexpr std::string_view kWriterOwner = "hp_kill_child write";
+constexpr std::string_view kVerifierOwner = "hp_kill_child verify";
+
 int run_write(IBundleFileSystem& fs, std::uint64_t bytes, std::uint64_t first) {
+    std::string holder;
+    if (!acquire_lock(fs, kWriterOwner, holder).ok()) {
+        std::fprintf(stderr, "lock held by %s\n", holder.c_str());
+        return 2;
+    }
     SaveOptions options;
     options.keep_backups = 3;
     std::puts("ready");
@@ -81,7 +93,21 @@ int run_write(IBundleFileSystem& fs, std::uint64_t bytes, std::uint64_t first) {
 }
 
 int run_verify(IBundleFileSystem& fs, std::uint64_t bytes) {
-    const OpenResult r = open_project(fs);
+    // Recovery may only change the bundle while this session holds the lock. A killed writer
+    // leaves its lock behind; the harness knows the writer is gone, so the lock is stale.
+    std::string holder;
+    FsStatus locked = acquire_lock(fs, kVerifierOwner, holder);
+    if (locked.error == FsError::exists && holder == kWriterOwner) {
+        locked = take_over_lock(fs, kWriterOwner, kVerifierOwner, holder);
+    }
+    if (!locked.ok()) {
+        std::printf("corrupt lock held by %s\n", holder.c_str());
+        return 1;
+    }
+    OpenOptions options;
+    options.lock_owner = std::string(kVerifierOwner);
+    const OpenResult r = open_project(fs, options);
+    (void)release_lock(fs);
     if (!r.usable()) {
         std::printf("corrupt %s %s\n", std::string(open_status_name(r.status)).c_str(), r.load.message.c_str());
         return 1;

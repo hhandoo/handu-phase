@@ -19,9 +19,16 @@ migration.
 | `snapshots/recovery.json` | Present while a recovery is being applied |
 | `renders/` | Rendered output |
 | `cache/` | Rebuildable data; safe to delete |
-| `.lock` | Created exclusively by the session that has the project open |
+| `.lock` | Created exclusively by the session that has the project open; left behind by a crash |
 
 Temporary files are named `<target>.tmp-<16 hex digits>` next to their target.
+
+Backups and snapshots are numbered series (6 to 18 digits: exactly 6, or more without a leading
+zero, so no two names share a number). The next number is one above the highest number any entry
+of that name form uses, whatever its kind, so a folder or link planted at a number cannot block
+saving; names that are not of the form are ignored and never removed.
+If the highest number is the 18-digit maximum, the series' files are first renamed, oldest first,
+to 1, 2, 3, ..., which keeps their order even if a crash interrupts it.
 
 ## Document
 
@@ -98,7 +105,34 @@ Paths stored in the document are relative to the bundle, use `/` and must pass
 component, no Windows device names (`CON`, `NUL`, `COM1`, ... with or without an extension) and no
 8.3 short-name aliases (`NAME~1`). The same rules apply on every operating system, so a bundle
 stays valid when it moves between them. New names are made unique without regard to case.
-Unicode normalisation of names is not implemented yet.
+Unicode normalisation of names (ADR 0006, item 7) is deferred. Names are compared byte for byte,
+apart from ASCII case folding. A portable NFC implementation needs the Unicode composition
+tables, which would be a new dependency or a generated data file; using the Windows
+`NormalizeString()` alone would make the same name valid or unique on one system and not on
+another, which the rules above exist to prevent. No code creates bundle names from user text yet;
+normalisation will be added together with the first code that does (media import), with one
+implementation used on every system.
+
+External media (`"location": "external"`) store the absolute path on the machine that saved the
+project and a hint relative to the project folder. Both come from an untrusted document, so
+`validate_external_path()` and `validate_path_hint()` restrict them to forms that name an ordinary
+local file:
+
+- the path is absolute: POSIX (`/srv/audio/b.wav`) or a Windows drive path (`C:\a\b.wav`,
+  `C:/a/b.wav`); `/` and `\` both separate components;
+- no UNC or namespace prefix (`\\server\share`, `//server`, `\\?\`, `\\.\`), no drive-relative
+  form (`C:a`), no path rooted without a drive (`\a`), no `/dev`, `/proc` or `/sys`, no
+  automounter folder (`/net`, `/Network`), in any ASCII case;
+- no empty, `.` or `..` component, no control characters, no Windows device names; in drive paths
+  also none of `: * ? " < > |` and no trailing dot or space;
+- the hint is empty or zero or more leading `..` components followed by a valid bundle path.
+
+A document that breaks these rules does not load. The rules are the same on every system; code
+that resolves an external reference first checks it with `validate_external_path_on()` for its
+own system, which refuses the form that names something else there (on Windows a `/a` path is
+rooted on the current drive; on POSIX `C:/a` is relative). It must still open the file as a
+regular file and check it against the stored size and digest: the text of a path cannot show
+every network or device mount.
 
 ## File-system layer
 
@@ -123,15 +157,22 @@ A save writes, in order: new plugin state files; a copy of the current document 
 the new document through AtomicFile; then removes the oldest backups. A crash at any point
 leaves the previous or the new document.
 
-Opening a project:
+Opening a project (steps 1 and 2 change the bundle, so they run only while the caller holds the
+bundle lock, passed as `OpenOptions::lock_owner`; without it a temporary file may belong to a
+save in another session, and the open reports `lock_not_held` and changes nothing; a lock left
+behind by a crashed session is replaced with `take_over_lock()` once the caller has decided it is
+stale, for example on the user's confirmation):
 
 1. If the document loads, stale temporary files are removed.
 2. If the document is missing, one complete temporary document is renamed into place, or else
    the newest backup that loads is restored.
 3. A document this build cannot read because it is newer is left untouched.
 4. A damaged document, or several complete temporary documents, are never replaced
-   automatically: the caller asks the user, and `restore_document()` moves the damaged document
-   aside as `project.hdp.json.damaged-N` before restoring the chosen candidate.
+   automatically: the caller asks the user, and `restore_document()` (which also needs the
+   lock) moves the damaged document aside as `project.hdp.json.damaged-N` before restoring the
+   chosen candidate. It first puts the candidate in a complete temporary document, so a crash
+   while the document is aside leaves that file for step 2 (or, if several exist, for the user
+   to choose again).
 
 Autosave writes numbered snapshots from a background thread (`AutosaveWriter`, newest request
 wins) on a schedule that waits for unsaved changes (`AutosaveSchedule`). After a crash,

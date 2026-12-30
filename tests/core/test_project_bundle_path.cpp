@@ -88,6 +88,117 @@ TEST_CASE("Windows device names and short-name aliases are rejected on every sys
     }
 }
 
+TEST_CASE("external media paths name an ordinary local file", "[project][paths]") {
+    for (const char* p : {"/library/samples/kick.wav", "/srv/audio/b c/\xC3\xA9t\xC3\xA9.flac", "C:\\Audio\\kick.wav",
+                          "c:/Audio/kick.wav", "D:\\a/b\\c.wav", "/srv/time 12:30.wav", "/developer/x.wav",
+                          "/a/..hidden/x.wav", "C:\\x~1.wav"}) {
+        INFO(p);
+        CHECK(validate_external_path(p) == PathError::none);
+    }
+    struct Case {
+        std::string path;
+        PathError expected;
+    };
+    const std::vector<Case> cases = {
+        {"", PathError::empty},
+        {"kick.wav", PathError::not_absolute},
+        {"../../etc/passwd", PathError::not_absolute},
+        {"samples/kick.wav", PathError::not_absolute},
+        {"C:kick.wav", PathError::not_absolute},      // drive-relative
+        {"C:", PathError::not_absolute},
+        {"\\Windows\\x.wav", PathError::not_absolute}, // rooted on whatever drive is current
+        {"\\??\\C:\\x.wav", PathError::not_absolute},
+        {"1:\\x.wav", PathError::not_absolute},
+        {"\\\\server\\share\\x.wav", PathError::network_path},
+        {"//server/share/x.wav", PathError::network_path},
+        {"\\\\?\\C:\\x.wav", PathError::network_path},
+        {"\\\\.\\PhysicalDrive0", PathError::network_path},
+        {"\\/server/x.wav", PathError::network_path},
+        {"/dev/zero", PathError::device_path},
+        {"/proc/self/mem", PathError::device_path},
+        {"/sys/kernel/x", PathError::device_path},
+        {"/DEV/zero", PathError::device_path}, // case-insensitive volumes
+        {"/Proc/self/mem", PathError::device_path},
+        {"/net/host/x.wav", PathError::network_path}, // automounter
+        {"/Network/Servers/x.wav", PathError::network_path},
+        {"/", PathError::empty_component},
+        {"C:\\", PathError::empty_component},
+        {"/a//b.wav", PathError::empty_component},
+        {"/a/b/", PathError::empty_component},
+        {"/a/../etc/passwd", PathError::dot_component},
+        {"/a/./b.wav", PathError::dot_component},
+        {"C:\\a\\..\\..\\b.wav", PathError::dot_component},
+        {"/a\\..\\b.wav", PathError::dot_component}, // backslash separates on Windows
+        {"/a/b\x01.wav", PathError::control_character},
+        {"/a/\xFF.wav", PathError::invalid_utf8},
+        {"C:\\a\\CON", PathError::reserved_name},
+        {"/a/nul.wav", PathError::reserved_name},
+        {"C:\\a\\b.wav:stream", PathError::forbidden_character},
+        {"C:\\a\\b?.wav", PathError::forbidden_character},
+        {"C:\\a\\b.wav.", PathError::trailing_dot_or_space},
+        {"/a/" + std::string(256, 'x'), PathError::component_too_long},
+    };
+    for (const Case& c : cases) {
+        INFO(c.path);
+        CHECK(validate_external_path(c.path) == c.expected);
+    }
+}
+
+TEST_CASE("an external path is resolved only in the form its system uses", "[project][paths]") {
+    using S = ExternalPathStyle;
+    struct Case {
+        const char* path;
+        PathError on_windows;
+        PathError on_posix;
+    };
+    const Case cases[] = {
+        {"C:\\Audio\\kick.wav", PathError::none, PathError::not_absolute}, // relative on POSIX
+        {"c:/Audio/kick.wav", PathError::none, PathError::not_absolute},
+        {"/srv/audio/kick.wav", PathError::not_absolute, PathError::none}, // current drive on Windows
+        {"/Windows/x.wav", PathError::not_absolute, PathError::none},
+        {"/a/b.wav:stream", PathError::not_absolute, PathError::none},     // a stream on Windows
+        {"/a/b.wav.", PathError::not_absolute, PathError::none},           // another file on Windows
+        {"/srv/time 12:30.wav", PathError::not_absolute, PathError::none},
+        {"C:\\a\\b.wav:stream", PathError::forbidden_character, PathError::forbidden_character},
+        {"/DEV/zero", PathError::device_path, PathError::device_path},     // portable checks first
+        {"//server/x.wav", PathError::network_path, PathError::network_path},
+    };
+    for (const Case& c : cases) {
+        INFO(c.path);
+        CHECK(validate_external_path_on(c.path, S::windows) == c.on_windows);
+        CHECK(validate_external_path_on(c.path, S::posix) == c.on_posix);
+    }
+    CHECK(validate_external_path_on(kNativeExternalPathStyle == S::windows ? "C:\\a.wav" : "/a.wav",
+                                    kNativeExternalPathStyle) == PathError::none);
+}
+
+TEST_CASE("external path hints are relative and only climb at the start", "[project][paths]") {
+    for (const char* p : {"", "kick.wav", "../samples/kick.wav", "../../a/b.wav", "samples/kick.wav"}) {
+        INFO(p);
+        CHECK(validate_path_hint(p) == PathError::none);
+    }
+    struct Case {
+        std::string path;
+        PathError expected;
+    };
+    const std::vector<Case> cases = {
+        {"/etc/passwd", PathError::absolute},
+        {"\\\\server\\share\\x.wav", PathError::absolute},
+        {"C:\\x.wav", PathError::absolute},
+        {"..", PathError::dot_component},
+        {"../", PathError::empty_component},
+        {"../../", PathError::empty_component},
+        {"a/../../b.wav", PathError::dot_component},
+        {"../a/./b.wav", PathError::dot_component},
+        {"..\\b.wav", PathError::forbidden_character},
+        {"../NUL", PathError::reserved_name},
+    };
+    for (const Case& c : cases) {
+        INFO(c.path);
+        CHECK(validate_path_hint(c.path) == c.expected);
+    }
+}
+
 TEST_CASE("splitting and case-insensitive name sets", "[project][paths]") {
     const auto parts = split_bundle_path("media/recorded/take.wav");
     REQUIRE(parts.size() == 3);

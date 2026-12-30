@@ -307,13 +307,14 @@ std::unique_ptr<scan::IScannerChannel> WinScannerLauncher::launch(std::string& e
         return nullptr;
     }
 
-    // Two pipes. The child's ends are inheritable; the parent's ends are not.
-    SECURITY_ATTRIBUTES inherit{};
-    inherit.nLength = sizeof inherit;
-    inherit.bInheritHandle = TRUE;
+    // Two pipes, created non-inheritable. Any other thread of this process may call
+    // CreateProcess with inheritance switched on and no handle list of its own (plugin code, a
+    // library), and such a child would inherit every handle that is inheritable at that moment.
+    // So the parent's ends are never inheritable, and the child's ends become inheritable only
+    // immediately before CreateProcessW below (the handle list requires the flag).
     HANDLE raw_child_in = nullptr;
     HANDLE raw_parent_out = nullptr;
-    if (CreatePipe(&raw_child_in, &raw_parent_out, &inherit, 64 * 1024) == FALSE) {
+    if (CreatePipe(&raw_child_in, &raw_parent_out, nullptr, 64 * 1024) == FALSE) {
         error = win_error("CreatePipe", GetLastError());
         return nullptr;
     }
@@ -321,17 +322,12 @@ std::unique_ptr<scan::IScannerChannel> WinScannerLauncher::launch(std::string& e
     Handle parent_out(raw_parent_out);
     HANDLE raw_parent_in = nullptr;
     HANDLE raw_child_out = nullptr;
-    if (CreatePipe(&raw_parent_in, &raw_child_out, &inherit, 64 * 1024) == FALSE) {
+    if (CreatePipe(&raw_parent_in, &raw_child_out, nullptr, 64 * 1024) == FALSE) {
         error = win_error("CreatePipe", GetLastError());
         return nullptr;
     }
     Handle parent_in(raw_parent_in);
     Handle child_out(raw_child_out);
-    if (SetHandleInformation(parent_out.get(), HANDLE_FLAG_INHERIT, 0) == FALSE ||
-        SetHandleInformation(parent_in.get(), HANDLE_FLAG_INHERIT, 0) == FALSE) {
-        error = win_error("SetHandleInformation", GetLastError());
-        return nullptr;
-    }
 
     // The job: killed with its handle, one process, a memory limit, no error-reporting dialogs.
     Handle job(CreateJobObjectW(nullptr, nullptr));
@@ -395,6 +391,13 @@ std::unique_ptr<scan::IScannerChannel> WinScannerLauncher::launch(std::string& e
         environment = environment_with_path(*options_.path_variable);
     }
 
+    // The shortest possible window: the child's ends are inheritable from here until they are
+    // closed after CreateProcessW, and on every failure path they are closed on return.
+    if (SetHandleInformation(child_in.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == FALSE ||
+        SetHandleInformation(child_out.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == FALSE) {
+        error = win_error("SetHandleInformation", GetLastError());
+        return nullptr;
+    }
     PROCESS_INFORMATION info{};
     const DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
     if (CreateProcessW(options_.executable.c_str(), command_line.data(), nullptr, nullptr, TRUE, flags,
@@ -403,6 +406,11 @@ std::unique_ptr<scan::IScannerChannel> WinScannerLauncher::launch(std::string& e
         error = win_error("CreateProcessW", GetLastError());
         return nullptr;
     }
+    // The child has its copies; ours are closed now rather than after the job set-up, so they
+    // are inheritable for as short a time as possible. Closing them also lets a read see the end
+    // of the pipe when the child exits.
+    child_in.reset();
+    child_out.reset();
     Handle process(info.hProcess);
     Handle thread(info.hThread);
     if (AssignProcessToJobObject(job.get(), process.get()) == FALSE) {
@@ -417,10 +425,6 @@ std::unique_ptr<scan::IScannerChannel> WinScannerLauncher::launch(std::string& e
         error = win_error("ResumeThread", code);
         return nullptr;
     }
-    // The child owns its ends now; closing ours lets a read see the end of the pipe when the
-    // child exits.
-    child_in.reset();
-    child_out.reset();
     return std::make_unique<WinScannerChannel>(std::move(process), std::move(job), std::move(parent_out),
                                                std::move(parent_in));
 }

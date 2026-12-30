@@ -68,7 +68,11 @@ TEST_CASE("every document in the corpus gives the result its name states", "[pro
         }
         INFO(entry.path().filename().string() << ": " << r.message << " at " << r.path);
         CHECK(actual == expected);
-        if (r.ok()) {
+        if (r.ok() && r.read_only) {
+            // Opened read-only (newer schema): never written by this build.
+            CHECK_FALSE(serialize_document(r.project).ok());
+            ++valid;
+        } else if (r.ok()) {
             // Valid documents are stable after one canonical rewrite.
             const SerializeResult once = serialize_document(r.project);
             REQUIRE(once.ok());

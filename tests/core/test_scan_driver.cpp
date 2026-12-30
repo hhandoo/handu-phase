@@ -179,6 +179,130 @@ TEST_CASE("a module left in progress by an interrupted scan is marked as crashed
     CHECK(cache.find(entry.path)->state == EntryState::Ok);
 }
 
+TEST_CASE("a module replaced since an interrupted scan is probed, not blamed", "[scan][driver]") {
+    const TempDir dir("replaced");
+    const auto file = dir.write("ok_victim.clap", "content");
+    ScanCache cache;
+    CacheEntry entry;
+    entry.path = key(dir, "ok_victim.clap");
+    entry.fingerprint = *fingerprint_file(file);
+    entry.state = EntryState::InProgress;
+    cache.put(entry);
+    dir.write("ok_victim.clap", "a new version of the module");
+    const std::vector<std::filesystem::path> roots = {dir.path()};
+    FakeLauncher launcher;
+
+    const ScanReport report = run_scan(roots, cache, launcher, fast_options());
+    CHECK(report.probes == 1);
+    CHECK(module(report, entry.path).outcome == Outcome::Scanned);
+    CHECK(cache.find(entry.path)->state == EntryState::Ok);
+}
+
+TEST_CASE("a re-probe that does not happen keeps what the cache knew", "[scan][driver]") {
+    const TempDir dir("keep");
+    dir.write("crash_a.clap", "a");
+    dir.write("ok_b.clap", "b");
+    const std::vector<std::filesystem::path> roots = {dir.path()};
+    FakeLauncher launcher;
+    ScanCache cache;
+    (void)run_scan(roots, cache, launcher, fast_options());
+    REQUIRE(cache.find(key(dir, "crash_a.clap"))->state == EntryState::Crashed);
+    REQUIRE(cache.find(key(dir, "ok_b.clap"))->state == EntryState::Ok);
+    const Fingerprint old_b = cache.find(key(dir, "ok_b.clap"))->fingerprint;
+
+    // The crash is retried and ok_b has changed, but no scanner process can be started.
+    dir.write("ok_b.clap", "b, version 2");
+    launcher.fail = true;
+    ScanOptions retry = fast_options();
+    retry.retry_failed = true;
+    const ScanReport failed = run_scan(roots, cache, launcher, retry);
+    CHECK(module(failed, key(dir, "crash_a.clap")).outcome == Outcome::LaunchFailed);
+    CHECK(module(failed, key(dir, "ok_b.clap")).outcome == Outcome::LaunchFailed);
+    REQUIRE(cache.find(key(dir, "crash_a.clap")) != nullptr);
+    CHECK(cache.find(key(dir, "crash_a.clap"))->state == EntryState::Crashed);
+    CHECK(module(failed, key(dir, "crash_a.clap")).state == EntryState::Crashed);
+    REQUIRE(cache.find(key(dir, "ok_b.clap")) != nullptr);
+    CHECK(cache.find(key(dir, "ok_b.clap"))->fingerprint.sha256 == old_b.sha256);
+
+    // Without a retry the crash is skipped again, and the changed module is probed.
+    launcher.fail = false;
+    const ScanReport again = run_scan(roots, cache, launcher, fast_options());
+    CHECK(again.probes == 1);
+    CHECK(module(again, key(dir, "crash_a.clap")).outcome == Outcome::SkippedFailed);
+    CHECK(module(again, key(dir, "ok_b.clap")).outcome == Outcome::Scanned);
+    CHECK(cache.find(key(dir, "ok_b.clap"))->fingerprint.sha256 != old_b.sha256);
+}
+
+TEST_CASE("entries under a root that cannot be listed are kept", "[scan][driver]") {
+    const TempDir dir("unplugged");
+    dir.write("present/ok_a.clap", "a");
+    ScanCache cache;
+    CacheEntry kept;
+    kept.path = path_to_utf8((dir.path() / "unplugged" / "crash_x.clap").lexically_normal());
+    kept.state = EntryState::Crashed;
+    cache.put(kept);
+    CacheEntry gone;
+    gone.path = key(dir, "present/ok_gone.clap");
+    gone.state = EntryState::Ok;
+    cache.put(gone);
+    const std::vector<std::filesystem::path> roots = {dir.path() / "present", dir.path() / "unplugged"};
+    FakeLauncher launcher;
+
+    const ScanReport report = run_scan(roots, cache, launcher, fast_options());
+    CHECK_FALSE(report.truncated);
+    REQUIRE(report.removed.size() == 1);
+    CHECK(report.removed.front() == gone.path);
+    CHECK(cache.find(gone.path) == nullptr);
+    REQUIRE(cache.find(kept.path) != nullptr);
+    CHECK(cache.find(kept.path)->state == EntryState::Crashed);
+}
+
+#ifndef _WIN32
+// The Windows variant of this test (an access-control list that denies listing) is in
+// tests/platform/test_scanner_win.cpp.
+TEST_CASE("entries under a folder that cannot be listed are kept", "[scan][driver]") {
+    namespace fs = std::filesystem;
+    const TempDir dir("locked");
+    dir.write("root/open/ok_a.clap", "a");
+    dir.write("root/locked/crash_x.clap", "x");
+    const fs::path locked = dir.path() / "root" / "locked";
+    ScanCache cache;
+    CacheEntry kept;
+    kept.path = key(dir, "root/locked/crash_x.clap");
+    kept.state = EntryState::Crashed;
+    cache.put(kept);
+    CacheEntry gone;
+    gone.path = key(dir, "root/open/ok_gone.clap");
+    gone.state = EntryState::Ok;
+    cache.put(gone);
+
+    fs::permissions(locked, fs::perms::none);
+    struct Restore {
+        fs::path path;
+        ~Restore() {
+            std::error_code ec;
+            fs::permissions(path, fs::perms::owner_all, ec);
+        }
+    } restore{locked};
+    std::error_code probe_ec;
+    const fs::directory_iterator probe(locked, probe_ec);
+    if (!probe_ec) {
+        SKIP("permissions do not stop this user from listing a folder");
+    }
+
+    const std::vector<fs::path> roots = {dir.path() / "root"};
+    FakeLauncher launcher;
+    const ScanReport report = run_scan(roots, cache, launcher, fast_options());
+    CHECK_FALSE(report.truncated);
+    REQUIRE(report.modules.size() == 1);
+    CHECK(report.modules.front().path == key(dir, "root/open/ok_a.clap"));
+    REQUIRE(report.removed.size() == 1);
+    CHECK(report.removed.front() == gone.path);
+    REQUIRE(cache.find(kept.path) != nullptr);
+    CHECK(cache.find(kept.path)->state == EntryState::Crashed);
+}
+#endif
+
 TEST_CASE("a scanner that exits between probes is not blamed on the next module", "[scan][driver]") {
     const TempDir dir("between");
     dir.write("a_exitafter.clap", "1");

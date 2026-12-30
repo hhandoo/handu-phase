@@ -13,6 +13,9 @@
 //   6 initfail     the entry point's init returns false
 //   7 needsdep     a gain plugin that imports a function from hp_test_dep.dll and puts its answer
 //                  in the plugin description (used by the planted-library tests)
+//   8 requests     a gain plugin that makes host requests (restart, process, callback, parameter
+//                  rescan and flush, state dirty, latency) when a test tells it to, through the
+//                  hp_test_requests_* functions; static builds only
 //
 // With HP_TEST_STATIC the entry point is an ordinary symbol named by HP_TEST_ENTRY_NAME, so a test
 // can link the plugin in directly instead of loading it from a file.
@@ -40,6 +43,7 @@
 #define HP_VARIANT_BADVERSION 5
 #define HP_VARIANT_INITFAIL 6
 #define HP_VARIANT_NEEDSDEP 7
+#define HP_VARIANT_REQUESTS 8
 
 #if HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
 extern "C" __declspec(dllimport) const char* hp_test_dep_marker(void);
@@ -69,7 +73,12 @@ struct Plugin {
     const clap_host_t* host = nullptr;
     const clap_host_thread_check_t* thread_check = nullptr;
     const clap_host_thread_pool_t* thread_pool = nullptr;
+    const clap_host_params_t* host_params = nullptr;
+    const clap_host_state_t* host_state = nullptr;
+    const clap_host_latency_t* host_latency = nullptr;
     bool instrument = false;
+    bool active = false;
+    std::uint32_t latency = 0;
     double sample_rate = 0.0;
     std::uint32_t max_frames = 0;
     double gain = 1.0;
@@ -99,6 +108,48 @@ struct Plugin {
 Plugin* self(const clap_plugin_t* plugin) {
     return static_cast<Plugin*>(plugin->plugin_data);
 }
+
+// ---- host requests (requests variant) -----------------------------------------------------------
+
+[[maybe_unused]] constexpr unsigned kSendRestart = 1u << 0;
+[[maybe_unused]] constexpr unsigned kSendProcess = 1u << 1;
+[[maybe_unused]] constexpr unsigned kSendCallback = 1u << 2;
+[[maybe_unused]] constexpr unsigned kSendParamsRescan = 1u << 3;
+[[maybe_unused]] constexpr unsigned kSendParamsFlush = 1u << 4;
+[[maybe_unused]] constexpr unsigned kSendStateDirty = 1u << 5;
+[[maybe_unused]] constexpr unsigned kSendLatencyChanged = 1u << 6;
+
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+std::atomic<Plugin*> g_last{nullptr};          // the most recently created plugin
+std::atomic<unsigned> g_send_from_process{0};  // requests the next process() call makes
+std::atomic<std::uint32_t> g_wanted_latency{0}; // reported from the next activate() on
+std::atomic<unsigned> g_counts[4] = {};          // activations, flushes, main-thread callbacks, deactivations
+
+void send_requests(Plugin* p, unsigned bits) {
+    const clap_host_t* host = p->host;
+    if ((bits & kSendRestart) != 0) {
+        host->request_restart(host);
+    }
+    if ((bits & kSendProcess) != 0) {
+        host->request_process(host);
+    }
+    if ((bits & kSendCallback) != 0) {
+        host->request_callback(host);
+    }
+    if ((bits & kSendParamsRescan) != 0 && p->host_params != nullptr) {
+        p->host_params->rescan(host, CLAP_PARAM_RESCAN_VALUES);
+    }
+    if ((bits & kSendParamsFlush) != 0 && p->host_params != nullptr) {
+        p->host_params->request_flush(host);
+    }
+    if ((bits & kSendStateDirty) != 0 && p->host_state != nullptr) {
+        p->host_state->mark_dirty(host);
+    }
+    if ((bits & kSendLatencyChanged) != 0 && p->host_latency != nullptr) {
+        p->host_latency->changed(host);
+    }
+}
+#endif
 
 // ---- descriptors --------------------------------------------------------------------------------
 
@@ -139,6 +190,10 @@ const clap_plugin_descriptor_t kDescriptors[] = {
 #elif HP_TEST_VARIANT == HP_VARIANT_NEEDSDEP
 clap_plugin_descriptor_t kDescriptors[] = {
     make_descriptor("org.handuphase.test.needsdep", "Test Needs Dependency", "", kEffectFeatures),
+};
+#elif HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+const clap_plugin_descriptor_t kDescriptors[] = {
+    make_descriptor("org.handuphase.test.requests", "Test Requests", "Makes host requests on demand", kEffectFeatures),
 };
 #else
 const clap_plugin_descriptor_t kDescriptors[] = {
@@ -243,8 +298,30 @@ bool CLAP_ABI params_text_to_value(const clap_plugin_t*, clap_id, const char*, d
     return false;
 }
 
-void CLAP_ABI params_flush(const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t*) {
+void CLAP_ABI params_flush(const clap_plugin_t* plugin, const clap_input_events_t* in,
+                           [[maybe_unused]] const clap_output_events_t* out) {
     Plugin* p = self(plugin);
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    // [active ? audio-thread : main-thread]
+    if (p->active) {
+        p->expect_audio();
+    } else {
+        p->expect_main();
+    }
+    g_counts[1].fetch_add(1);
+    // Report the current value, as a plugin does after a change of its own.
+    clap_event_param_value_t value{};
+    value.header.size = sizeof value;
+    value.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    value.header.type = CLAP_EVENT_PARAM_VALUE;
+    value.param_id = kGainParam;
+    value.note_id = -1;
+    value.port_index = -1;
+    value.channel = -1;
+    value.key = -1;
+    value.value = p->gain;
+    (void)out->try_push(out, &value.header);
+#endif
     const std::uint32_t count = in->size(in);
     for (std::uint32_t i = 0; i < count; ++i) {
         const clap_event_header_t* event = in->get(in, i);
@@ -307,8 +384,8 @@ const clap_plugin_state_t kState = {&state_save, &state_load};
 
 // ---- latency and tail ---------------------------------------------------------------------------
 
-std::uint32_t CLAP_ABI latency_get(const clap_plugin_t*) {
-    return 0;
+std::uint32_t CLAP_ABI latency_get(const clap_plugin_t* plugin) {
+    return self(plugin)->latency;
 }
 const clap_plugin_latency_t kLatency = {&latency_get};
 
@@ -338,11 +415,18 @@ bool CLAP_ABI plugin_init(const clap_plugin_t* plugin) {
     Plugin* p = self(plugin);
     p->thread_check = static_cast<const clap_host_thread_check_t*>(p->host->get_extension(p->host, CLAP_EXT_THREAD_CHECK));
     p->thread_pool = static_cast<const clap_host_thread_pool_t*>(p->host->get_extension(p->host, CLAP_EXT_THREAD_POOL));
+    p->host_params = static_cast<const clap_host_params_t*>(p->host->get_extension(p->host, CLAP_EXT_PARAMS));
+    p->host_state = static_cast<const clap_host_state_t*>(p->host->get_extension(p->host, CLAP_EXT_STATE));
+    p->host_latency = static_cast<const clap_host_latency_t*>(p->host->get_extension(p->host, CLAP_EXT_LATENCY));
     p->expect_main();
     return true;
 }
 
 void CLAP_ABI plugin_destroy(const clap_plugin_t* plugin) {
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    Plugin* expected = self(plugin);
+    (void)g_last.compare_exchange_strong(expected, nullptr);
+#endif
     delete self(plugin);
 }
 
@@ -352,11 +436,27 @@ bool CLAP_ABI plugin_activate(const clap_plugin_t* plugin, double sample_rate, s
     p->sample_rate = sample_rate;
     p->max_frames = max_frames;
     p->gains.assign(max_frames, 1.0f);
+    p->active = true;
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    g_counts[0].fetch_add(1);
+    // CLAP allows the latency to change only here, and the plugin then tells the host.
+    if (const std::uint32_t wanted = g_wanted_latency.load(); wanted != p->latency) {
+        p->latency = wanted;
+        if (p->host_latency != nullptr) {
+            p->host_latency->changed(p->host);
+        }
+    }
+#endif
     return true;
 }
 
 void CLAP_ABI plugin_deactivate(const clap_plugin_t* plugin) {
-    self(plugin)->expect_main();
+    Plugin* p = self(plugin);
+    p->expect_main();
+    p->active = false;
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    g_counts[3].fetch_add(1);
+#endif
 }
 
 bool CLAP_ABI plugin_start_processing(const clap_plugin_t* plugin) {
@@ -454,6 +554,11 @@ clap_process_status process_synth(Plugin* p, const clap_process_t* process) {
 clap_process_status CLAP_ABI plugin_process(const clap_plugin_t* plugin, const clap_process_t* process) {
     Plugin* p = self(plugin);
     p->expect_audio();
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    if (const unsigned bits = g_send_from_process.exchange(0); bits != 0) {
+        send_requests(p, bits);
+    }
+#endif
     return p->instrument ? process_synth(p, process) : process_gain(p, process);
 }
 
@@ -480,7 +585,12 @@ const void* CLAP_ABI plugin_get_extension(const clap_plugin_t* plugin, const cha
     return nullptr;
 }
 
-void CLAP_ABI plugin_on_main_thread(const clap_plugin_t*) {}
+void CLAP_ABI plugin_on_main_thread([[maybe_unused]] const clap_plugin_t* plugin) {
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+    self(plugin)->expect_main();
+    g_counts[2].fetch_add(1);
+#endif
+}
 
 // ---- factory ------------------------------------------------------------------------------------
 
@@ -520,6 +630,9 @@ const clap_plugin_t* CLAP_ABI factory_create(const clap_plugin_factory_t*, const
         p->clap.process = &plugin_process;
         p->clap.get_extension = &plugin_get_extension;
         p->clap.on_main_thread = &plugin_on_main_thread;
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+        g_last.store(p);
+#endif
         return &p->clap;
     }
     return nullptr;
@@ -562,6 +675,25 @@ const void* CLAP_ABI entry_get_factory(const char* id) {
 #define HP_TEST_ENTRY_VERSION {0, 9, 0}
 #else
 #define HP_TEST_ENTRY_VERSION CLAP_VERSION
+#endif
+
+#if HP_TEST_VARIANT == HP_VARIANT_REQUESTS
+// Test controls for the most recently created plugin of this variant.
+extern "C" void hp_test_requests_send(unsigned bits) {
+    if (Plugin* p = g_last.load(); p != nullptr) {
+        send_requests(p, bits);
+    }
+}
+extern "C" void hp_test_requests_send_from_process(unsigned bits) {
+    g_send_from_process.store(bits);
+}
+extern "C" void hp_test_requests_set_latency(std::uint32_t latency) {
+    g_wanted_latency.store(latency);
+}
+/// 0 activations, 1 flushes, 2 main-thread callbacks, 3 deactivations.
+extern "C" unsigned hp_test_requests_count(unsigned which) {
+    return which < 4 ? g_counts[which].load() : 0u;
+}
 #endif
 
 #if defined(HP_TEST_STATIC)

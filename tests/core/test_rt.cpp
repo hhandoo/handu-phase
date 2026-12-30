@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 The handuPHASE contributors
 
-// Tests for hp_rt: SPSC ring, MPSC/MPMC queues, fixed pool, epoch reclamation, FTZ/DAZ guard.
+// Tests for hp_rt: SPSC ring, MPSC/MPMC queues, fixed pool, epoch reclamation, FTZ/DAZ guard,
+// callback gate.
 
 #include "hp/rt/rt.hpp"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -572,4 +574,86 @@ TEST_CASE("FpGuard detects and repairs a changed control state", "[rt][fpenv]") 
     }
     CHECK(hp::rt::fp_control_equal(hp::rt::fp_state_get(), before)); // destructor restored it
     CHECK(hp::rt::fp_control_equal(hp::rt::fp_with_flush(before), hp::rt::FpState{before.bits | hp::rt::kFpFlushMask}));
+}
+
+// ---- CallbackGate -------------------------------------------------------------------------------
+
+TEST_CASE("CallbackGate refuses callers once closed", "[rt][gate]") {
+    hp::rt::CallbackGate gate;
+    CHECK_FALSE(gate.closed());
+    REQUIRE(gate.enter());
+    gate.leave();
+    gate.close();
+    CHECK(gate.closed());
+    CHECK_FALSE(gate.enter());
+    gate.close(); // a second close returns at once
+}
+
+TEST_CASE("CallbackGate close waits for a caller that is inside", "[rt][gate][threads]") {
+    hp::rt::CallbackGate gate;
+    std::atomic<bool> inside{false};
+    std::atomic<bool> may_leave{false};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> closed_while_inside{false};
+    REQUIRE(gate.enter()); // held on behalf of the caller thread below
+    std::thread caller([&] {
+        inside.store(true, std::memory_order_release);
+        while (!may_leave.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        // close() is running on the other thread but must not have returned yet.
+        closed_while_inside.store(closed.load(std::memory_order_acquire), std::memory_order_relaxed);
+        gate.leave();
+    });
+    while (!inside.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::thread closer([&] {
+        gate.close();
+        closed.store(true, std::memory_order_release);
+    });
+    while (!gate.closed()) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_FALSE(closed.load(std::memory_order_acquire));
+    may_leave.store(true, std::memory_order_release);
+    caller.join();
+    closer.join();
+    CHECK_FALSE(closed_while_inside.load());
+    CHECK(closed.load());
+    CHECK_FALSE(gate.enter());
+}
+
+TEST_CASE("CallbackGate: the owner can be destroyed as soon as close returns", "[rt][gate][threads]") {
+    // Notifier threads use a heap object through the gate while the owner closes the gate and
+    // frees the object. Under a sanitizer, any use after close() is reported.
+    for (int round = 0; round < 50; ++round) {
+        hp::rt::CallbackGate gate;
+        auto* owner = new std::atomic<std::uint64_t>(0);
+        std::atomic<bool> go{false};
+        std::vector<std::thread> notifiers;
+        for (int t = 0; t < 3; ++t) {
+            notifiers.emplace_back([&gate, &go, owner] {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 2000; ++i) {
+                    if (!gate.enter()) {
+                        return;
+                    }
+                    owner->fetch_add(1, std::memory_order_relaxed);
+                    gate.leave();
+                }
+            });
+        }
+        go.store(true, std::memory_order_release);
+        std::this_thread::yield();
+        gate.close();
+        delete owner;
+        for (std::thread& t : notifiers) {
+            t.join();
+        }
+    }
+    SUCCEED();
 }

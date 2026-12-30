@@ -1002,6 +1002,29 @@ TEST_CASE("XrunDetector counts timeline and device discontinuities", "[engine][x
     CHECK(counter.counts().last_event_sample_time == -1);
 }
 
+TEST_CASE("counts_since measures an interval without resetting the counter", "[engine][xrun]") {
+    XrunCounter counter;
+    counter.late_start(10, 500);
+    counter.deadline_miss(20, 7);
+    counter.discontinuity(hp::engine::Discontinuity::Device, 30, 30);
+    const hp::engine::XrunCounts baseline = counter.counts();
+    CHECK(hp::engine::counts_since(counter.counts(), baseline).total() == 0);
+
+    counter.discontinuity(hp::engine::Discontinuity::Timeline, 40, 41);
+    counter.deadline_miss(50, 3);
+    const hp::engine::XrunCounts c = hp::engine::counts_since(counter.counts(), baseline);
+    CHECK(c.late_starts == 0);
+    CHECK(c.deadline_misses == 1);
+    CHECK(c.timeline_discontinuities == 1);
+    CHECK(c.device_discontinuities == 0);
+    CHECK(c.total() == 2);
+    CHECK(c.last_event_sample_time == 50);
+    CHECK(c.max_over_ticks == 7); // maxima cover the whole life of the counter
+    CHECK(counter.counts().total() == 5); // the counter itself is untouched
+    // A baseline from a later snapshot (or another counter) never produces a wrapped count.
+    CHECK(hp::engine::counts_since(baseline, counter.counts()).total() == 0);
+}
+
 TEST_CASE("XrunDetector counts late starts against the previous block length", "[engine][xrun]") {
     // 1 tick = 1 microsecond; 48 frames at 48 kHz = 1000 ticks; late above 1500 ticks.
     XrunCounter counter;

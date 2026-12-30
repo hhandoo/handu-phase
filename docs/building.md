@@ -154,6 +154,16 @@ the copy in the plugin's own folder is ever loaded. The test plugins are linked 
 `/DEPENDENTLOADFLAG` (target property `HP_NO_DEPENDENT_LOAD_FLAG`) so that, like third-party
 plugins, they depend on the loader's run-time search flags alone.
 
+To try another CLAP module offline on Windows, set `HP_TEST_CLAP_PATH` to the absolute path of
+its `.clap` file (and optionally `HP_TEST_CLAP_ID` to a plugin id; the module's first plugin is
+used otherwise) and run `hp_scanner_win_tests "[external]"`. The test loads the module into the
+test process, activates the plugin at 48000 Hz for blocks of 1 to 256 frames, processes 400
+blocks of silence whose sizes cycle through 1, 256 and odd sizes on a separate thread while the
+main thread services the plugin's requests, checks that
+the output is finite, and round-trips the plugin's state. Nothing is played on an audio device.
+Without the variable the test is skipped; the same check always runs against the in-tree gain
+plugin.
+
 ## Offline builds
 
 To build without network access, clone each dependency yourself, check out its pinned commit
@@ -219,14 +229,17 @@ hp-render --graph impulse --frames 4096 --format int16 --out impulse.wav --expec
 Formats are `float32` (default), `int16`, `int24` and `int32`; `--rate`, `--channels`, `--block`,
 `--max-block` and `--workers` set the render parameters. The tool writes to a temporary file and
 renames it (`FILE.partial`), and it replaces neither an existing output file nor an existing
-`FILE.partial` unless `--force` is given. Exit codes: 0 on
-success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for any other error.
+`FILE.partial` unless `--force` is given, also when one of them appears while the tool runs.
+Exit codes: 0 on success, 1 when `--expect-hash` does not match, 2 for a usage error and 3 for
+any other error.
 
 `hp-timing-harness` (Windows) measures dropouts during live graph edits: it plays digital silence
 through the device manager while publishing graph edits, and fails a run on any late callback,
 missed deadline, discontinuity, underrun or stream loss. Its results count only on the prepared
-reference machine; it has not been run there yet. `--simulate` replaces the device by a timer
-thread to check the harness itself; such runs are not measurements.
+reference machine; it has not been run there yet. `--simulate` replaces the device by a thread
+paced by a high-resolution timer to check the harness itself; such runs are not measurements, but
+they are judged like real ones, so they pass on an idle machine and fail on late callbacks or
+missed deadlines (`--simulate-stall MS` stalls the simulated device once per run to show that).
 
 ## Audio device tests
 

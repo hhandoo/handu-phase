@@ -8,6 +8,7 @@
 
 #include "hp/audio/sample_format.hpp"
 #include "hp/platform/win/win.hpp"
+#include "hp/rt/callback_gate.hpp"
 #include "hp/rt/fpenv.hpp"
 
 #include <algorithm>
@@ -55,11 +56,15 @@ audio::OpenResult failure(audio::OpenError error, HRESULT hr, const std::string&
 
 // ---- session notifications ----------------------------------------------------------------------
 
+// The audio service calls OnSessionDisconnected on a thread of its own, and nothing documents
+// that UnregisterAudioSessionNotification waits for a call that is already running. A call that
+// has passed the gate keeps detach() (and so the stream's destruction) waiting until it is done.
 class SessionEvents final : public IAudioSessionEvents {
 public:
     explicit SessionEvents(WasapiStream* owner) noexcept : owner_(owner) {}
 
-    void detach() noexcept { owner_.store(nullptr, std::memory_order_release); }
+    /// Not real-time. After it returns, no notification uses the owner any more.
+    void detach() noexcept { gate_.close(); }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -88,8 +93,12 @@ public:
     HRESULT STDMETHODCALLTYPE OnGroupingParamChanged(LPCGUID, LPCGUID) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnStateChanged(AudioSessionState) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnSessionDisconnected(AudioSessionDisconnectReason reason) override {
-        if (WasapiStream* owner = owner_.load(std::memory_order_acquire); owner != nullptr) {
-            owner->post(audio::StreamEventKind::Disconnected, map_reason(reason), S_OK);
+        if (gate_.enter()) {
+            if (void (*hook)() = session_notification_hook.load(std::memory_order_acquire); hook != nullptr) {
+                hook();
+            }
+            owner_->post(audio::StreamEventKind::Disconnected, map_reason(reason), S_OK);
+            gate_.leave();
         }
         return S_OK;
     }
@@ -97,7 +106,8 @@ public:
 private:
     ~SessionEvents() = default;
     std::atomic<ULONG> refs_{1};
-    std::atomic<WasapiStream*> owner_;
+    WasapiStream* const owner_;
+    rt::CallbackGate gate_;
 };
 
 // ---- stream -------------------------------------------------------------------------------------
@@ -120,6 +130,8 @@ void WasapiStream::post(audio::StreamEventKind kind, audio::DisconnectReason rea
         events_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
 }
+
+IAudioSessionEvents* WasapiStream::session_events() const noexcept { return session_events_; }
 
 void WasapiStream::fail(HRESULT hr) noexcept {
     const bool lost = hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED ||
@@ -497,7 +509,10 @@ void WasapiStream::render_loop() noexcept {
             fail(hr);
             break;
         }
+        // After an underrun (or a late wake-up) `frames` spans several periods, rendered as several
+        // blocks from this one wake-up: each block is due one period after the previous one.
         std::uint32_t done = 0;
+        std::uint32_t block_index = 0;
         while (done < frames) {
             const std::uint32_t n = std::min(chunk_frames_, frames - done);
             for (float* row : rows_) {
@@ -510,7 +525,7 @@ void WasapiStream::render_loop() noexcept {
             block.stream_frame = stream_frame_;
             block.sample_rate = static_cast<double>(format_.sample_rate);
             block.wake_ticks = wake;
-            block.budget_ticks = budget_ticks_;
+            block.budget_ticks = audio::block_budget_ticks(budget_ticks_, block_index);
             block.first_block = first;
             block.device_underrun = underrun;
             callback_.render(block);
@@ -521,6 +536,7 @@ void WasapiStream::render_loop() noexcept {
                                      format_.device_format, format_.device_channels);
             stream_frame_ += n;
             done += n;
+            ++block_index;
             first = false;
             underrun = false;
             callbacks_.fetch_add(1, std::memory_order_relaxed);

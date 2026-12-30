@@ -23,6 +23,10 @@
 //   * An invalid frame: ProtocolError, and the process is killed.
 //   * Failed modules keep their state and are skipped by later scans until retry_failed is set
 //     or the file changes.
+//   * A probe that does not happen (the scan is cancelled, or no process starts) leaves the
+//     module's previous entry as it was.
+//   * Entries are dropped only for files missing from a root that was listed completely; a
+//     missing root (an unplugged drive) or a cut-short listing drops nothing.
 
 #pragma once
 
